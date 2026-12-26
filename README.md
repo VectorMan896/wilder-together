@@ -6,7 +6,7 @@ Co-op for DEATH STRANDING 2: ON THE BEACH on PC: up to four porters in one world
 It does not use Steam's or Epic's networking. (`ds2coop` is its code name: the settings file and the logs keep that name.)
 
 **Status (December 2026): in testing, not released to the public yet.** Two and three players have played it together; four is not tested.
-Newest published build: `e2f775b`, a test build (in the launcher: Settings, Test builds).
+Newest published build: `00d7a65`, a test build (in the launcher: Settings, Test builds).
 
 This is a fan project. It is not made, approved or supported by Kojima Productions, Sony or any other owner of the game. You need your own copy of the game,
 and nothing of the game's files is in here.
