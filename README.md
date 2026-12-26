@@ -42,6 +42,10 @@ By hand: unpack the release's zip and copy `version.dll` next to `DS2.exe`. The 
 3. A guest picks Join and presses Connect. On the same network the host is found by itself; over the internet type the host's address first (its Tailscale address, or
    its public IP with UDP port 47823 forwarded).
 
+**Over Steam** (first version, not tested between two PCs yet; everybody needs the game from Steam, signed in): the host ticks **Friends can join over Steam**, presses
+Connect, then **Invite a Steam friend** or **Copy the Steam code**. The friend accepts, or picks Join and pastes the code as the host's address. No port, no VPN. The code
+lets anyone who has it join: to get a new one, empty `steam_code` in `ds2coop.ini` before the game starts.
+
 The menu saves these settings. Characters, the power key, your suit's colour and the party display are under **Settings**. All settings: `ds2coop.ini`, each with a comment.
 
 ## Logs and privacy

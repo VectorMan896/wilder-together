@@ -12,7 +12,6 @@
 
 #include "mod/bodies_logic.hpp"
 #include "mod/castload.hpp"
-#include "mod/fxprobe.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 
@@ -28,8 +27,9 @@ template<class T> T Read(const void* p, std::size_t offset) {
 using native::List;
 using native::Collection;
 
-// Which of a slot's effects: a jump's two ends show at once; the last one is the overlay's try-out (slot 0).
-enum Bank { first, landing, trial, kBanks };
+// Which of a slot's effects: a jump's two ends show at once, as do a dive's; then what shows beside them (the puddle where she comes
+// up), the pool where she stands under the ground, the overlay's try-out (slot 0) and the splashes along her way there.
+enum Bank { first, landing, first_beside, landing_beside, pool, trial, splash, kBanks = splash + Splashes::kSplashes };
 struct Channel {
     std::array<List, kLimit> lists{};
     void* active{};
@@ -37,10 +37,18 @@ struct Channel {
     Time until{};
     std::uint8_t step{};
     game::WorldTransform pin{};  // where the effect stands in the world, whatever its owner does
-    Time follow_at{}, again_at{};  // from then on the pin goes along with the body; an effect that ended starts again
-    int again{};
+    float scale{1};
+    bool quiet{};
+    Time seen_at{};  // when to look whether the game draws it
 };
 Channel channels[bodies::kSlots][kBanks];
+struct Way {
+    Splashes splashes;
+    int looked{}, drawn{}, pools{};
+    Time up_at{};  // when the splash of coming up shows, and where
+    double up_pos[3]{};
+};
+Way ways[bodies::kSlots];
 bool disabled{};
 
 std::mutex g_try_lock;
@@ -55,9 +63,44 @@ struct Match {
     int rank{6};
 };
 
-void Search(Match& best, Visual visual, void* actor, const char* source) {
-    if (!best.rank || !actor || !game::IsKindOf(actor, ".?AVEntity@@")) return;
-    auto* resource = Read<void*>(Read<void*>(actor, 0xD8), 0xB0);
+void* EffectsOf(void* actor) {
+    return actor && game::IsKindOf(actor, ".?AVEntity@@") ? Read<void*>(Read<void*>(actor, 0xD8), 0xB0) : nullptr;
+}
+
+// The coffin board's effects, tar and jumps among them, from its resource in a file the game keeps loaded: no board is
+// needed. The game takes an entity's effects (0x33FFF0, 0x3410A1 in 1.10.89.0) from the list of its resource's parts at
+// +0x48: the one with a list of effects at +0x20. Play reads only the pointer to that list, at +0x18 of what it is given.
+struct {
+    void* unused[3];
+    void* entries;
+} g_board_effects;
+void* BoardEffects(void* local) {
+    constexpr std::array<std::uint8_t, 16> kBoard{0x5F, 0x31, 0xED, 0x24, 0xBA, 0xD5, 0x47, 0x13, 0x82, 0x40, 0x3F, 0x33, 0x99, 0x3D, 0x64, 0xEF};
+    static bool s_logged = false;
+    g_board_effects.entries = nullptr;
+    bool failed = false;
+    void* resource = local ? castload::VehicleResource(local, kBoard, &failed) : nullptr;
+    const int parts = Read<int>(resource, 0x48);
+    auto* list = Read<char*>(resource, 0x50);
+    for (int i = 0; list && i < parts && parts <= 256; ++i) {
+        auto* part = Read<char*>(list, i * sizeof(void*));
+        const int count = Read<int>(part, 0x20);
+        if (!part || count <= 0 || count > kLimit) continue;
+        auto* one = Read<void*>(Read<void*>(part, 0x28), 0);
+        if (!one || (!game::IsClass(one, "ArtPartsEffectResource") && !game::IsClass(one, "ArtPartsEffectGroupResource"))) continue;
+        g_board_effects.entries = part + 0x20;
+        break;
+    }
+    if (!s_logged && (resource || failed)) {
+        s_logged = true;
+        LOG("[power-vfx] the coffin board's effects: %d, %s", Read<int>(g_board_effects.entries, 0),
+            failed ? "its file cannot be had" : g_board_effects.entries ? "ready without a board" : "NOT found in its resource");
+    }
+    return g_board_effects.entries ? &g_board_effects : nullptr;
+}
+
+void Search(Match& best, Visual visual, void* resource, const char* source) {
+    if (!best.rank || !resource) return;
     auto* entries = Read<void*>(resource, 0x18);
     const int count = Read<int>(entries, 0);
     auto* list = Read<void*>(entries, 8);
@@ -109,9 +152,24 @@ int Live(const List& list, void* target) {
     return live;
 }
 
+// The game draws no effect whose owner is hidden (0x3056DE, 0x306570 in 1.10.89.0: bit 8 at +0x34 of the owner's drawn half), so a
+// dive sinks the worn character, it does not hide it. How many of the effect's parts are drawn: bit 8 at +0x8C of what the
+// component's drawn half (+0x40) shows.
+int Drawn(const List& list) {
+    int drawn = 0;
+    for (int i = 0; i < list.count; ++i) {
+        auto* handle = Read<char*>(list.handles, 32 * i);
+        auto* half = handle ? Read<char*>(handle, 0x20) : nullptr;
+        if (!half) continue;
+        const auto on = [&](int at) { return (Read<std::uint32_t>(Read<void*>(half, at), 0x8C) >> 8 & 1) != 0; };
+        drawn += on(0x1D8) || on(0x248);
+    }
+    return drawn;
+}
+
 bool Stop(Channel& c, void* body, void* costume) {
     if (!c.active) return true;
-    void* target = c.active == body || c.active == costume || c.active == fxprobe::Board() ? c.active : nullptr;
+    void* target = c.active == body || c.active == costume ? c.active : nullptr;
     if (target && !game::IsKindOf(target, ".?AVEntity@@")) target = nullptr;
     auto& list = c.lists[c.index];
     if (Live(list, target) < 0) return false; // wait for detached actor's weak refs to expire
@@ -137,7 +195,7 @@ void Pin(const Channel& c) {
         for (int row = 0; row < 4; ++row)
             for (int k = 0; k < 3; ++k) {
                 const double v = double{own[row * 4]} * r[k] + double{own[row * 4 + 1]} * r[3 + k] + double{own[row * 4 + 2]} * r[6 + k];
-                world[row * 4 + k] = static_cast<float>(row == 3 ? v + c.pin.pos[k] : v);
+                world[row * 4 + k] = static_cast<float>(row == 3 ? v + c.pin.pos[k] : v * c.scale);
             }
         world[15] = 1;
         const std::uint8_t on = 1;
@@ -157,13 +215,10 @@ bool Start(int slot, Channel& c, void* body, const Visual& visual, Time now) {
         return false;
     }
     Match match;
-    Search(match, visual, costume, "costume");
-    Search(match, visual, body, "body");
-    if (slot) Search(match, visual, game::LocalPlayerEntity(), "local Sam");
-    void* board = fxprobe::Board();  // a coffin board nearby has tar effects of its own; they are played on it, elsewhere in the world
-    const int before = match.rank;
-    Search(match, visual, board, "coffin board");
-    if (match.rank < before) target = board;
+    Search(match, visual, EffectsOf(costume), "costume");
+    Search(match, visual, EffectsOf(body), "body");
+    if (slot) Search(match, visual, EffectsOf(game::LocalPlayerEntity()), "local Sam");
+    Search(match, visual, BoardEffects(game::LocalPlayerEntity()), "coffin board");
     if (!match.resource) {
         LOG("[power-vfx] %s step %u no resident effect", side, unsigned(c.step));
         return false;
@@ -174,38 +229,58 @@ bool Start(int slot, Channel& c, void* body, const Visual& visual, Time now) {
     const bool started = Invoke(&view, match.index, true);
     if (disabled) return false;
     Pin(c);
-    c.again_at = now + 1000;
+    c.seen_at = now + 700;
     const auto& list = c.lists[match.index];
-    if (c.again < 3)
-        LOG("[power-vfx] %s step %u slot %d %s[%d] %s -> %s, started %d live %d/%d, pinned at %.1f %.1f %.1f%s", side, unsigned(c.step), slot,
-            match.source, match.index, match.name, target == board ? "coffin board" : costume ? "costume" : "body", int(started), Live(list, target), list.count,
-            c.pin.pos[0], c.pin.pos[1], c.pin.pos[2], c.again ? " (it had ended: again)" : "");
+    if (!c.quiet)
+        LOG("[power-vfx] %s step %u slot %d %s[%d] %s -> %s, started %d live %d/%d, pinned at %.1f %.1f %.1f", side, unsigned(c.step), slot,
+            match.source, match.index, match.name, costume ? "costume" : "body", int(started), Live(list, target), list.count,
+            c.pin.pos[0], c.pin.pos[1], c.pin.pos[2]);
     return true;
 }
 
-void Begin(int slot, Bank bank, void* body, std::uint8_t step, const Visual& visual, const double pos[3], Time now) {
+void Begin(int slot, int bank, void* body, std::uint8_t step, const Visual& visual, const double pos[3], Time now, bool quiet = false) {
     auto& c = channels[slot][bank];
     void* costume = Costume(slot);
     if (!game::GetWorldTransform(costume ? costume : body, &c.pin)) return;
     std::copy_n(pos, 3, c.pin.pos);
-    c.step = step, c.until = now + visual.duration, c.follow_at = 0, c.again = 0;
+    c.step = step, c.until = now + visual.duration, c.quiet = quiet, c.scale = visual.scale;
     Start(slot, c, body, visual, now);
 }
 
 void Update(int slot, Channel& c, void* body, Time now) {
     void* costume = Costume(slot);
-    if (now >= c.until || (c.active != costume && c.active != body && c.active != fxprobe::Board())) {
+    if (now >= c.until || (c.active != costume && c.active != body)) {
         Stop(c, body, costume);
         return;
     }
-    if (!c.follow_at || now < c.follow_at) return;
+    if (c.seen_at && now >= c.seen_at) {
+        c.seen_at = 0;
+        const auto& list = c.lists[c.index];
+        const bool live = Live(list, c.active) >= 0;
+        const int drawn = live ? Drawn(list) : 0;
+        if (c.step == under) ++ways[slot].looked, ways[slot].drawn += drawn > 0;
+        if (live && !c.quiet)
+            LOG("[power-vfx] %s step %u: the game draws %d of %d parts%s", slot ? "peer" : "local", unsigned(c.step), drawn, list.count,
+                game::EntityHiddenOverride(c.active) ? ", its holder is hidden" : "");
+    }
+}
+
+// Under the ground: a splash stays where she was and fades there, the next one shows where she is. Standing still: a pool instead.
+void Splash(int slot, void* body, Time now) {
+    Splashes& s = ways[slot].splashes;
     game::WorldTransform t{};
-    if (!body || !game::GetWorldTransform(body, &t)) return;
-    c.pin = t;
-    if (!Live(c.lists[c.index], c.active) && now >= c.again_at) {
-        ++c.again;
-        Start(slot, c, body, VisualFor(c.step), now);
-    } else Pin(c);
+    if (now >= s.until || !body || !game::GetWorldTransform(body, &t)) return;
+    const Point me{t.pos[0], t.pos[1], t.pos[2]};
+    if (s.Rests(now, me)) {
+        ++ways[slot].pools;
+        Visual still = kPuddle;
+        still.duration = s.until - now;
+        return Begin(slot, pool, body, under, still, t.pos, now);
+    }
+    if (!s.Due(now, me)) return;
+    channels[slot][pool].until = now;
+    Begin(slot, splash + s.count % Splashes::kSplashes, body, under, VisualFor(under), t.pos, now, s.count > 2);
+    Play(slot ? slot : -1, under, t.pos, s.count > 2);
 }
 
 // The names on your costume and on Sam, and the one asked for in the overlay at your feet for 4 s.
@@ -213,8 +288,10 @@ void TickTrial(void* local, Time now) {
     const int asked = g_try.exchange(0);
     if (!asked || !local) return;
     std::vector<std::string> names;
-    for (void* actor : {Costume(0), local, fxprobe::Board()}) {
-        auto* entries = Read<void*>(Read<void*>(Read<void*>(actor, 0xD8), 0xB0), 0x18);
+    void* const lists[] = {EffectsOf(Costume(0)), EffectsOf(local), BoardEffects(local)};
+    const char* const whose[] = {"the character's own", "Sam's", "the coffin board's"};
+    for (int k = 0; k < 3; ++k) {
+        auto* entries = Read<void*>(lists[k], 0x18);
         const int count = Read<int>(entries, 0);
         auto* list = Read<void*>(entries, 8);
         for (int i = 0; list && i < count && count <= kLimit; ++i) {
@@ -223,7 +300,7 @@ void TickTrial(void* local, Time now) {
             if (!text || !game::ReadMemory(text, label, sizeof(label) - 1) || !label[0]) continue;
             if (std::find(names.begin(), names.end(), label) == names.end()) names.emplace_back(label);
         }
-        if (actor) LOG("[power-vfx] try-out: up to number %zu %s", names.size(), actor == local ? "Sam's" : actor == Costume(0) ? "the character's own" : "the coffin board's");
+        if (lists[k]) LOG("[power-vfx] try-out: up to number %zu %s", names.size(), whose[k]);
     }
     static std::string s_name;  // the channel's visual points at it
     const int at = std::min<int>(asked, static_cast<int>(names.size()));
@@ -253,35 +330,55 @@ void Transition(int slot, void* body, std::uint8_t step, const double pos[3], Ti
         LOG("[power-vfx] unsupported build or missing playback functions, disabled");
         return;
     }
-    auto& tar = channels[slot][first];
-    if (step == under) {  // the pool goes along with her, once the hidden body is back at ground height
-        if (tar.active && tar.step == dive) tar.follow_at = now + 500;
-        return;
-    }
     const Point point{pos[0], pos[1], pos[2]};
     const auto visual = VisualFor(step);
     if (!visual.duration || !point.Valid()) return;
-    if (step == up && tar.active && tar.step == dive && Live(tar.lists[tar.index], tar.active) > 0) {
-        std::copy_n(pos, 3, tar.pin.pos);  // the same pool stays where she comes up
-        tar.follow_at = 0, tar.until = now + visual.duration;
-        Pin(tar);
-        LOG("[power-vfx] slot %d the pool stays at %.1f %.1f %.1f", slot, pos[0], pos[1], pos[2]);
+    Way& way = ways[slot];
+    if (step == under) {
+        way = {};
+        way.splashes.Begin(now, kUnderMs + 8000, point);  // until she is up; this long if that is lost
         return;
     }
+    if (step == up) {
+        if (way.splashes.count || way.pools)
+            LOG("[power-vfx] %s under: %d splashes along her way, %d still pools, drawn %d of the %d looked at", slot ? "peer" : "local",
+                way.splashes.count, way.pools, way.drawn, way.looked);
+        channels[slot][pool].until = now;
+        way.splashes = {};
+        // The splash runs tar down her body as well: it waits until she is half out of the ground.
+        way.up_at = now + kRiseMs / 2;
+        std::copy_n(pos, 3, way.up_pos);
+        return Begin(slot, landing_beside, body, step, kPuddle, pos, now);
+    }
     Begin(slot, step == jump_in ? landing : first, body, step, visual, pos, now);
+    if (step == jump_out) Begin(slot, first_beside, body, step, kBubbles, pos, now);
+    if (step == jump_in) Begin(slot, landing_beside, body, step, kDust, pos, now);
 }
 
 void TickVisuals(void* local, Time now) {
     if (disabled) return;
     const bool suspended = Suspended();
+    if (!suspended && local && Costume(0)) {  // so that they are ready at the first use; a partner's power asks for them itself
+        static Time s_next = 0;
+        if (now >= s_next) s_next = BoardEffects(local) ? now + 60000 : now;
+    }
     if (!suspended) TickTrial(local, now);
-    for (int slot = 0; slot < bodies::kSlots; ++slot)
+    for (int slot = 0; slot < bodies::kSlots; ++slot) {
+        void* body = slot ? game::BodyInSlot(slot) : local;
         for (auto& c : channels[slot]) {
             if (!c.active) continue;
             if (suspended) c.until = 0;  // defer engine calls while the world may be tearing down
-            else Update(slot, c, slot ? game::BodyInSlot(slot) : local, now);
+            else Update(slot, c, body, now);
             if (disabled) return;
         }
+        if (suspended) ways[slot] = {};  // its "up" is not shown either
+        else Splash(slot, body, now);
+        if (Way& w = ways[slot]; w.up_at && now >= w.up_at && body) {
+            w.up_at = 0;
+            Begin(slot, landing, body, up, VisualFor(up), w.up_pos, now);
+        }
+        if (disabled) return;
+    }
 }
 
 void Try(int index) { g_try = std::max(index, 1); }

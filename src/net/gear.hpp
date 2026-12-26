@@ -10,7 +10,7 @@
 //       bit 6: scan direction)
 //   [2] hood (bit 0 up, bits 1..7 type; 0 without the hood flag)  [3] scans u8 (0 without the Odradek flag)
 //   [4..7] sequence u32  [8..39] boots target block  [40] hide bits (bit i: slot 7 + i)
-//   [41] the suit colour the sender picked (0 = by player number, 1..4: blue, purple, amber, teal; protocol 43)
+//   [41] the suit colour the sender picked (0 = by player number, 1..10: bodies::SuitColour + 1; protocol 43, 5 and up in 58)
 //   [42] suit (0..8)  [43] camouflage (0..15)  [44] hair colour  [45] skeleton look
 //   [46] the suit lights: bits 0..1 the suit strips, bits 2..3 the battery lights (each 0 normal, 1 yellow, 2 red,
 //        3 green; 0 without the lights flag)  [47] zero
@@ -84,6 +84,7 @@ struct Gear {
     // The weapon id of the tool in the player's hand (the Strand they see: not always inventory entry 1's), so the copy
     // makes the same one (issue #36). 0 = none. Only with kHasShown.
     std::uint16_t held_weapon = 0;
+    static constexpr std::uint8_t kColours = 10;
     std::uint8_t colour = 0;  // the picked suit colour, byte 41 (bodies::PickedColour)
 
     // The content, without the sequence number.

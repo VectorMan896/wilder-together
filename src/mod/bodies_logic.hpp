@@ -3,6 +3,7 @@
 // logic with no game code, so the tests can check them. A body lives in a slot 1..kMaxBodies; the local player is
 // not a slot. Each other player of the session has the body in their slot (SlotOfPlayer); slot 1 is the partner of
 // the two-player mod. A slot with no player can hold an F8 stand-in for tests.
+#include <iterator>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -90,7 +91,9 @@ inline constexpr double PartnerMirrorSide(int slot) { return slot == 2 ? -1.5 : 
 // 3 amber; player 4 teal exists only for the one-PC tests (three stand-ins on the host). A body shows another player:
 // the slots go through the other player numbers in order (the host's slots: players 2, 3, 4; a guest's (player 2):
 // 1, 3, 4). Slot 1 is then exactly the two-player colour (purple on the host's screen, blue on the guest's).
-enum class SuitColour : std::uint8_t { blue = 0, purple = 1, amber = 2, teal = 3 };
+enum class SuitColour : std::uint8_t { blue = 0, purple = 1, amber = 2, teal = 3, green = 4, red = 5, pink = 6, yellow = 7, lime = 8, white = 9 };
+inline constexpr const char* kSuitColourNames[] = {"Blue", "Purple", "Amber", "Teal", "Green", "Red", "Pink", "Yellow", "Lime", "White"};
+inline constexpr const char* SuitColourName(SuitColour c) { return kSuitColourNames[static_cast<int>(c)]; }
 inline constexpr int PlayerOfSlot(int slot, int my_player) {
     int p = 0;
     for (int seen = 0; seen < slot;)
@@ -110,7 +113,7 @@ inline constexpr SuitColour ColourOfPlayer(int player) {
 }
 // A player's picked colour (the Settings tab, the owner 2026-12-23; sent in the gear message): 0 = by player number as
 // above, 1..kSuitColourChoices = SuitColour(choice - 1).
-inline constexpr std::uint8_t kSuitColourChoices = 4;
+inline constexpr std::uint8_t kSuitColourChoices = static_cast<std::uint8_t>(std::size(kSuitColourNames));
 inline constexpr SuitColour PickedColour(std::uint8_t choice, int player) {
     return choice >= 1 && choice <= kSuitColourChoices ? static_cast<SuitColour>(choice - 1) : ColourOfPlayer(player);
 }
@@ -120,6 +123,12 @@ inline void TintRgb(SuitColour c, float level, float out[3]) {
         case SuitColour::purple: out[0] = 0.6f * level, out[1] = 0.15f * level, out[2] = level; break;
         case SuitColour::amber: out[0] = level, out[1] = 0.72f * level, out[2] = 0.05f * level; break;  // 0.45 looked red
         case SuitColour::teal: out[0] = 0.05f * level, out[1] = 0.9f * level, out[2] = 0.7f * level; break;
+        case SuitColour::green: out[0] = 0.05f * level, out[1] = level, out[2] = 0.15f * level; break;
+        case SuitColour::red: out[0] = level, out[1] = 0.03f * level, out[2] = 0.03f * level; break;
+        case SuitColour::pink: out[0] = level, out[1] = 0.15f * level, out[2] = 0.55f * level; break;
+        case SuitColour::yellow: out[0] = level, out[1] = 0.95f * level, out[2] = 0.05f * level; break;
+        case SuitColour::lime: out[0] = 0.5f * level, out[1] = level, out[2] = 0.05f * level; break;
+        case SuitColour::white: out[0] = out[1] = out[2] = level; break;
         default: out[0] = out[1] = out[2] = -1; break;  // blue: the game's own (not a tint)
     }
 }

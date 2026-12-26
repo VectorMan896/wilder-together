@@ -163,8 +163,7 @@ void PutOn(unsigned slots, unsigned long long since_scan) {
     for (int slot = 1; slot < bodies::kSlots; ++slot) {
         if (!(slots >> slot & 1)) continue;
         const bodies::SuitColour suit = puppet::ColourInSlot(slot);
-        static const char* const kNames[] = {"blue", "purple", "amber", "teal"};
-        colours += std::string(colours.empty() ? "" : ", ") + kNames[static_cast<int>(suit)];
+        colours += std::string(colours.empty() ? "" : ", ") + bodies::SuitColourName(suit);
         for (void* e : Parts(1u << slot)) {
             if (g_broken || g_glows.size() >= kMost) break;
             // Only what is drawn (+0xD8 its model) and has no glow of its own; Sam under a worn character is hidden.

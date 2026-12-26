@@ -166,6 +166,14 @@ struct Who {
     bool has_cid = false;
 };
 
+// A BT's own name, the same in every world (to be proven between two saves: docs/re/bt-sync.md). The place, entity+0x288, was
+// found by TrollTaylor (Stranded Together 2, GPL-3.0). False for another entity, or without one.
+bool SpawnGuid(void* entity, std::array<std::uint8_t, 16>* out) {
+    const auto kind = Rd<std::uint64_t>(entity, kEntityId) >> 56;
+    if (kind != 5 && kind != 6) return false;  // catchers, floating BTs
+    return game::ReadMemory(static_cast<char*>(entity) + 0x288, out->data(), 16) && *out != std::array<std::uint8_t, 16>{};
+}
+
 // The enemy's spawn identity (its Low component's locator GGUUID and content id) and where it stands.
 Who Identify(void* entity) {
     Who w;
@@ -184,6 +192,7 @@ Who Identify(void* entity) {
         }
     } else {
         w.low_cls = "(no Low component)";
+        if (SpawnGuid(entity, &w.uuid_raw)) w.has_uuid = true, w.uuid = Hex(w.uuid_raw.data(), 16);
     }
     game::WorldTransform t{};
     if (game::GetWorldTransform(entity, &t)) {
@@ -416,6 +425,7 @@ std::string ApplyOutcome(int player, const net::EnemyDefeat& d, void* ent, void*
 std::deque<net::EnemyDefeat> g_my_defeats;  // newest first, at most kEnemyDefeatsMax
 std::vector<net::EnemyCamp> g_walk_camps;   // the camps within 1 km found by the current walk
 std::vector<net::EnemyCamp> g_my_camps;     // the last whole walk's, nearest first
+net::EnemyCamp g_my_area{.kind = 0};        // the BT boss area that is on here; kind 0: none
 bool g_report_dirty = false;
 std::uint32_t g_event = 0;  // random start per game run (a restarted game never repeats a receiver's remembered ids)
 
@@ -452,6 +462,7 @@ void PublishReport() {
     net::Enemies e;
     e.defeats.assign(g_my_defeats.begin(), g_my_defeats.end());
     e.camps = g_my_camps;
+    if (g_my_area.kind) e.camps.insert(e.camps.begin(), g_my_area);
     session::PublishLocalEnemies(e);
     g_report_dirty = false;
 }
@@ -495,6 +506,8 @@ void DrainDefeats(const double* me, bool have_me) {
                     if (!kf.n++) kf.last_ms = GetTickCount64();
                 }
             }
+            if (confirmed && queued.d.family == net::EnemyFamily::other)
+                LOG("[bt] BT %s, killed by another player, is gone here too", w.uuid.c_str());
             g_queued.erase(q);
             continue;
         }
@@ -781,16 +794,18 @@ std::string BtText(const Bt& b, const double* from) {
     Gauges g{};
     const bool gauges = ReadGauges(b.dmg, &g);
     game::WorldTransform t{};
-    char s[200];
+    char s[260];
     const std::uint64_t id = Rd<std::uint64_t>(b.entity, kEntityId);
+    std::array<std::uint8_t, 16> guid{};
+    const std::string name = SpawnGuid(b.entity, &guid) ? HexBytes(guid.data(), 16) : "-";
     if (!game::GetWorldTransform(b.entity, &t)) {
-        std::snprintf(s, sizeof(s), "id %016llX (place unknown), life %s", id,
+        std::snprintf(s, sizeof(s), "id %016llX name %s (place unknown), life %s", id, name.c_str(),
                       gauges ? GaugeText(g).c_str() : "?");
         return s;
     }
     char far_[24] = "";
     if (from) std::snprintf(far_, sizeof(far_), " (%.1f m)", Dist(t.pos, from));
-    std::snprintf(s, sizeof(s), "id %016llX at %.1f %.1f %.1f%s, %s", id, t.pos[0], t.pos[1], t.pos[2], far_,
+    std::snprintf(s, sizeof(s), "id %016llX name %s at %.1f %.1f %.1f%s, %s", id, name.c_str(), t.pos[0], t.pos[1], t.pos[2], far_,
                   gauges ? GaugeText(g).c_str() : "?");
     return s;
 }
@@ -842,8 +857,86 @@ void BtCensus(const double* me, unsigned long long now) {
         list.c_str(), seen.size() > 16 ? "; ..." : "");
 }
 
-// The BT here nearest to where a partner's enemy fell, for "[enemy] sync" (log only: nothing is applied to BTs).
+// ---- A partner's kill of a floating BT, applied here ----
+std::vector<BtKill> g_bt_kills;  // game thread only
+
+// Its life to almost nothing, then a deadly hit from nobody in its queue: the game runs the rest, and still keeps alive a BT
+// that must not die yet (0x1A789D0). Not through the component's own "receive a hit": that one converts the amounts by the
+// attack. From Stranded Together 2 by TrollTaylor (GPL-3.0; npc::Give and Fell in native/mod/features), changed to our
+// addresses and reads.
+bool KillBt(void* dmg, float full, const double* at) {
+    const auto add = reinterpret_cast<void(__fastcall*)(void*, const void*)>(game::Get().damage_queue_add);
+    alignas(32) std::uint8_t info[kInfoCopy]{};
+    if (!add || !DefaultHit(info)) return false;
+    const float life = std::max(1e6f, full * 4);
+    std::memcpy(info, &life, sizeof(life));
+    std::memcpy(info + 0x20, at, 3 * sizeof(double));  // where it was hit
+    const std::uint64_t nobody = ~0ull;                 // 0 would be you: your rewards, your deed
+    std::memcpy(info + kInfoAttacker, &nobody, sizeof(nobody));
+    info[kInfoDefeated] = 1, info[0xFB] = 1;            // counts; leaves no record of a player's deed
+    if (!WriteGauge(dmg, 0, std::max(full * 0.01f, 0.5f))) return false;
+    __try {
+        add(static_cast<char*>(dmg) + 0x60, info);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_outcomes = false;
+        return false;
+    }
+}
+
+void NoteBtKills(int player, const net::EnemyDefeat& d) {
+    if (!g_outcomes || d.type != 0 || !(d.flags & net::EnemyDefeat::kHasUuid)) return;
+    for (const net::EnemyDefeat& mine : g_my_defeats)
+        if (mine.family == d.family && mine.uuid == d.uuid) return;  // both of you killed it
+    NoteBtKill(g_bt_kills, {player, d.event, d.uuid, GetTickCount64()});
+}
+
+// Game thread, twice a second, not in a cutscene.
+void ApplyBtKills(unsigned long long now) {
+    static unsigned long long s_ms = 0;
+    if (g_bt_kills.empty() || !g_outcomes || now - s_ms < 500) return;
+    s_ms = now;
+    std::vector<std::array<std::uint8_t, 16>> names;
+    std::vector<Bt> bts;
+    for (const Bt& b : g_bts) {
+        std::array<std::uint8_t, 16> guid{};
+        if (!b.dmg || !BtAlive(b) || Rd<std::uint64_t>(b.entity, kEntityId) >> 56 != 6 || !SpawnGuid(b.entity, &guid)) continue;
+        names.push_back(guid), bts.push_back(b);
+    }
+    std::erase_if(g_bt_kills, [&](const BtKill& k) {
+        if (!k.Alive(now) || !session::PlayerConnected(k.player)) return true;
+        const int i = OnlyOne(k.guid, names);
+        if (i == -1) return false;  // not loaded here (yet)
+        const std::string name = HexBytes(k.guid.data(), 16);
+        if (i == -2) {
+            LOG("[bt] BT %s, killed by %s: more than one here has that name, left alone", name.c_str(), PlayerText(k.player).c_str());
+            return true;
+        }
+        const Bt& b = bts[static_cast<std::size_t>(i)];
+        Gauges g{};
+        game::WorldTransform t{};
+        if (!ReadGauges(b.dmg, &g) || !(g.flags[0] & 1) || g.max[0] <= 0 || !game::GetWorldTransform(b.entity, &t)) return false;
+        if (g.cur[0] <= 0) return true;  // dead here already
+        const bool given = KillBt(b.dmg, g.max[0], t.pos);
+        if (given && g_queued.size() < 256) {
+            net::EnemyDefeat d;
+            d.event = k.event, d.type = 0, d.flags = net::EnemyDefeat::kHasUuid, d.uuid = k.guid, d.since_ms = now;
+            g_queued[b.dmg] = {now, -1, d};
+        }
+        LOG("[bt] BT %s, killed by %s: %s here (life was %.0f/%.0f, %.1f s after the kill)", name.c_str(), PlayerText(k.player).c_str(),
+            given ? "the deadly hit is given" : "the deadly hit FAILED", g.cur[0], g.max[0], (now - k.ms) / 1000.0);
+        return true;
+    });
+}
+
+// Whether the BT a partner killed is in this world too, by its name, else the one nearest to where it fell.
 std::string NearestBt(const net::EnemyDefeat& d) {
+    for (const Bt& b : g_bts) {
+        std::array<std::uint8_t, 16> guid{};
+        if (!(d.flags & net::EnemyDefeat::kHasUuid) || !BtAlive(b) || !SpawnGuid(b.entity, &guid) || guid != d.uuid) continue;
+        const double at[3] = {d.pos[0], d.pos[1], d.pos[2]};
+        return "the same BT by name, " + BtText(b, d.flags & net::EnemyDefeat::kHasPos ? at : nullptr);
+    }
     if (!(d.flags & net::EnemyDefeat::kHasPos)) return "position unknown: not looked up";
     const double at[3] = {d.pos[0], d.pos[1], d.pos[2]};
     const Bt* best = nullptr;
@@ -1274,10 +1367,11 @@ void LogPartnerDefeat(int p, const net::EnemyDefeat& d, const std::vector<net::E
     std::snprintf(what, sizeof(what), "%s %s a %s (%s), uuid %s, cid %s, %s", PlayerText(p).c_str(),
                   d.type == 0 ? "killed" : "knocked out", FamilyName(d.family), kDefeats[d.type <= 4 ? d.type : 4],
                   d.flags & net::EnemyDefeat::kHasUuid ? HexBytes(d.uuid.data(), 16).c_str() : "-", cid, where);
-    if (d.family != net::EnemyFamily::mule) {  // only MULEs are matched; a BT kill is compared by place (log only)
+    if (d.family != net::EnemyFamily::mule) {  // a BT is found by its own name
         ++g_counts.not_looked;
-        LOG("[enemy] sync: %s; here: %s (only MULEs are applied so far)", what,
+        LOG("[enemy] sync: %s; here: %s", what,
             d.family == net::EnemyFamily::other ? NearestBt(d).c_str() : "not looked up");
+        if (d.family == net::EnemyFamily::other) NoteBtKills(p, d);
         return;
     }
     const net::EnemyMatchResult m = net::MatchEnemy(d, here);
@@ -1464,8 +1558,119 @@ void MaybeForceAlert(int p, const net::EnemyCamp& rc, const std::string& uuid, c
                             : "FAULT in the game's force-alert: camp alert sharing turned off for this game run", aim);
 }
 
+// ---- BT boss areas: BTs that catch a player start one; it starts for the others near it too (boss-sync.md section 5) ----
+// Each world still runs its own boss. Observing and replaying the start by the area's own name is from Stranded Together 2 by
+// TrollTaylor (GPL-3.0; Bosses and SetArea in native/mod/features/enemies.cpp); which starts are shared, and the game's own
+// "may start" test, are ours.
+constexpr std::size_t kAreaCount = 0x10, kAreaList = 0x18, kAreaOn = 0x20;                 // the catcher manager
+constexpr std::size_t kAreaGuid = 0x10, kAreaPos = 0x20, kAreaRadius = 0x108, kAreaFlags = 0x114, kAreaWalkedInAt = 0x185;
+constexpr double kAreaJoinM = 150.0, kAreaLogM = 300.0;
+BossAreas g_areas;                      // game thread only
+std::string g_area_by[4];               // who reported which, for the log
+
+// -1: the call failed (then the sharing goes off).
+int AreaReady(void* area) {
+    const auto fn = reinterpret_cast<bool(__fastcall*)(void*)>(game::Get().boss_area_ready);
+    __try {
+        return fn(area) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+bool StartArea(const std::array<std::uint8_t, 16>& guid) {
+    const auto fn = reinterpret_cast<void(__fastcall*)(const void*)>(game::Get().boss_area_start);
+    __try {
+        fn(guid.data());
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void PartnerArea(int p, const net::Enemies& e) {
+    const net::EnemyCamp* a = !e.camps.empty() && e.camps[0].kind == net::kCampArea ? &e.camps[0] : nullptr;
+    static const char* const kStarts[] = {"BTs caught them", "they walked into it", "a story boss"};
+    const std::string now = a ? HexBytes(a->uuid.data(), 16) + ", " + kStarts[a->phase] : "";
+    if (now != g_area_by[p]) {
+        LOG("[area] %s's boss area: %s%s", PlayerText(p).c_str(), a ? now.c_str() : "none any more",
+            a && a->phase != net::kAreaCaught ? " (not started for others)" : "");
+        g_area_by[p] = now;
+    }
+    g_areas.Report(p, a && a->phase == net::kAreaCaught ? &a->uuid : nullptr);
+}
+
+// Game thread, 4 times a second, also in a cutscene (then nothing is started).
+void AreaTick(const double* me, const game::GameState& gs, unsigned long long now, unsigned long long since_faint) {
+    static unsigned long long s_ms = 0;
+    if (now - s_ms < 250) return;
+    s_ms = now;
+    const char* mgr = Rd<const char*>(game::Get().catcher_manager, 0);
+    if (!mgr) return;
+    const void* on = Rd<const void*>(mgr, kAreaOn);
+    using Guid = std::array<std::uint8_t, 16>;
+    static const void* s_on = nullptr;
+    if (on && on != s_on) {
+        g_my_area = {.uuid = Rd<Guid>(on, kAreaGuid), .kind = net::kCampArea, .loaded = true};
+        g_my_area.phase = gs.cutscene || gs.lo & kBossBattle ? net::kAreaStory
+                          : Rd<std::uint8_t>(on, kAreaWalkedInAt)  ? net::kAreaWalkedIn
+                                                                : net::kAreaCaught;
+        LOG("[area] boss area %s is on here (%s)", HexBytes(g_my_area.uuid.data(), 16).c_str(),
+            g_my_area.phase == net::kAreaStory ? "story" : g_my_area.phase == net::kAreaWalkedIn ? "walked in" : "caught, or started for a partner");
+        g_report_dirty = true;
+    } else if (!on && s_on) {
+        LOG("[area] boss area %s is over here", HexBytes(g_my_area.uuid.data(), 16).c_str());
+        g_my_area = {.kind = 0};
+        g_report_dirty = true;
+    } else if (on && gs.lo & kBossBattle && g_my_area.phase != net::kAreaStory) {  // it turned out to be one
+        g_my_area.phase = net::kAreaStory;
+        g_report_dirty = true;
+    }
+    s_on = on;
+    if (on) g_areas.Mine(g_my_area.uuid);
+
+    static std::unordered_set<std::string> s_seen;  // each area once per game run, so two players' logs can be compared
+    const int n = Rd<int>(mgr, kAreaCount);
+    const char* list = Rd<const char*>(mgr, kAreaList);
+    const bool may = g_outcomes && !on && !gs.cutscene && !game::PrivateRoom(gs) && !(gs.lo & kBossBattle) && since_faint > 10000 &&
+                     game::Get().boss_area_start && game::Get().boss_area_ready;
+    for (int i = 0; list && i < n && i < 1024; ++i) {
+        void* a = Rd<void*>(list, std::size_t(i) * 8);
+        if (!a) continue;
+        struct { double v[3]; } at = Rd<decltype(at)>(a, kAreaPos);
+        const double d = Dist(at.v, me);
+        if (!(d <= kAreaLogM)) continue;
+        const Guid guid = Rd<Guid>(a, kAreaGuid);
+        const std::string name = HexBytes(guid.data(), 16);
+        if (s_seen.insert(name).second)
+            LOG("[area] boss area %s at %.0f %.0f %.0f, %.0f m from you, radius %.0f, flags %s", name.c_str(), at.v[0], at.v[1], at.v[2], d,
+                Rd<float>(a, kAreaRadius), Hex(static_cast<char*>(a) + kAreaFlags, 5).c_str());
+        if (!may || d > kAreaJoinM) continue;
+        for (BossAreas::One& o : g_areas.list) {
+            if (o.done || o.guid != guid) continue;
+            static std::string s_refused;
+            const int ready = AreaReady(a);
+            if (ready == 0) {  // asked again as long as the partner is in it
+                if (s_refused != name) LOG("[area] boss area %s is on for a partner; the game does not let it start here now", name.c_str());
+                s_refused = name;
+                return;
+            }
+            o.done = true, s_refused.clear();
+            const bool ok = ready > 0 && StartArea(guid);
+            const bool started = ok && Rd<void*>(mgr, kAreaOn) == a;
+            LOG("[area] boss area %s, on for a partner, %.0f m from you: %s", name.c_str(), d,
+                started ? "STARTED here too" : ok ? "the game did not start it" : "FAULT, shared enemies off for this game run");
+            if (!ok) g_outcomes = false;
+            int by = 0;
+            while (by < 3 && !(o.who >> by & 1)) ++by;
+            if (started) feed::Post("BTs caught %s: the boss is here too", session::DisplayName(by).c_str());
+            return;
+        }
+    }
+}
+
 void LogPartnerCamps(int p, const net::Enemies& e, const double* me, bool have_me, unsigned long long now) {
     for (const net::EnemyCamp& rc : e.camps) {
+        if (rc.kind == net::kCampArea) continue;  // PartnerArea
         const std::string uuid = HexBytes(rc.uuid.data(), 16);
         const char* which = rc.kind == 2 ? "mech" : "MULE";
         MaybeForceAlert(p, rc, uuid, which, me, have_me, now);
@@ -1505,6 +1710,8 @@ void ReceiveReports(const double* me, bool have_me, unsigned long long now) {
         else {
             g_partner_pos[p] = {};
             g_partner_camps[p].clear();
+            g_areas.Report(p, nullptr);
+            g_area_by[p].clear();
         }
     }
     for (auto it = g_alert_forced.begin(); it != g_alert_forced.end();) {
@@ -1524,7 +1731,7 @@ void ReceiveReports(const double* me, bool have_me, unsigned long long now) {
             if (!collected) MuleCandidates(&here, &ents), collected = true;
             LogPartnerDefeat(p, *it, here, ents);
         }
-        if (connected & (1u << p)) LogPartnerCamps(p, e, me, have_me, now);
+        if (connected & (1u << p)) LogPartnerCamps(p, e, me, have_me, now), PartnerArea(p, e);
     }
     const SyncCounts& c = g_counts;
     if (now - g_counts_ms >= 60000 && (c.match || c.too_far || c.cid_only || c.none || c.not_looked)) {
@@ -1797,20 +2004,24 @@ void Tick(void* local_entity, unsigned long long now) {
         }
     }
     if (!have_me) {
+        g_areas.Again();  // after a load you join the others' boss area again
         if (g_report_dirty) PublishReport();  // a defeat logged just before a load still goes out
         return;
     }
     g_cutscene_now = gs.cutscene;
     ReceiveReports(me, have_me, now);  // also in cutscenes (nothing is applied in one)
     RetryPending(GetTickCount64());
+    static unsigned long long s_faint_ms = 0;
+    if (gs.lo & (1ull << 41 | 1ull << 42)) s_faint_ms = now, g_areas.Again();  // PlayerDied, PlayerFainted
+    const unsigned long long since_faint = s_faint_ms ? now - s_faint_ms : ~0ull;
+    AreaTick(me, gs, now, since_faint);
     if (gs.cutscene) {
         if (g_report_dirty) PublishReport();
         return;
     }
+    ApplyBtKills(now);
     BossTick(me, local_entity, gs.lo, now);
-    static unsigned long long s_faint_ms = 0;
-    if (gs.lo & (1ull << 41 | 1ull << 42)) s_faint_ms = now;  // PlayerDied, PlayerFainted
-    if (!game::PrivateRoom(gs)) SyncMules(me, now, s_faint_ms ? now - s_faint_ms : ~0ull);
+    if (!game::PrivateRoom(gs)) SyncMules(me, now, since_faint);
     if (now - g_camps_ms >= 500) {
         g_camps_ms = now;
         const bool summary = now - g_camp_summary_ms >= 60000;

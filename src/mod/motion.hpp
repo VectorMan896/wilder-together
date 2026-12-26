@@ -25,6 +25,15 @@ struct AnimVars {
 // Start-up thread, after Resolve and hooks::Init. False (logged) if the address is missing: the body then stays idle.
 bool InstallBodyMotion();
 
+// Game thread, every frame while it lasts (it ends by itself 0.2 s after the last call): the local player's own steps, `rate` times
+// as long. The game still sweeps them against walls and slopes.
+void Hurry(void* local, double rate);
+// What the steps were since the last call, before they were made longer, and the fastest speed the animation was told.
+struct Steps {
+    double metres = 0, seconds = 0, told = 0;
+};
+Steps TakeSteps();
+
 // Game thread. Body `slot`'s mover ([body+0xC0], a DSPlayerMover), or null before the body is removed. Each slot
 // (1..3, docs/three-player.md) has its own velocity, smoother and animation state; a new body resets its slot's.
 void SetBodyMover(int slot, void* body);

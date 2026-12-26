@@ -14,6 +14,8 @@ struct Config {
     std::string host_address;  // guest: the host's IPv4 address or host name
     std::string join_code;     // optional, both: empty (the default) = no code, anyone who reaches the host's port joins;
                                // a fixed code here must be the same on every PC (it is the link key)
+    bool steam = false;        // host: friends may join over Steam too, with steam_code (steam.cpp)
+    std::string steam_code;    // host: made when it is first needed, then kept, so a guest's saved address stays good
     int max_players = 3;       // host: players at once, the host included (2..4; 4 only for tests): one guest more is
                                // told "full". 2 = the two-player mod's limit
     std::string overlay_key = "Delete";  // the key that shows / hides the co-op window (a name from OverlayKeyCode)
@@ -29,7 +31,7 @@ struct Config {
     bool porter_names = true;    // both: a piece another player put down shows their name on its label (porters.cpp)
     bool block_online = true;    // each game: the game's own online system never signs in (offline.cpp)
     bool welcome = true;         // each game: what is new in a build, once, in the game's dialog (notice.cpp)
-    std::uint8_t suit_colour = 0;  // each game: your suit's colour, 0 = by player number, 1..4 blue, purple, amber, teal
+    std::uint8_t suit_colour = 0;  // each game: your suit's colour, 0 = by player number, else bodies::SuitColour + 1
     bool ingame_menu = true;     // each game: overlay_key opens the co-op menu drawn inside the game (0: the separate window)
     bool overlay_log = true;     // both: log the swapchain, window input and the game's toasts (in-game overlay stage 0)
     bool enemy_log = true;       // both: log enemies' knock-outs, camps' alert and nearby MULEs (reads only)

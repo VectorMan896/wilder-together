@@ -1,10 +1,13 @@
 #include "mod/config.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <iterator>
 #include <utility>
 #include <vector>
+
+#include "mod/bodies_logic.hpp"
 
 namespace ds2coop {
 
@@ -20,7 +23,7 @@ const char kDefaultConfigText[] =
     "port=47823\n"
     "\n"
     "; guest only: the host's address (a Tailscale / ZeroTier address, or a public IP with a forwarded port);\n"
-    "; leave it empty to find the host on your network\n"
+    "; leave it empty to find the host on your network. Or the code a host on Steam gave you\n"
     "host_address=\n"
     "\n"
     "; host only: players at once, you included (2, 3 or 4). Guests beyond it are told the session is full\n"
@@ -29,6 +32,13 @@ const char kDefaultConfigText[] =
     "; optional, both players: a fixed join code (the same on every PC). Empty = no code: anyone who reaches the\n"
     "; host's port can join, and the guests simply connect (no code to copy)\n"
     "join_code=\n"
+    "\n"
+    "; host only: 1 = friends can join over Steam too, with a code or an invitation from the co-op menu. Everybody\n"
+    "; needs the game from Steam, signed in\n"
+    "steam=0\n"
+    "\n"
+    "; host only: the secret part of your Steam code, made by the mod. Empty it before the game starts for a new one\n"
+    "steam_code=\n"
     "\n"
     "; the key that shows / hides the co-op window in the game: F1..F24, Home, End, PageUp, PageDown, Insert, ...\n"
     "overlay_key=Delete\n"
@@ -114,7 +124,8 @@ const char kDefaultConfigText[] =
     "welcome=1\n"
     "\n"
     "; each game: your suit's light colour, as the others see it too: 0 = by player number (host blue, guests purple\n"
-    "; and amber), 1 blue, 2 purple, 3 amber, 4 teal. The Settings tab of the menu changes it\n"
+    "; and amber), 1 blue, 2 purple, 3 amber, 4 teal, 5 green, 6 red, 7 pink, 8 yellow, 9 lime, 10 white.\n"
+    "; The Settings tab of the menu changes it\n"
     "suit_colour=0\n"
     "\n"
     "; test builds: 1 writes the play-session log (cargo, menus, tutorials, story flags) into the run's log\n"
@@ -167,6 +178,12 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             else c.port = static_cast<std::uint16_t>(p);
         } else if (k == "host_address") {
             c.host_address = v;
+        } else if (k == "steam") {
+            if (v == "0") c.steam = false;
+            else if (v == "1") c.steam = true;
+            else warn("steam: '" + v + "' is not 0 or 1");
+        } else if (k == "steam_code") {
+            c.steam_code = v;
         } else if (k == "join_code") {
             c.join_code = v;
         } else if (k == "max_players") {
@@ -196,8 +213,10 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             else if (v == "1") c.porter_names = true;
             else warn("porter_names: '" + v + "' is not 0 or 1");
         } else if (k == "suit_colour") {
-            if (v.size() == 1 && v[0] >= '0' && v[0] <= '4') c.suit_colour = static_cast<std::uint8_t>(v[0] - '0');
-            else warn("suit_colour: '" + v + "' is not 0 to 4");
+            int n = -1;
+            const auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (error == std::errc{} && end == v.data() + v.size() && n >= 0 && n <= bodies::kSuitColourChoices) c.suit_colour = static_cast<std::uint8_t>(n);
+            else warn("suit_colour: '" + v + "' is not 0 to " + std::to_string(bodies::kSuitColourChoices));
         } else if (k == "welcome") {
             if (v == "0") c.welcome = false;
             else if (v == "1") c.welcome = true;
@@ -351,6 +370,7 @@ std::string UpdateConfigText(const std::string& text, const Config& c) {
     const char* role = c.role == CoopRole::host ? "host" : c.role == CoopRole::guest ? "guest" : "off";
     const std::pair<std::string, std::string> keys[] = {
         {"role", role}, {"port", std::to_string(c.port)}, {"host_address", c.host_address}, {"join_code", c.join_code},
+        {"steam", c.steam ? "1" : "0"}, {"steam_code", c.steam_code},
         {"friendly_fire", c.friendly_fire ? "1" : "0"}, {"welcome", c.welcome ? "1" : "0"},
         {"suit_colour", std::to_string(c.suit_colour)}, {"power_key", c.power_key}};
     bool done[std::size(keys)] = {};

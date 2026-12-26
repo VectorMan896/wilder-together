@@ -40,6 +40,9 @@ void SetSoundListener(const double pos[3]);  // game thread
 // wrapped. SilenceSounds: nothing of `entity` (a copy's body, or your player for slot 0) is heard until it is given null.
 void WrapPlayerSounds(void* player, void* worn);  // game thread
 void SilenceSounds(int slot, const void* entity);
+// Start-up thread. Some sounds (the exoskeleton) are started past those messages: while you are silent, nothing the game starts at
+// your place is played. Logged by event number (docs/re/catalog/sounds.txt has the names).
+void InstallSoundWatch();
 unsigned SoundsDropped();
 unsigned SoundsPlayed();
 

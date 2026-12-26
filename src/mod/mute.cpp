@@ -3,16 +3,20 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
 
 #include "mod/bodies_logic.hpp"
 #include "mod/game.hpp"
+#include "mod/hooks.hpp"
 #include "mod/log.hpp"
 
 namespace ds2coop::game {
@@ -680,6 +684,56 @@ void WrapPlayerSounds(void* player, void* worn) {
         for (void* child : ChildEntities(root)) UnderLock(child, false, false, false, player);
     }
 }
+namespace {
+// Where the game puts its sound objects while you are silent. Written and read without a lock: a torn entry costs one sound.
+struct Placed {
+    std::atomic<std::uint64_t> object{0};
+    std::atomic<double> x{0}, y{0};
+};
+Placed g_placed[4096];
+Placed& PlacedOf(std::uint64_t object) { return g_placed[(object * 0x9E3779B97F4A7C15ull) >> 52]; }
+std::mutex g_events_lock;
+std::map<std::uint32_t, int> g_events[2];  // the events the game started while you were silent: at your place (dropped), elsewhere
+
+using PlaceFn = int(__cdecl*)(std::uint64_t object, const void* transform, int flags);
+PlaceFn g_place = nullptr;
+int __cdecl PlaceDetour(std::uint64_t object, const void* transform, int flags) {
+    if (g_silent[0].load(std::memory_order_relaxed) && transform) {
+        double at[3];  // Wwise's: two vectors of floats, then x, z, y
+        std::memcpy(at, static_cast<const char*>(transform) + 24, sizeof(at));
+        Placed& p = PlacedOf(object);
+        p.object.store(object), p.x.store(at[0]), p.y.store(at[2]);
+    }
+    return g_place(object, transform, flags);
+}
+
+using PostFn = unsigned(__cdecl*)(unsigned event, std::uint64_t object, unsigned flags, void* callback, void* cookie, unsigned externals,
+                                  void* external, unsigned playing);
+PostFn g_post = nullptr;
+unsigned __cdecl PostDetour(unsigned event, std::uint64_t object, unsigned flags, void* callback, void* cookie, unsigned externals,
+                            void* external, unsigned playing) {
+    if (const void* me = g_silent[0].load(std::memory_order_relaxed)) {
+        const Placed& p = PlacedOf(object);
+        double at[2] = {};
+        // At any depth: the character is far below you then.
+        const bool here = p.object.load() == object && Read(me, 0xE8, &at) && std::hypot(p.x.load() - at[0], p.y.load() - at[1]) < 1.5;
+        {
+            std::lock_guard<std::mutex> l(g_events_lock);
+            ++g_events[here ? 0 : 1][event];
+        }
+        if (here) return 0;  // not playing
+    }
+    return g_post(event, object, flags, callback, cookie, externals, external, playing);
+}
+}  // namespace
+void InstallSoundWatch() {
+    const auto exported = [](const char* name) { return reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(nullptr), name)); };
+    void* const post = exported("?PostEvent@SoundEngine@AK@@YAII_KIP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXIPEAUAkExternalSourceInfo@@I@Z");
+    void* const place = exported("?SetPosition@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEBVAkWorldTransform@@W4AkSetPositionFlags@@@Z");
+    const bool ok = post && place && hooks::Create("sound_place", reinterpret_cast<PlaceFn>(place), &PlaceDetour, &g_place) &&
+                    hooks::Create("sound_post", reinterpret_cast<PostFn>(post), &PostDetour, &g_post);
+    LOG("[sound] other sounds at your place under the ground: %s", ok ? "silenced" : "NOT silenced");
+}
 void SilenceSounds(int slot, const void* entity) {
     if (!bodies::ValidSlot(slot) && slot != 0) return;
     if (g_silent[slot].exchange(entity) == entity || entity || slot) return;
@@ -687,6 +741,20 @@ void SilenceSounds(int slot, const void* entity) {
     for (int n = 0; n < kSoundNames; ++n)
         if (const unsigned count = g_silenced[n].exchange(0)) text += "  " + std::to_string(count) + " " + kSoundMessages[n];
     LOG("[sound] under the ground, of yours kept silent:%s", text.empty() ? " none" : text.c_str());
+    std::map<std::uint32_t, int> events[2];
+    {
+        std::lock_guard<std::mutex> l(g_events_lock);
+        for (int k = 0; k < 2; ++k) events[k].swap(g_events[k]);
+    }
+    for (int k = 0; k < 2; ++k) {
+        text.clear();
+        for (const auto& [id, n] : events[k]) {
+            char one[32];
+            std::snprintf(one, sizeof(one), " %08X x%d", id, n);
+            if (text.size() < 1500) text += one;
+        }
+        LOG("[sound] under the ground, %s: %zu events:%s", k ? "played, elsewhere" : "silenced at your place", events[k].size(), text.c_str());
+    }
 }
 void SetSoundListener(const double pos[3]) {
     for (int k = 0; k < 3; ++k) g_listener[k].store(pos[k], std::memory_order_relaxed);

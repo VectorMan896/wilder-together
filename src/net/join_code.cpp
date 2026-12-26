@@ -1,6 +1,7 @@
 #include "net/join_code.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "net/crypto.hpp"
@@ -40,6 +41,30 @@ std::string Format(const std::string& normalized) {
         out += normalized[i];
     }
     return out;
+}
+
+bool ParseSteam(const std::string& text, SteamAddress* out) {
+    const auto at = text.find('@');
+    if (at == std::string::npos) return false;
+    const std::string id = text.substr(at + 1);
+    out->code = Normalize(text.substr(0, at));
+    if (out->code.empty() || id.size() != 17 || id.find_first_not_of("0123456789") != std::string::npos) return false;
+    out->host = std::strtoull(id.c_str(), nullptr, 10);
+    return out->host >> 32 == 0x01100001;  // a person's account
+}
+
+std::string FormatSteam(const std::string& code, std::uint64_t host) {
+    const std::string n = Normalize(code);
+    return n.empty() ? "" : Format(n) + "@" + std::to_string(host);
+}
+
+std::string FromInvite(const std::string& text) {
+    const auto at = text.find(kInvite);
+    if (at == std::string::npos) return {};
+    const std::size_t from = at + sizeof(kInvite) - 1;
+    const std::string address = text.substr(from, text.find_first_of(" \"", from) - from);
+    SteamAddress a;
+    return ParseSteam(address, &a) ? address : "";
 }
 
 }  // namespace ds2coop::join_code

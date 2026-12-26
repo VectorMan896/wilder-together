@@ -73,6 +73,7 @@
 #include "mod/threep_logic.hpp"
 #include "mod/trace.hpp"
 #include "mod/weapons.hpp"
+#include "mod/steam.hpp"
 #include "net/pose.hpp"
 #include "net/pulses.hpp"
 
@@ -312,6 +313,7 @@ void SyncPlayers(ULONGLONG now) {
     if (session::Active() && now - s_gear_ms >= 100) {
         s_gear_ms = now;
         net::Gear gear;
+        static_assert(net::Gear::kColours == bodies::kSuitColourChoices);
         gear.colour = game::SuitChoice();
         game::BootsState boots;
         if (entity && game::ReadBoots(entity, &boots)) {
@@ -395,6 +397,7 @@ void SyncPlayers(ULONGLONG now) {
     pickups::Tick(entity, now);
     enemies::Tick(entity, now);
     feed::Tick(entity != nullptr);
+    steam::Tick();
     storage::Tick(entity, now);
     posts::Tick(entity, now);
     if (entity) weather::Tick(now);

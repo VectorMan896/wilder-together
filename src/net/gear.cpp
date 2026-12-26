@@ -58,7 +58,7 @@ bool DecodeGear(std::span<const std::uint8_t> in, Gear* out) {
     if ((!(in[1] & Gear::kHasShown) && shown) || (shown & ~Gear::kShownMask)) return false;
     if (!(in[1] & Gear::kHasShown) && (in[58] || in[59])) return false;
     const bool pitch = (in[1] & Gear::kHasScanDir) && (shown & Gear::kFlashlight);
-    if ((in[1] & ~kKnown) || (in[40] & ~0x0F) || in[41] > 4 || (in[46] & ~0x0F) || (in[47] && !pitch)) return false;
+    if ((in[1] & ~kKnown) || (in[40] & ~0x0F) || in[41] > Gear::kColours || (in[46] & ~0x0F) || (in[47] && !pitch)) return false;
     if (!(in[1] & Gear::kHasLights) && in[46]) return false;
     if (in[49] & ~3) return false;
     if (!(in[1] & Gear::kHasEquip) && (in[48] || in[49] || in[50] || in[51])) return false;

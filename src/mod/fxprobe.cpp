@@ -1,12 +1,19 @@
 #include "mod/fxprobe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 
+#include <windows.h>
+
+#include "mod/castindex.hpp"
 #include "mod/game.hpp"
+#include "mod/hooks.hpp"
 #include "mod/log.hpp"
 
 namespace ds2coop::fxprobe {
@@ -98,12 +105,94 @@ void Running(const void* e, const char* what, Seen& s) {
     if (g_lines < 600) ++g_lines, LOG("[fx] %s %p runs:%s", what, e, now.empty() ? " nothing" : now.c_str());
 }
 
+// ---- the effects of a cutscene (which one is Higgs's teleport, public #33) ----
+std::atomic<unsigned long long> g_scene{0};  // when the cutscene that plays now began, 0: none
+std::mutex g_scene_lock;
+std::set<std::pair<void*, void*>> g_scene_seen;  // (entity, effect resource) of this cutscene
+int g_scene_starts = 0;
+constexpr std::size_t kSceneLines = 300;  // per cutscene
+
+std::string Text(const void* p) {
+    std::string s;
+    for (std::size_t k = 0; p && k < 80; ++k) {
+        const char c = Rd<char>(p, k);
+        if (c < 0x21 || c > 0x7E) break;
+        s += c;
+    }
+    return s;
+}
+
+std::string Key(const void* resource) {
+    std::uint8_t k[16]{};
+    char s[33]{};
+    if (resource) game::ReadMemory(static_cast<const char*>(resource) + 0x10, k, sizeof(k));
+    for (int i = 0; i < 16; ++i) std::snprintf(s + i * 2, 3, "%02X", k[i]);
+    return s;
+}
+
+std::string Who(void* entity) {
+    const std::string key = Key(Rd<void*>(Rd<void*>(entity, 0x68), 0));
+    const auto* look = castload::LookOf(key);
+    return std::string(game::ClassName(entity)) + " " + key + (look ? " (" + std::string(look->who) + ")" : "");
+}
+
+// The name an entity's own list has for the effect, or "".
+std::string NameOnList(void* entity, void* effect) {
+    const void* entries = Rd<void*>(Rd<void*>(Rd<void*>(entity, 0xD8), 0xB0), 0x18);
+    const auto n = std::clamp(Rd<std::int32_t>(entries, 0), 0, 1024);
+    for (int i = 0; i < n; ++i) {
+        const void* entry = Rd<void*>(Rd<void*>(entries, 8), i * std::size_t{8});
+        const bool group = game::IsClass(entry, "ArtPartsEffectGroupResource");
+        if (!group && !game::IsClass(entry, "ArtPartsEffectResource")) continue;
+        bool hit = !group && Rd<void*>(entry, 0x70) == effect;
+        const auto children = group ? std::clamp(Rd<std::int32_t>(entry, 0x70), 0, 64) : 0;
+        for (int k = 0; k < children && !hit; ++k)
+            hit = Rd<void*>(Rd<void*>(Rd<void*>(entry, 0x78), k * std::size_t{8}), 0x70) == effect;
+        if (hit) return Text(Rd<void*>(entry, 0x20));
+    }
+    return {};
+}
+
+// Any thread, before the component is made.
+void NoteSceneEffect(void* entity, void* resource, unsigned long long began) {
+    const std::string cls = game::ClassName(resource);  // a copy: its buffer is used again below
+    if (cls.find("Effect") == cls.npos && cls.find("Particle") == cls.npos && cls.find("Warp") == cls.npos) return;
+    {
+        std::lock_guard<std::mutex> l(g_scene_lock);
+        ++g_scene_starts;
+        if (g_scene_seen.size() >= kSceneLines || !g_scene_seen.emplace(entity, resource).second) return;
+    }
+    const std::string name = NameOnList(entity, resource), own = Text(Rd<void*>(resource, 0x20));
+    double at[3]{};  // read plainly: a fault in the game's own function would turn the player features off
+    game::ReadMemory(static_cast<char*>(entity) + 0xE8, at, sizeof(at));
+    void* parent = Rd<void*>(entity, 0x80);
+    LOG("[fx] scene +%.1f s: %s starts %s %s %s, at %.1f %.1f %.1f%s%s", (GetTickCount64() - began) / 1000.0, Who(entity).c_str(), cls.c_str(),
+        Key(resource).c_str(), !name.empty() ? name.c_str() : !own.empty() ? own.c_str() : "(no name)", at[0], at[1], at[2],
+        parent ? ", part of " : "", parent ? Who(parent).c_str() : "");
+}
+
+using AddFn = void*(__fastcall*)(void* entity, void* resource, void* uuid);
+AddFn g_add = nullptr;
+void* __fastcall AddDetour(void* entity, void* resource, void* uuid) {
+    if (const auto began = g_scene.load(std::memory_order_relaxed); began && entity && resource) NoteSceneEffect(entity, resource, began);
+    return g_add(entity, resource, uuid);
+}
+
+void SceneTick(unsigned long long now_ms) {
+    const bool on = game::ReadGameState().cutscene;
+    if (on == (g_scene.load() != 0)) return;
+    std::lock_guard<std::mutex> l(g_scene_lock);
+    if (!on) LOG("[fx] scene over: %d effect starts, %zu different", g_scene_starts, g_scene_seen.size());
+    g_scene_seen.clear(), g_scene_starts = 0;
+    g_scene = on ? now_ms : 0;
+}
+
 }  // namespace
 
-void* Board() {
-    for (const auto& [e, s] : g_seen)
-        if (IsBoard(e)) return e;
-    return nullptr;
+void Install() {
+    void* const f = game::Get().component_add;
+    LOG("[fx] cutscene effects: %s", f && hooks::Create("component_add", reinterpret_cast<AddFn>(f), &AddDetour, &g_add)
+                                         ? "logged" : "not logged (address missing)");
 }
 
 void NoteEntity(void* entity) {
@@ -111,6 +200,7 @@ void NoteEntity(void* entity) {
 }
 
 void Tick(void* local_entity, unsigned long long now_ms) {
+    SceneTick(now_ms);
     static bool s_loading = false;
     const bool loading = game::ReadGameState().loading;
     if (loading && !s_loading) g_seen.clear();  // the load frees them
@@ -119,6 +209,7 @@ void Tick(void* local_entity, unsigned long long now_ms) {
     if (!local_entity || loading || now_ms < s_next) return;
     s_next = now_ms + 100;
     g_seen.try_emplace(local_entity);
+    if (void* ridden = Rd<void*>(local_entity, 0x80); ridden && IsBoard(ridden)) g_seen.try_emplace(ridden);  // one built before the load ended was forgotten (b9c5d55, 14:45)
     for (auto it = g_seen.begin(); it != g_seen.end();) {
         auto& [e, s] = *it;
         const bool board = IsBoard(e);

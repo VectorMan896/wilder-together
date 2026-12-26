@@ -498,7 +498,7 @@ std::uint8_t Nearest(const Vec4& c, const Vec4 table[4]) {
     return static_cast<std::uint8_t>(best);
 }
 
-// A player's normal colour (bodies_logic.hpp: purple, amber, teal) at the brightness of the game's blue; blue as is.
+// A player's normal colour (bodies_logic.hpp) at the brightness of the game's blue; blue as is.
 Vec4 Tint(const Vec4& blue, bodies::SuitColour c) {
     float rgb[3];
     bodies::TintRgb(c, Level(blue), rgb);
@@ -719,9 +719,8 @@ void TintOwnSuit(bodies::SuitColour own) {
     const Vec4 ps = Tint(g_tint.suit_blue, own), pb = Tint(g_tint.battery_blue, own);
     std::memcpy(system + 0x130, &ps, sizeof(Vec4));
     std::memcpy(palette, &pb, sizeof(Vec4));
-    LOG("[outfit] your suit's blue is %s (you are player %d): strips %.2f %.2f %.2f, battery %.2f %.2f %.2f",
-        own == bodies::SuitColour::purple ? "purple" : own == bodies::SuitColour::amber ? "amber" : "teal",
-        own == bodies::SuitColour::purple ? 2 : own == bodies::SuitColour::amber ? 3 : 4, ps.v[0], ps.v[1], ps.v[2],
+    LOG("[outfit] your suit's blue is %s: strips %.2f %.2f %.2f, battery %.2f %.2f %.2f",
+        bodies::SuitColourName(own), ps.v[0], ps.v[1], ps.v[2],
         pb.v[0], pb.v[1], pb.v[2]);
 }
 

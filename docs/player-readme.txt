@@ -12,6 +12,8 @@ Play
   2. Host: pick Host, Connect. Allow it if Windows Firewall asks.
   3. Guests: pick Join, Connect. On the same network the host is found by itself. Over the internet type the host's
      address first (Tailscale, or the public IP with UDP port 47823 forwarded).
+  Over Steam (new; the game from Steam, signed in): the host ticks "Friends can join over Steam", presses Connect, and
+  invites a friend or copies the code, which the friend pastes as the host's address. No port or VPN is needed.
 
 Good to know
   - Without a join_code, anyone who can reach the host's port can join: host only for people you trust.

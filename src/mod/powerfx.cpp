@@ -53,7 +53,7 @@ struct Emitter {
 std::array<Emitter, 16> emitters;
 const Engine* engine{};
 
-void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time now) {
+void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time now, bool quiet) {
     static Engine api;
     if (!api.ready || !api.ready()) return;
     engine = &api;
@@ -69,11 +69,12 @@ void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time 
         const auto volume = api.volume(id, 0, gain);  // DS2's default listener
         const Cue cue = SoundFor(step);
         if (placed == kSuccess && volume == kSuccess) {
-            for (const char* name : {cue.name, cue.alternate}) {
+            for (const char* name : {cue.name, cue.alternate, cue.last}) {
+                if (!name) continue;
                 e.playing = api.post(name, id, 0, nullptr, nullptr, 0, nullptr, 0);
                 if (e.playing) {
-                    e.until = now + 4000;
-                    LOG("[power-fx] %s step %u posted %s at %.1f %.1f %.1f, gain %.2f, playing %u",
+                    e.until = now + (step == under ? 1500 : 4000);  // many splashes: their emitters are soon free again
+                    if (!quiet) LOG("[power-fx] %s step %u posted %s at %.1f %.1f %.1f, gain %.2f, playing %u",
                         source < 0 ? "local" : "peer", unsigned(step), name, pos[0], pos[1], pos[2], gain, e.playing);
                     return;
                 }
@@ -87,7 +88,7 @@ void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time 
 
 }  // namespace
 
-void Play(int source, std::uint8_t step, const double pos[3]) {
+void Play(int source, std::uint8_t step, const double pos[3], bool quiet) {
     if (!SoundFor(step).name) return;
     const auto state = game::ReadGameState();
     if (!state.known || state.loading || state.cutscene || game::PrivateRoom(state)) return;
@@ -103,7 +104,7 @@ void Play(int source, std::uint8_t step, const double pos[3]) {
     const auto gain = Gain(distance);
     if (!gain) return;
     const Time now = GetTickCount64();
-    Sound(source, step, pos, gain, now);
+    Sound(source, step, pos, gain, now, quiet);
 }
 
 void Tick(Time now) {

@@ -15,6 +15,7 @@
 #include "mod/castload.hpp"
 #include "mod/config.hpp"
 #include "mod/log.hpp"
+#include "mod/motion.hpp"
 #include "mod/mute.hpp"
 #include "mod/nametag.hpp"
 #include "mod/powerfx.hpp"
@@ -25,8 +26,7 @@ namespace ds2coop::abilities {
 namespace {
 using perks::Character;
 
-constexpr Time kSinkMs = 500, kRiseMs = 400, kHoldMs = 250, kJumpDelayMs = 250;
-constexpr double kDeep = 2.0, kRiseFrom = 1.2;  // longer: the game has her fall and land hard (aff60a7: no walking for 4 s)
+constexpr Time kJumpDelayMs = 250;
 
 std::atomic<int> g_key{0};  // the menu changes it while the other threads read it
 std::atomic<bool> g_pressed{false};
@@ -62,15 +62,13 @@ bool Ground(void* entity, const game::WorldTransform& like, Point p, double* z) 
 // Everything of a body that is drawn, out of sight; asked every frame, because the game and the mod show parts again.
 struct Unseen {
     std::vector<void*> list;
-    void Hide(std::initializer_list<void*> roots) {
-        for (void* root : roots) {
-            if (!root || !game::IsKindOf(root, ".?AVEntity@@")) continue;
-            std::vector<void*> parts = game::ChildEntities(root);
-            parts.push_back(root);
-            for (void* p : parts)
-                if (!game::EntityHiddenOverride(p) && game::SetEntityHidden(p, true) &&
-                    std::find(list.begin(), list.end(), p) == list.end()) list.push_back(p);
-        }
+    void Hide(void* body) {
+        if (!body || !game::IsKindOf(body, ".?AVEntity@@")) return;
+        std::vector<void*> parts = game::ChildEntities(body);
+        parts.push_back(body);
+        for (void* p : parts)
+            if (!game::EntityHiddenOverride(p) && game::SetEntityHidden(p, true) &&
+                std::find(list.begin(), list.end(), p) == list.end()) list.push_back(p);
     }
     void Show() {
         for (void* p : list)
@@ -80,7 +78,7 @@ struct Unseen {
 };
 
 void Tell(void* entity, Step step, const game::WorldTransform& t, int region = 0, int map = 0) {
-    fx::Play(-1, step, t.pos);
+    if (step != under) fx::Play(-1, step, t.pos);  // the splashes have their own
     fx::Transition(0, entity, step, t.pos, GetTickCount64());
     if (!session::Active()) return;
     net::WorldEvent e;
@@ -97,14 +95,16 @@ struct Mine {
     // a jump on its way
     Point from{}, target{};
     Time jump_at = 0, check_at = 0;
-    bool back = false;
+    bool back = false, fell = false;
     // the dive
-    enum class Phase { none, sink, hold, walk, rise } phase = Phase::none;
+    enum class Phase { none, sink, walk, rise } phase = Phase::none;
     Time phase_at = 0;
     void* entity = nullptr;
     void* worn = nullptr;
-    game::WorldTransform start{};
     Unseen unseen;
+    double eye = 0, eye_low = 0;  // the camera above the player as she dives, and its lowest while she sinks
+    double walked = 0;  // under the ground, and where she was last
+    Point last{};
     std::string note;
     Time note_until = 0;
 };
@@ -144,7 +144,8 @@ void PressFragile(void* entity, const game::WorldTransform& t, Time now) {
 void TickFragile(void* entity, const game::WorldTransform& t, Time now) {
     if (g.jump_at && now >= g.jump_at) {
         g.jump_at = 0;
-        PlaceAt(entity, t, g.target);
+        PlaceAt(entity, t, {g.target.x, g.target.y, g.target.z + kLandAbove});
+        g.fell = false;
         g.back ? g.jumps.Back(now) : g.jumps.Jumped(now, g.from);
         g.check_at = now + 1000;
         game::WorldTransform there = t;
@@ -152,7 +153,9 @@ void TickFragile(void* entity, const game::WorldTransform& t, Time now) {
         Tell(entity, jump_in, there);
         LOG("[power] Fragile jumped %s %.1f m to %.1f %.1f %.1f", g.back ? "back" : "ahead", g.from.Distance(g.target), g.target.x, g.target.y,
             g.target.z);
-    } else if (g.check_at && now >= g.check_at) {
+    } else if (g.check_at && now < g.check_at) {
+        g.fell |= game::Falling(entity);
+    } else if (g.check_at) {
         g.check_at = 0;
         const Point me = At(t);
         if (me.z < g.target.z - 5) {  // through the ground, or off an edge
@@ -160,11 +163,21 @@ void TickFragile(void* entity, const game::WorldTransform& t, Time now) {
             g.jumps.home_until = 0;
             Note(now, "No hold there: back again");
             LOG("[power] Fragile fell %.1f m after the jump: put back", g.target.z - me.z);
-        } else LOG("[power] Fragile landed, %.1f m from the spot", me.Distance(g.target));
+        } else LOG("[power] Fragile landed, %.1f m from the spot, %s", me.Distance(g.target), g.fell ? "after a fall" : "without a fall");
     }
 }
 
+bool Eye(game::WorldTransform* cam) {
+    float fov = 0;
+    return nametag::Camera(cam, &fov);
+}
+
 void EndDive(Time now, const char* how) {
+    const game::Steps own = game::TakeSteps();
+    if (own.seconds > 0)
+        LOG("[power] under the ground: her own steps %.1f m in %.1f s, moved %.1f m; the animation was told %.1f m/s at most", own.metres,
+            own.seconds, g.walked, own.told);
+    game::SinkFollower(g.entity, 0);
     g.unseen.Show();
     g.phase = Mine::Phase::none;
     g.dive.End(now, kDiveRestMs);
@@ -172,13 +185,10 @@ void EndDive(Time now, const char* how) {
 }
 
 void Rise(const game::WorldTransform& t, Time now) {
-    double z = t.pos[2];
-    if (Ground(g.entity, t, At(t), &z)) g.start = t, g.start.pos[2] = z;
-    else g.start = t;  // over water or in the air: up right here
     g.phase = Mine::Phase::rise, g.phase_at = now;
-    PlaceAt(g.entity, g.start, {g.start.pos[0], g.start.pos[1], g.start.pos[2] - kRiseFrom});
     g.unseen.Show();
-    Tell(g.entity, up, g.start);
+    game::SinkFollower(g.entity, SunkUp(0));
+    Tell(g.entity, up, t);
 }
 
 void PressTomorrow(void* entity, const game::WorldTransform& t, Time now) {
@@ -187,38 +197,35 @@ void PressTomorrow(void* entity, const game::WorldTransform& t, Time now) {
     double z = 0;
     if (!g.dive.Can(now)) return Note(now, "She has to rest first");
     if (!Ground(entity, t, At(t), &z)) return Note(now, "Stand on the ground first");
-    g.entity = entity, g.worn = castload::WornEntity(), g.start = t;
+    g.entity = entity, g.worn = castload::WornEntity();
     g.phase = Mine::Phase::sink, g.phase_at = now;
+    game::WorldTransform cam{};
+    g.eye = g.eye_low = Eye(&cam) ? cam.pos[2] - t.pos[2] : 0;
     Tell(entity, dive, t);
     game::WrapPlayerSounds(entity, g.worn);
     LOG("[power] Tomorrow dives at %.1f %.1f %.1f", t.pos[0], t.pos[1], t.pos[2]);
 }
 
 void TickTomorrow(const game::WorldTransform& t, Time now) {
-    const Point s = At(g.start);
-    const double ms = static_cast<double>(now - g.phase_at);
-    const auto next = [&](Mine::Phase p) { g.phase = p, g.phase_at = now; };
-    switch (g.phase) {
-    case Mine::Phase::none: return;
-    case Mine::Phase::sink:
-        PlaceAt(g.entity, g.start, {s.x, s.y, s.z - kDeep * std::min(ms / kSinkMs, 1.0)});
-        if (ms < kSinkMs) return;
-        Tell(g.entity, under, g.start);
-        return next(Mine::Phase::hold);
-    case Mine::Phase::hold:  // the others hide her before her place comes up again
-        g.unseen.Hide({g.entity, g.worn});
-        PlaceAt(g.entity, g.start, {s.x, s.y, s.z - kDeep});
-        if (ms < kHoldMs) return;
-        PlaceAt(g.entity, g.start, s);  // unseen, she walks on the ground as always: walls, slopes and cargo stay the game's
-        g.dive.Start(now, kUnderMs, kDiveRestMs);
-        return next(Mine::Phase::walk);
-    case Mine::Phase::walk:
-        if (!g.dive.On(now)) return Rise(t, now);
-        return g.unseen.Hide({g.entity, g.worn});
-    case Mine::Phase::rise:
-        PlaceAt(g.entity, g.start, {s.x, s.y, s.z - kRiseFrom * (1 - std::min(ms / kRiseMs, 1.0))});
-        if (ms >= kRiseMs) EndDive(now, "ended: up again");
+    if (g.phase == Mine::Phase::none) return;
+    if (g.phase == Mine::Phase::walk && !g.dive.On(now)) return Rise(t, now);
+    const Time ms = now - g.phase_at;
+    if (g.phase == Mine::Phase::walk) {
+        game::Hurry(g.entity, kUnderRate);
+        g.walked += At(t).Distance(g.last), g.last = At(t);
     }
+    // The player's own body walks on, unseen with all it carries, so walls and slopes stay the game's. Its gear goes down and up
+    // with her (game.cpp PoseToSlotDetour) and is out of sight only while she is under.
+    if (g.phase == Mine::Phase::walk) g.unseen.Hide(g.entity);
+    if (game::WorldTransform cam{}; g.phase == Mine::Phase::sink && Eye(&cam)) g.eye_low = std::min(g.eye_low, cam.pos[2] - t.pos[2]);
+    game::SinkFollower(g.entity, g.phase == Mine::Phase::sink ? SunkDown(ms) : g.phase == Mine::Phase::walk ? kUnderDeep : SunkUp(ms));
+    if (g.phase == Mine::Phase::sink && ms >= kSinkMs) {
+        g.phase = Mine::Phase::walk, g.phase_at = now;
+        LOG("[power] Tomorrow is under; the camera sank %.2f m with her", g.eye - g.eye_low);
+        g.walked = 0, g.last = At(t);
+        g.dive.Start(now, kUnderMs, kDiveRestMs);
+        Tell(g.entity, under, t);
+    } else if (g.phase == Mine::Phase::rise && ms >= kRiseMs) EndDive(now, "ended: up again");
 }
 
 void PressRainy(void* entity, const game::WorldTransform& t, Time now) {
@@ -250,7 +257,8 @@ void SetText(Character who, bool ready, Time now) {
 struct Copy {
     Unseen unseen;
     void* body = nullptr;
-    Time hide_at = 0, show_at = 0;  // show_at: at the latest, should the "up" be lost
+    Time dive_at = 0, up_at = 0;
+    Time show_at = 0;  // at the latest, should the "up" be lost
 };
 Copy g_copies[bodies::kSlots];
 
@@ -260,19 +268,23 @@ void TickCopies(Time now) {
         if (!c.show_at) continue;
         void* body = game::BodyInSlot(slot);
         if (body != c.body || now >= c.show_at) {
+            game::SinkFollower(c.body, 0);
             c.unseen.Show();
             game::SilenceSounds(slot, nullptr);
             c = {};
-        } else if (c.hide_at && now >= c.hide_at) {
-            c.unseen.Hide({body, castload::DressedEntity(slot)});
-            game::SilenceSounds(slot, body);
+            continue;
         }
+        const double sunk = c.up_at ? SunkUp(now - c.up_at) : SunkDown(now - c.dive_at);
+        game::SinkFollower(body, sunk);
+        sunk == kUnderDeep ? c.unseen.Hide(body) : c.unseen.Show();
+        game::SilenceSounds(slot, sunk == kUnderDeep ? body : nullptr);
     }
 }
 }  // namespace
 
 void Install(const std::string& key) {
     g_key = OverlayKeyCode(key);
+    game::InstallSoundWatch();
     const auto& a = game::Get();
     LOG("[power] %s; ground search %s, effects %s", g_key ? (key + " uses the worn character's power").c_str() : "no key (power_key=off)",
         a.ground_search ? "found" : "NOT found: no jump, no dive", a.effect_play_index && a.effect_stop_index ? "found" : "NOT found");
@@ -291,8 +303,7 @@ void Tick(void* entity, bool ready, const game::WorldTransform& t, Character who
     TickCopies(now);
     fx::TickVisuals(entity, now);
     if (g.phase != Mine::Phase::none && (!ready || entity != g.entity || castload::WornEntity() != g.worn)) {
-        if (g.phase != Mine::Phase::walk && entity == g.entity) PlaceAt(entity, g.start, At(g.start));  // not left half under
-        Tell(entity, up, g.start);
+        Tell(entity, up, t);
         EndDive(now, "stopped: a scene, a menu, a vehicle or another look");
     }
     if (!ready || who != Character::fragile) g.jump_at = g.check_at = 0;
@@ -304,7 +315,7 @@ void Tick(void* entity, bool ready, const game::WorldTransform& t, Character who
     }
     if (ready && who == Character::fragile) TickFragile(entity, t, now);
     if (ready) TickTomorrow(t, now);
-    game::SilenceSounds(0, g.phase == Mine::Phase::hold || g.phase == Mine::Phase::walk ? g.entity : nullptr);
+    game::SilenceSounds(0, g.phase == Mine::Phase::walk ? g.entity : nullptr);
     SetText(who, ready, now);
 }
 
@@ -312,7 +323,7 @@ void Apply(int player, const net::WorldEvent& e, std::uint64_t now) {
     static int s_lines = 0;
     const int me = session::MyPlayer();
     if (player < 0 || player >= net::kMaxPlayers || player == me || e.flag >= kSteps) return;
-    fx::Play(player, e.flag, e.pos);
+    if (e.flag != under) fx::Play(player, e.flag, e.pos);
     if (e.flag == rain) {
         g_rain_until[player] = now + kRainMs;
         const bool sky = weather::Rain(player, e.pos, e.guid[1], kRainMs);
@@ -325,10 +336,10 @@ void Apply(int player, const net::WorldEvent& e, std::uint64_t now) {
     Copy& c = g_copies[slot];
     fx::Transition(slot, body, e.flag, e.pos, now);
     if (e.flag == dive || e.flag == under) {
-        c.body = body, c.show_at = now + kUnderMs + 5000;
-        if (e.flag == under) c.hide_at = now;
+        if (!c.show_at || c.up_at) c.dive_at = e.flag == dive ? now : now - kSinkMs;
+        c.body = body, c.up_at = 0, c.show_at = now + kUnderMs + 5000;
     } else if (e.flag == up && c.show_at) {
-        c.show_at = now;  // shown in the next Tick
+        c.up_at = now, c.show_at = now + kRiseMs;
     }
     if (s_lines < 100) {
         static constexpr const char* kNames[] = {"jumps away", "arrives", "dives", "is under", "comes up"};
@@ -365,8 +376,8 @@ void Draw() {
 
 const char* About(Character who) {
     static std::string s_text;  // menu thread only
-    const char* what = who == Character::fragile    ? "jumps up to 30 m to where you look; again within 60 s: back to where you stood. Then 20 s of rest."
-                       : who == Character::tomorrow ? "goes under the ground for up to 20 s; walk where you want, again: up. Then 20 s of rest."
+    const char* what = who == Character::fragile    ? "jumps up to 30 m to where you look; again within 60 s: back to where you stood. Then 5 s of rest."
+                       : who == Character::tomorrow ? "goes under the ground for up to 20 s; walk where you want, again: up. Then 5 s of rest."
                        : who == Character::rainy    ? "makes it rain within 80 m of this spot and mends your cases for 10 s. Then 60 s of rest."
                                                     : nullptr;
     if (!what) return "";

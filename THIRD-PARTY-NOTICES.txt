@@ -107,3 +107,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+==== Stranded Together 2 (parts, changed; in version.dll) ====
+
+Copyright (C) 2026 TrollTaylor and contributors
+https://github.com/TrollTaylor/stranded-together-2 (read at 284ff4d)
+Licensed under the GNU General Public License version 3, the same license as Wilder Together: see LICENSE.
+
+Used for sharing BT kills since 2026-12-26: where a BT's own name is kept, and how the deadly hit is given to it
+(KillBt and SpawnGuid in src/mod/enemies.cpp, BtKill in src/mod/enemy_rules.hpp). For BT boss areas: that they can be watched and
+started by their own name (AreaTick and StartArea in src/mod/enemies.cpp). Changed for this mod: its own address
+search, memory reads, messages and rules for when a kill counts.
+
+Used for joining over Steam since 2026-12-26: src/mod/steam.cpp is adapted from native/net/steam_transport.cpp (the layouts, the Steam
+functions used, the callback objects, sending and receiving), and a join address of code and Steam id, with an invitation string, follows
+native/net/join_code. Changed for this mod: one line kept for the game's whole run beside the UDP socket, a key of its own, callbacks
+registered on the game's thread, and no join code in the friends list.

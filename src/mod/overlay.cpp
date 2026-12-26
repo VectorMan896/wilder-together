@@ -17,6 +17,8 @@
 #include "mod/outfit.hpp"
 #include "mod/puppet.hpp"
 #include "mod/session.hpp"
+#include "mod/steam.hpp"
+#include "net/join_code.hpp"
 
 namespace ds2coop::overlay {
 
@@ -192,7 +194,7 @@ void RefreshStatus() {
     } else if (st.host_address.empty()) {
         s = L"Looking for a host on your network (UDP port " + port + L")...";
     } else {
-        s = L"Connecting to " + Wide(st.host_address) + L":" + port + L"... (keeps trying until the host answers)";
+        s = L"Connecting to " + Wide(st.host_address) + (st.host_address.find(' ') == std::string::npos ? L":" + port : L"") + L"... (keeps trying until the host answers)";
     }
     if (!g_note.empty()) s = g_note + L"\n" + s;
     View v;
@@ -208,6 +210,10 @@ void RefreshStatus() {
     v.god = game::GodMode();
     v.welcome = g_cfg.welcome;
     v.suit_colour = g_cfg.suit_colour;
+    v.steam = g_cfg.steam;
+    v.steam_problem = steam::Problem();
+    if (st.role == CoopRole::host && g_cfg.steam && v.steam_problem.empty())
+        v.steam_address = join_code::FormatSteam(g_cfg.steam_code, steam::Me());
     if (g_wnd) SetText(kIdStatus, s);
     // The players (up to 4): who, their address (a direct link), round trip, whether their character is in the world.
     bool connected[bodies::kPlayers] = {};
@@ -252,7 +258,7 @@ void RefreshStatus() {
     EnableWindow(GetDlgItem(g_wnd, kIdTarget), st.state == net::State::connected && st.partners > 1);
 }
 
-void ConnectWith(bool join, std::string host, const std::wstring& port_text) {
+void ConnectWith(bool join, std::string host, const std::wstring& port_text, bool steam) {
     g_note.clear();
     host.erase(0, host.find_first_not_of(" \t"));
     host.erase(host.find_last_not_of(" \t") + 1);
@@ -262,6 +268,8 @@ void ConnectWith(bool join, std::string host, const std::wstring& port_text) {
         g_note = L"The port must be a number from 1 to 65535.";
     } else if (join && host.find_first_of(" \t;#") != std::string::npos) {
         g_note = L"The host's address cannot have spaces, ';' or '#'.";
+    } else if (join_code::SteamAddress a; join && host.find('@') != std::string::npos && !join_code::ParseSteam(host, &a)) {
+        g_note = L"The Steam code is not complete: ask the host to copy it again.";
     }
     if (!g_note.empty()) {
         MessageBeep(MB_ICONWARNING);
@@ -272,6 +280,8 @@ void ConnectWith(bool join, std::string host, const std::wstring& port_text) {
     c.role = join ? CoopRole::guest : CoopRole::host;
     c.port = static_cast<std::uint16_t>(port);
     if (join) c.host_address = host;  // the host keeps the address ds2coop.ini has, for the next time it joins
+    if (!join) c.steam = steam;
+    if (c.steam && c.steam_code.empty()) c.steam_code = join_code::Generate();
     // No join code to copy: c keeps ds2coop.ini's join_code, empty by default (the players simply connect).
     LOG("[overlay] %s: %s port %u", session::Active() ? "reconnect" : "connect", join ? "join" : "host", c.port);
     session::Stop();
@@ -287,7 +297,7 @@ void ConnectWith(bool join, std::string host, const std::wstring& port_text) {
     RefreshStatus();
 }
 
-void Connect() { ConnectWith(Joining(), Narrow(Text(kIdAddress)), Text(kIdPort)); }
+void Connect() { ConnectWith(Joining(), Narrow(Text(kIdAddress)), Text(kIdPort), g_cfg.steam); }
 
 void GoTo() {
     if (g_go_target == bodies::kGoNearest) LOG("[overlay] go to the nearest player");
@@ -320,7 +330,8 @@ struct Req {
 
 void RunRequest(const Req& r) {
     switch (r.action) {
-        case Action::connect: ConnectWith(r.join, r.host, Wide(r.port)); break;
+        case Action::connect: ConnectWith(r.join, r.host, Wide(r.port), r.on); break;
+        case Action::steam_invite: steam::Invite(GetView().steam_address); break;
         case Action::disconnect: Disconnect(); break;
         case Action::friendly: SetFriendly(r.on, r.join); break;
         case Action::god:
@@ -337,7 +348,7 @@ void RunRequest(const Req& r) {
             break;
         case Action::next_target: NextTarget(); break;
         case Action::suit_colour:
-            g_cfg.suit_colour = static_cast<std::uint8_t>(r.value >= 0 && r.value <= 4 ? r.value : 0);
+            g_cfg.suit_colour = static_cast<std::uint8_t>(r.value >= 0 && r.value <= bodies::kSuitColourChoices ? r.value : 0);
             game::SetSuitChoice(g_cfg.suit_colour);
             LOG("[overlay] your suit colour: %d (0 = by player number)%s", g_cfg.suit_colour,
                 SaveConfig(g_cfg) ? "" : " (ds2coop.ini could not be saved)");
@@ -601,6 +612,7 @@ void Start(const Config& config, const std::wstring& mod_dir) {
         v.join_saved = !config.host_address.empty();
         v.host_address = config.host_address;
         v.port = config.port;
+        v.steam = config.steam;
         v.status = "Not connected.";
         g_view = v;
     }

@@ -36,6 +36,7 @@
 #include "net/roster.hpp"
 #include "mod/orderlog.hpp"
 #include "mod/pickups.hpp"
+#include "mod/steam.hpp"
 #include "net/savedpicks.hpp"
 #include "build_id.hpp"
 #include "version.hpp"
@@ -469,8 +470,11 @@ bool Net::StartLink() {
             g_build);
     else if (lc_.host_address.empty())
         LOG("[session] looking for a host on this PC's networks (UDP port %u); build %s", lc_.port, g_build);
+    else if (lc_.steam)
+        LOG("[session] joining a host over Steam; build %s", g_build);  // the address holds the code: never in the log
     else
         LOG("[session] joining %s:%u; build %s", lc_.host_address.c_str(), lc_.port, g_build);
+    if (host() && lc_.steam) LOG("[session] guests can join over Steam too, with the Steam code");
     return true;
 }
 
@@ -1979,6 +1983,9 @@ bool Start(const Config& in, const std::wstring& mod_dir) {
     lc.port = config.port;
     lc.host_address = config.host_address;
     lc.join_code = config.join_code;  // empty by default: no code, the players simply connect
+    const bool on_steam = lc.role == net::Role::host ? config.steam : lc.host_address.find('@') != std::string::npos;
+    if (on_steam) lc.steam = &steam::Line();
+    lc.steam_code = config.steam_code;
     lc.max_guests = std::clamp(config.max_players, 2, net::kMaxPlayers) - 1;
     lc.build_id = std::string(BuildId()) + "/" + game::GameVersion();  // another game version is refused too
     {
@@ -2012,7 +2019,7 @@ bool Start(const Config& in, const std::wstring& mod_dir) {
         g_status = Status{};
         g_status.role = config.role;
         g_status.port = lc.port;
-        g_status.host_address = lc.role == net::Role::guest ? lc.host_address : "";
+        g_status.host_address = lc.role != net::Role::guest ? "" : on_steam ? "a host over Steam" : lc.host_address;
         g_status.join_code = lc.join_code;
         g_status.my_player = g_my_player;
     }

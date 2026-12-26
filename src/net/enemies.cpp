@@ -92,7 +92,7 @@ bool DecodeEnemies(std::span<const std::uint8_t> in, Enemies* out, std::uint64_t
         std::memcpy(c.uuid.data(), &in[at], 16);
         c.kind = in[at + 16], c.phase = in[at + 17], c.members = in[at + 18];
         const std::uint8_t flags = in[at + 19];
-        if (c.kind < 1 || c.kind > 2 || c.phase > 4 || flags > 1) return false;
+        if (c.kind < 1 || c.kind > kCampArea || c.phase > (c.kind == kCampArea ? kAreaStory : 4) || flags > 1) return false;
         c.loaded = flags & 1;
         c.dist_dm = Get32(in, at + 20);
         e.camps.push_back(c);

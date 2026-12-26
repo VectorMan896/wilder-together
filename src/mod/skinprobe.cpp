@@ -342,7 +342,87 @@ void SampleBounce(void* me, void* skin, unsigned long long now) {
     s_on_me = s_on_skin = s_bodies = {};
 }
 
+// The values set on a model (entity+0xD8 -> +0xA0; the list is described in gearlights.cpp). Wetness is one that every character's
+// materials have; who sets it, and whether it shows, is not known (docs/re/skin-gaps.md, #16).
+constexpr std::uint32_t kWetness = 0x54E8F071;
+std::atomic<float> g_wet{-1.f};
+
+void* ArtOf(void* entity) {
+    void* art = Rd<void*>(entity, 0xD8);
+    return art && Rd<void*>(art, 0x48) == entity ? art : nullptr;
+}
+
+// "not set" or the lowest and highest set, then the names of all values set. `whole`: the one set on the whole model, or -1.
+std::string Wetness(void* entity, float* whole) {
+    void* values = Rd<void*>(ArtOf(entity), 0xA0);
+    const int n = std::clamp(Rd<int>(values, 0x50), 0, 1024);
+    const char* e = Rd<const char*>(values, 0x58);
+    std::set<std::uint32_t> names;
+    float lo = 0, hi = 0;
+    int parts = 0;
+    *whole = -1.f;
+    for (int i = 0; e && i < n; ++i, e += 0x28) {
+        const std::uint32_t name = Rd<std::uint32_t>(e, 4);
+        names.insert(name);
+        if (name != kWetness) continue;
+        const float v = Rd<float>(e, 0xC);
+        if (!Rd<std::uint32_t>(e, 0)) *whole = v;
+        lo = parts ? (std::min)(lo, v) : v, hi = parts ? (std::max)(hi, v) : v, ++parts;
+    }
+    char text[64] = "not set";
+    if (parts) std::snprintf(text, sizeof(text), "set, %.1f to %.1f in %d place(s)", lo, hi, parts);
+    std::string out = std::string(text) + " (values set:";
+    for (const std::uint32_t name : names) std::snprintf(text, sizeof(text), " %08X", name), out += text;
+    return out + (names.empty() ? " none)" : ")");
+}
+
+bool SetWetness(void* entity, void* art, float value) {
+    using AddFn = void(__fastcall*)(void* art, const std::uint32_t* name, const void* value, std::uint32_t kind, const std::uint32_t* part);
+    auto* lock = reinterpret_cast<CRITICAL_SECTION*>(static_cast<char*>(entity) + 0x2A8);  // the game sets them under it
+    const std::uint32_t name = kWetness, part = 0;  // 0: the whole model
+    bool ok = false;
+    EnterCriticalSection(lock);
+    __try {
+        reinterpret_cast<AddFn>(game::Get().art_value_add)(art, &name, &value, 1, &part);  // 1: one float
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    LeaveCriticalSection(lock);
+    return ok;
+}
+
+void WetnessTick(void* me, void* skin, unsigned long long now) {
+    static unsigned long long s_next = 0;
+    if (!skin || now < s_next) return;
+    s_next = now + 500;
+    static bool s_failed = false;
+    static void* s_set_on = nullptr;  // the model the test gave a value
+    float mine = -1.f, its = -1.f;
+    const std::string sam = Wetness(me, &mine);
+    std::string character = Wetness(skin, &its);
+    const float test = g_wet.load();
+    void* art = ArtOf(skin);
+    if (art && game::Get().art_value_add && !s_failed && (test >= 0 || s_set_on == art)) {
+        const float want = (std::max)(test, 0.f);  // off again: dry
+        if (its != want) {
+            s_failed = !SetWetness(skin, art, want);
+            character = Wetness(skin, &its);
+            LOG("[cast] wetness test: %.2f given to the character: %s", want, s_failed ? "failed, off until the game is started again" : its == want ? "it has it" : "it did NOT take it");
+        }
+        s_set_on = test >= 0 ? art : nullptr;
+    }
+    static std::string s_said;
+    static int s_lines = 0;
+    const std::string said = "Sam " + sam + ", character " + character;
+    if (said == s_said || s_lines >= 80) return;
+    s_said = said, ++s_lines;
+    LOG("[cast] wetness: %s", said.c_str());
+}
+
 }  // namespace
+
+float WetTest() { return g_wet.load(); }
+void SetWetTest(float value) { g_wet.store(value); }
 
 void Install() {
     const game::Addresses& a = game::Get();
@@ -361,6 +441,7 @@ void Tick(void* me, unsigned long long now) {
     }
     g_me.store(me);
     SampleBounce(me, skin, now);
+    WetnessTick(me, skin, now);
     if (!g_faces.empty()) {
         SampleFaces();
         if (now >= g_faces_until) ReportFaces();

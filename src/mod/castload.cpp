@@ -720,8 +720,8 @@ game::GearTuning ReadGear(const std::string& key) {
             for (int g = 0; g < game::kGearGroups; ++g) ok = ok && bool(in >> v[g]);
         if (!ok) continue;  // a line of an older build (2 groups) does not read: as measured
         t = x;
-        // Then Sam's things that stay on, and how the hat and glasses sit (not in lines from before 2026-12-25).
-        if (in >> x.pieces >> x.head_up[0] >> x.head_back[0] >> x.head_up[1] >> x.head_back[1]) t = x;
+        // Then what stayed on, now always kKept, and how the hat and glasses sit (not in lines from before 2026-12-25).
+        if (std::uint32_t kept; in >> kept >> x.head_up[0] >> x.head_back[0] >> x.head_up[1] >> x.head_back[1]) t = x;
     }
     return t;
 }
@@ -741,7 +741,7 @@ void WriteGear(const std::string& key, const game::GearTuning& t) {
             b += n;
         }
     char n[80];
-    std::snprintf(n, sizeof(n), " %u %.3f %.3f %.3f %.3f", t.pieces, t.head_up[0], t.head_back[0], t.head_up[1], t.head_back[1]);
+    std::snprintf(n, sizeof(n), " %u %.3f %.3f %.3f %.3f", unsigned{kKept}, t.head_up[0], t.head_back[0], t.head_up[1], t.head_back[1]);
     b += n;
     lines.push_back(b);
     std::ofstream f(GearFile(), std::ios::trunc);
@@ -870,6 +870,10 @@ int DrawnOn(void* who, void* cover) {
 // showed through the smaller ones; 2026-12-22, after the hair-only test of f111c5a: "can't tell what skin I'm wearing because
 // Sam is still visible"). Looked at twice a second, for parts that come and go.
 void HideLook(Hidden& h, void* who, bool hide, ULONGLONG now, std::uint32_t pieces = 0) {
+    if (bool up = false; hide && (pieces & kHat) && (pieces & kHood)) {  // the raised hood takes the hat's place (the owner, 2026-12-26)
+        std::uint8_t type = 0;
+        if (game::ReadHood(who, &up, &type) && up) pieces &= ~std::uint32_t{kHat};
+    }
     if (who != h.who || pieces != h.pieces) h.ms = 0;
     h.pieces = pieces;
     if (who != h.who) h.list.clear(), h.who = who;  // another world: those entities are gone
@@ -1088,7 +1092,7 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
     // The worn character is placed on you each frame (parented to you it stayed where it was made: the owner, 2026-12-19,
     // Deadman copied the moves but was not on the body).
     const bool worn = g_worn && local_entity && game::IsKindOf(g_worn, ".?AVEntity@@");
-    HideLook(g_hidden, local_entity, worn, now, worn ? AllowedPieces(Hex(g_worn_key), game::GetGearTuning().pieces) : 0);
+    HideLook(g_hidden, local_entity, worn, now, worn ? kKept : 0);
     HidePiece(worn ? g_worn : nullptr);
     HideHair(g_hidden, worn ? g_worn : nullptr, worn ? Hex(g_worn_key) : "");
     KeepPod(local_entity, worn && Hex(g_worn_key) == "274AECAE4C6E487E96F3F1A4275DA35B");
@@ -1104,10 +1108,7 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
         }
         if (d2 > 0.0001) ++s_moved_by_game;
     }
-    if (worn) {
-        game::WorldTransform at{};
-        if (game::GetWorldTransform(local_entity, &at)) game::PlaceEntity(g_worn, at);
-    }
+    if (worn) game::PlaceFollower(g_worn, local_entity);
     // The game updates a made cutscene body once or twice, then no more (test 19:32: 1 pose in 5 s, frozen in it):
     // a follower the game did not update since our last frame gets its model update from us.
     static void* s_prev[8] = {};
@@ -1715,7 +1716,7 @@ bool WornCharacter(std::array<std::uint8_t, 16>* key, std::uint8_t* pieces) {
     std::lock_guard<std::mutex> l(g_lock);
     if (!g_worn || !game::IsKindOf(g_worn, ".?AVEntity@@") || game::PrivateRoom(game::ReadGameState())) return false;
     std::memcpy(key->data(), g_worn_key, 16);
-    *pieces = AllowedPieces(Hex(g_worn_key), game::GetGearTuning().pieces);
+    *pieces = kKept;
     return true;
 }
 
@@ -1792,7 +1793,7 @@ void DressBodies(void* local_entity) {
             LOG("[cast] body %d: its player wears %s: made %p", slot, Hex(key).c_str(), d.made);
             if (!d.made) continue;
         }
-        if (game::GetWorldTransform(body, &at)) game::PlaceEntity(d.made, at);
+        game::PlaceFollower(d.made, body);
         HideLook(d.hidden, body, true, now, pieces);
         HideHair(d.hidden, d.made, Hex(key));
         if (scene != d.scene && game::SetEntityHidden(d.made, scene)) d.scene = scene;

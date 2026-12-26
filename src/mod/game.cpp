@@ -342,6 +342,8 @@ const Row kRows[] = {
     {{"effect_stop", "48 83 EC 28 4C 8B C9 48 85 C9 0F 84 ?? ?? ?? ?? 48 89 7C 24 20 48 8B B9 D8 00 00 00 48 8B CA 48 89 5C 24 38 E8 ?? ?? ?? ?? 89 44 24 30 48 85 FF 74 09 48 81 C7 A8 00 00 00 EB 1C 49 8D 89 A0 00 00 00 48 8D 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 50"}, &g_addr.effect_stop},
     // Play a named ArtParts effect by collection index on the collection's target. See character-perks.md.
     {{"effect_play_index", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 63 EA 33 ED 49 8B F5 45 0F B6 E0 48 C1 E6 04"}, &g_addr.effect_play_index},
+    // Makes one component on an entity: every effect started on it comes through here (fxprobe.cpp, log only).
+    {{"component_add", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 60 49 8B E8 48 8B DA 48 8B F9 48 85 D2 0F 84 E6 00 00 00 48 8B"}, &g_addr.component_add},
     // Stop the weak handles in one indexed effect list, leaving its allocation reusable.
     {{"effect_stop_index", "40 55 48 83 EC 50 48 8B 29 3B 51 10 0F 8D C9 00 00 00 48 89 5C 24 60 48 89 74 24 68 48 89 7C 24 70 48 63 F2 48 C1 E6 04 48 03 71 18"}, &g_addr.effect_stop_index},
     {{"gun_case_build", "4C 8B DC 55 41 55 41 56 41 57 49 8D 6B B8"}, &g_addr.gun_case_build},
@@ -508,6 +510,8 @@ const Row kRows[] = {
      &g_addr.component_send},
     {{"mover_velocity", "40 53 48 83 EC 20 83 B9 E0 02 00 00 05 48 8B DA 75 15 C5 F8 10 81 C0 04 00 00"},
      &g_addr.mover_velocity},
+    {{"mover_step", "48 8B C4 55 53 48 8D A8 48 FF FF FF 48 81 EC A8 01 00 00 48 89 70 08 48 8B D9 48 89 78 10 33 F6 49 8B F9 4C 89 60 18 4C 89 68 E8 4D 8B E8"},
+     &g_addr.mover_step},
     {{"anim_tag_active", "48 89 6C 24 18 56 48 83 EC 20 48 8B 01 8B EA 48 8B F1 FF 90 A0 00 00 00 3D FF FF 00 00 75 0D 32 C0 48 8B 6C 24 40 48 83 C4 20 5E C3 48 89 5C 24 30 8B D5 48 89 7C 24 38 48 8B CE 48 8B BE A8 08 00 00 48 8B 07 48 8B 98 D8 00 00 00"},
      &g_addr.anim_tag_active},
     // DSPlayerState's animation request flush (docs/re/partner-actions-spec.md (3)): the partner's one-shot actions
@@ -539,6 +543,9 @@ const Row kRows[] = {
     {{"entity_set_parent", "40 55 53 57 48 8D 6C 24 B9 48 81 EC B0 00 00 00 48 8B B9 80 00 00 00 48 8B D9"},
      &g_addr.entity_set_parent},
     {{"entity_place", "48 89 5C 24 08 48 89 74 24 10 57 48 81 EC C0 00 00 00 41 0F B6 F1 48 8B F9"}, &g_addr.entity_place},
+    // Script export IsFalling 0x80DD10 (1.10.89.0).
+    {{"human_is_falling", "48 83 EC 28 48 85 C9 75 07 32 C0 48 83 C4 28 C3 48 81 C1 A0 00 00 00 48 8D 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 E1 48 8B 88 B8 01 00 00 48 8B 01 48 83 C4 28 48 FF A0 B8 01 00 00"},
+     &g_addr.human_is_falling},
     {{"entity_remove", "48 83 EC 38 48 85 C9 74 68 84 D2 74 3A 48 8B 81 98 00 00 00 48 C1 E8 1C"}, &g_addr.entity_remove},
     // GetGameStateLow 0xB44DD0: mov rax,[rip+global]; test rax,rax; jz; mov rax,[rax+0x160]; ret
     {{"game_state_global", "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 08 48 8B 80 60 01 00 00 C3", 3, scan::Read::rel32},
@@ -702,9 +709,15 @@ const Row kRows[] = {
     // and every member to Alert and aims it at this world's player.
     {{"cp_force_alert", "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 4C 8B D1 4C 8B 80 30 01 00 00 48 63 80 28 01 00 00 4D 8D 1C C0 4D 3B C3 74"},
      &g_addr.cp_force_alert},
+    // BT boss areas (docs/re/boss-sync.md section 5).
+    {{"boss_area_start", "48 83 EC 28 4C 8B 15 ?? ?? ?? ?? 49 83 7A 20 00 75"}, &g_addr.boss_area_start},
+    {{"boss_area_ready", "40 53 48 83 EC 20 48 8B 81 90 01 00 00 48 8B D9 48 85 C0 74 1A 80 B8 42 04 00 00 00"}, &g_addr.boss_area_ready},
     // Default DSDamageInfo constructor for first-session MULE outcomes.
     {{"damage_info_init", "33 D2 66 C7 41 18 00 FF 48 89 51 20 48 8D 41 78 48 89 51 28"},
      &g_addr.damage_info_init},
+    // Read from the damage component's own "receive a hit" (0x18B34D0), which ends in it.
+    {{"damage_queue_add", "53 48 81 EC 20 01 00 00 48 8B D9 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 03 48 8D 54 24 20 48 8B CB C6 84 24 1A 01 00 00 01 FF 90 A8 00 00 00 48 8D 4B 60 48 8D 54 24 20 E8", 0x38, scan::Read::rel32},
+     &g_addr.damage_queue_add},
     // LowComponent::SetActivityState sends these two messages. Only resolve their vtables.
     {{"mule_suspend_vtable", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 01 8B DA 48 8B F9 FF 90 68 01 00 00 89 9F 80 03 00 00 0F B6 F0 48 8B 57 48 4C 8B 82 98 00 00 00 49 C1 E8 09 41 F6 D0 41 F6 C0 01 0F 84 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 68 01 00 00 40 84 F6 74 ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B 5F 48 88 44 24 28 48 8D 05 ?? ?? ?? ??", 0x66, scan::Read::rel32}, &g_addr.mule_suspend_vtable},
     {{"mule_active_vtable", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 01 8B DA 48 8B F9 FF 90 68 01 00 00 89 9F 80 03 00 00 0F B6 F0 48 8B 57 48 4C 8B 82 98 00 00 00 49 C1 E8 09 41 F6 D0 41 F6 C0 01 0F 84 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 68 01 00 00 40 84 F6 74 ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B 5F 48 88 44 24 28 48 8D 05 ?? ?? ?? ?? 48 89 44 24 20 48 8B 4B 70 48 85 C9 0F 84 ?? ?? ?? ?? 8B 81 B0 01 00 00 C1 E8 1A A8 01 75 ?? 80 3D ?? ?? ?? ?? 00 74 ?? 4C 8D 05 ?? ?? ?? ?? EB ?? 84 C0 74 ?? 48 8B 5F 48 48 8D 05 ?? ?? ?? ??", 0xA6, scan::Read::rel32}, &g_addr.mule_active_vtable},
@@ -1179,6 +1192,15 @@ bool PlaceEntity(void* entity, const WorldTransform& at) {
     return true;
 }
 
+bool Falling(void* human) {
+    if (g_faulted || !g_addr.human_is_falling || !human) return false;
+    __try {
+        return reinterpret_cast<bool(__fastcall*)(void*)>(g_addr.human_is_falling)(human);
+    } __except (LogFault(GetExceptionInformation(), "human_is_falling", EXCEPTION_CONTINUE_SEARCH)) {
+        return false;
+    }
+}
+
 bool RemoveEntity(void* entity, bool immediate) {
     if (g_faulted || !g_addr.entity_remove || !entity) return false;
     if (!CallRemove(g_addr.entity_remove, entity, immediate)) {
@@ -1528,10 +1550,15 @@ struct Follower {
     std::atomic<float> body{1};  // WidthScale
     std::int16_t parents[kLegJoints]{};  // of its rig, once `hands` is set
     std::atomic<float> hands[2]{};  // the wrists' distance on the player and, copied as it was, on this one (KeepHands)
+    std::atomic<float> lowered{0}, lowered_to{0};  // metres its player's pose was lowered, and the number that gave
     std::atomic<std::uint64_t> fitted{0};  // poses of the player wearing it given its bones
     char rest[kPoseJoints * 0x30];
 };
 Follower g_followers[8];
+struct {
+    std::atomic<void*> source{nullptr};
+    std::atomic<double> metres{0};
+} g_sunk[8];
 alignas(16) char g_your_joints[kPoseJoints * 0x30];
 alignas(16) char g_follow_joints[8][3][kPoseJoints * 0x30];
 PoseSource g_follow_sources[8][3];
@@ -1583,7 +1610,7 @@ void __fastcall ExtPoseDetour(void* comp, void* msg) {
         const bool live = g_follow_live[i].load(std::memory_order_acquire) && TakeLivePose(i);
         g_pose_copy(pose, live ? &g_live_sources[i] : &g_follow_sources[i][b]);
         g_pose_follow_calls.fetch_add(1, std::memory_order_relaxed);
-        if (const char* w = static_cast<const char*>(g_followers[i].source); w && g_fit_models[i].load()) {
+        if (const char* w = static_cast<const char*>(g_followers[i].source); w && g_fit_models[i].load() && !FollowerSunk(g_followers[i].source)) {
             const char* me = static_cast<const char*>(e);
             double d2 = 0;
             for (int k = 0; k < 3; ++k) {
@@ -1598,8 +1625,7 @@ void __fastcall ExtPoseDetour(void* comp, void* msg) {
             g.sum_mm.fetch_add(mm, std::memory_order_relaxed);
             for (std::uint64_t m = g.max_mm.load(); mm > m && !g.max_mm.compare_exchange_weak(m, mm);) {}
         }
-        WorldTransform at{};
-        if (live && GetWorldTransform(g_followers[i].source, &at)) PlaceEntity(e, at);
+        if (live) PlaceFollower(e, g_followers[i].source);
         g_pose_follower_hits[i].fetch_add(1, std::memory_order_relaxed);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_pose_off.store(true);
@@ -1640,6 +1666,11 @@ void __fastcall PoseToSlotDetour(void* pose, void* slot) {
                     std::memcpy(f.parents, parents, sizeof(parents)), f.hands[1].store(was), f.hands[0].store(d);
             }
             FitToBones(joints, own, f.joints, hips);
+            // Going under the ground: what the player carries sinks with the character (the body stays, so nobody falls).
+            const float down = static_cast<float>((std::min)(FollowerSunk(f.source), 2.0));
+            float* const low = down > 0 ? Lower(joints, own, 0) : nullptr;
+            if (low && *low != f.lowered_to.load(std::memory_order_relaxed)) f.lowered_to.store(*Lower(joints, own, down));
+            f.lowered.store(low ? down : 0);
             f.hips.store(hips, std::memory_order_relaxed);
             f.fitted.fetch_add(1, std::memory_order_relaxed);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -2003,6 +2034,8 @@ void ComposePose(const Follower& f, const char* from, float hips, char* jb, Pose
             std::memcpy(d + 0x10, (grip ? you : f.rest + k * 0x30) + 0x10, 0x20);  // its own translation and scale
         }
     }
+    // The character itself is placed lower (PlaceFollower), not posed so.
+    if (const float down = f.lowered.load()) Lower(reinterpret_cast<float*>(jb), reinterpret_cast<const float*>(f.rest), -down);
     std::memset(src.raw, 0, sizeof(src.raw));
     char* je = jb + std::size_t(f.joints) * 0x30;
     std::memcpy(src.raw + 0x30, &jb, 8);
@@ -2340,6 +2373,29 @@ void PullWornGear(void* player) {
                 std::sqrt(best), std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]), s);
         }
     }
+}
+
+void SinkFollower(void* source, double metres) {
+    for (auto& s : g_sunk)
+        if (s.source.load() == source) return s.metres.store(metres);
+    for (auto& s : g_sunk)
+        if (metres && !s.metres.load()) {
+            s.source.store(source);
+            return s.metres.store(metres);
+        }
+}
+
+double FollowerSunk(void* source) {
+    for (const auto& s : g_sunk)
+        if (source && s.source.load(std::memory_order_relaxed) == source) return s.metres.load(std::memory_order_relaxed);
+    return 0;
+}
+
+bool PlaceFollower(void* entity, void* source) {
+    WorldTransform at{};
+    if (!GetWorldTransform(source, &at)) return false;
+    at.pos[2] -= FollowerSunk(source);
+    return PlaceEntity(entity, at);
 }
 
 void SetPoseFollowers(const PoseFollow* list, int n) {

@@ -157,6 +157,7 @@ struct Addresses {
     void* effect_call = nullptr;                 // plays an effect of the entity's own list (entity, const char* name) (0x33B810)
     void* effect_play_index = nullptr;           // (collection, index, only_if_idle) -> bool
     void* effect_stop_index = nullptr;           // (collection, index)
+    void* component_add = nullptr;               // makes a component on an entity (entity, component resource, uuid*)
     void* effect_stop = nullptr;                 // and ends it (0x33B8D0)
     void* gun_case_build = nullptr;              // the draw-a-gun state: makes the gun's case, handle and pieces (state*, u8 size) (0x112E850)
     void* part_let_go = nullptr;                 // a part pinned to a joint falls free (part*) (0x1CB06D0)
@@ -286,6 +287,7 @@ struct Addresses {
     void* baggage_set_parent = nullptr;          // (BaggageNode*, BaggageNode* parent or null): links / unlinks (0x118D130)
     void* component_send = nullptr;              // (component, msg): sends one message to one component (0x13C880)
     void* mover_velocity = nullptr;              // DSPlayerMover vfunc +0xD0: float4* (mover, float4* out), world m/s (0xEBC600)
+    void* mover_step = nullptr;                  // DSPlayerMover: this frame's way (mover, dt, .., float4* way, ..), swept against the world (0xEC0510)
     void* anim_tag_active = nullptr;             // bool (Entity*, enum): entity vfunc +0xA0 maps it, AnimationManager vfunc +0xD8 (0xDB3470)
     void* anim_flush = nullptr;                  // DSPlayerState's request flush into the graph (state*): [state+0x2B0] the entity (0xDFC430)
     void* collision_layer_table = nullptr;       // the global holding the collision layer-pair bit table (0x61A53B8)
@@ -295,6 +297,7 @@ struct Addresses {
     void* entity_set_parent = nullptr;           // Entity::SetParent (child, parent, 1): how the game hangs a cover or a
                                                  // worn part on its owner (0x12FB30; docs/re/backpack-cover.md)
     void* entity_place = nullptr;                // Entity::PlaceOnWorldTransform(Entity*, const WorldTransform*, bool adjust, u8)
+    void* human_is_falling = nullptr;            // IsFalling (Entity*)
     void* entity_remove = nullptr;               // Entity.Remove script export: (Entity*, bool immediate)
     void* game_state_global = nullptr;           // the global holding DSGameState* (0x619C1B8): +0x160/+0x168 state bits
     void* game_module_global = nullptr;          // the global holding GameModule* (0x619C030): +0xB88/+0xB89/+0x4CC loading
@@ -394,7 +397,10 @@ struct Addresses {
     void* info_log_add = nullptr;                // the info log ring's add (ring, String*, ...): 0x1625DC0 (every feed line)
     void* info_log_show = nullptr;               // ShowInfoLogDirect: void (String* text): a line in the left feed (0x14BF770)
     void* toast_add = nullptr;                   // every toast message: int (list*, String* text, int, u8, res*, id*) (0x22D8000)
+    void* boss_area_start = nullptr;             // void (const GGUUID* area): starts a BT boss area, if none is on (0x18E1610)
+    void* boss_area_ready = nullptr;             // bool (area*): the game's own "may start now" when BTs catch you (0x1A0C9F0)
     void* cp_force_alert = nullptr;              // NpcCP_SetForceAlertCP: void (const GGUUID* cp): the camp to Alert (0x1B9DB80)
+    void* damage_queue_add = nullptr;            // appends a damage record to a component's hit queue (0x18B5C30)
     void* damage_info_init = nullptr;            // DSDamageInfo default constructor (0xBAC880)
     void* mule_suspend_vtable = nullptr;        // MsgDSAISuspend
     void* mule_active_vtable = nullptr;         // MsgDSAIActive
@@ -467,6 +473,10 @@ struct PoseFollow {
     bool worn;     // on the source: the source takes its bone lengths too, so backpack, cargo and guns sit on it
 };
 void SetPoseFollowers(const PoseFollow* list, int n);
+// How far under its place the character worn by `source` stands (0: on it), and a worn character put there. Any thread.
+void SinkFollower(void* source, double metres);
+double FollowerSunk(void* source);
+bool PlaceFollower(void* entity, void* source);
 // The streaming keys first asked for since since_ms (GetTickCount64), oldest first, at most max (the last 1024 kept).
 int RecentStreamKeys(unsigned long long since_ms, unsigned char (*out)[16], int max);
 // Log only: each time the game binds one of these keys, its caller stack, path and entry; then when that entry gets
@@ -533,7 +543,6 @@ struct GearTuning {
     float up[kGearGroups] = {};    // metres up (+) or down
     float back[kGearGroups] = {};  // metres back (+) or forward, along your facing
     float head_up[2] = {}, head_back[2] = {};  // the hat, the glasses: metres from their place on Sam's head
-    std::uint32_t pieces = 0;      // Sam's things that stay in sight (castload::Piece)
 };
 void SetGearTuning(const GearTuning& t);  // any thread
 GearTuning GetGearTuning();
@@ -561,6 +570,7 @@ bool GetWorldTransform(void* entity, WorldTransform* out);
 void* CreateEntity(void* resource, const WorldTransform& at);  // a new entity from the resource, placed at `at`;
                                                                // refuses anything that is not an EntityResource
 bool PlaceEntity(void* entity, const WorldTransform& at);
+bool Falling(void* human);  // the game's own script function; false without it
 // Keeps an entity's resource loaded (as the suit and the cast loader do): copies its StreamingRef (+0x68) into `ref`
 // (a new one, returned, when null) with the game's Assign, requests it, priority 7; null on failure. HeldResource: the
 // object a held ref has loaded, or null. Game thread.

@@ -36,6 +36,7 @@
 #include "mod/notice.hpp"
 #include "mod/offline.hpp"
 #include "mod/featureprobe.hpp"
+#include "mod/fxprobe.hpp"
 #include "mod/quakeprobe.hpp"
 #include "mod/gunbox.hpp"
 #include "mod/handprobe.hpp"
@@ -64,6 +65,7 @@
 #include "mod/trace.hpp"
 #include "build_id.hpp"
 #include "version.hpp"
+#include "net/join_code.hpp"
 
 #include DS2COOP_PROXY_INC
 
@@ -174,6 +176,16 @@ DWORD WINAPI Init(LPVOID) {
     std::string warnings;
     ds2coop::Config cfg = ds2coop::ParseConfig(text, &warnings);
     cfg.debug_keys &= ds2coop::kDevTools;
+    if (cfg.steam && cfg.steam_code.empty()) {
+        cfg.steam_code = ds2coop::join_code::Generate();
+        WriteFileText(ini, ds2coop::UpdateConfigText(text, cfg));
+    }
+    // Steam started the game for an invitation its player accepted: this run joins that host.
+    if (const std::string host = ds2coop::join_code::FromInvite(GetCommandLineA()); !host.empty() && copy == 1) {
+        LOG("[steam] started from an invitation: joining");
+        cfg.role = ds2coop::CoopRole::guest;
+        cfg.host_address = host;
+    }
     LOG("[mod] %s", ds2coop::kEdition);
     if (!warnings.empty()) LOG("[config] %s", warnings.c_str());
     if (cfg.debug_keys) LOG("[config] debug keys on: F6 probe, F7 partner Player, F8 a new body each press (slot 1 the partner's, 2 and 3 stand-ins: they mirror the partner, or follow you), F9 removes the newest, F10 every body follows you, F11 skeletons near you");
@@ -221,6 +233,7 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::offline::Install(cfg.block_online);    // the game's own online system never signs in
         ds2coop::quakeprobe::Install();                 // log earthquake starts (#14, log only)
         ds2coop::scenelog::Install();                   // log room scenes and stain brushes (#27, #16, log only)
+        ds2coop::fxprobe::Install();                    // log the effects that start in cutscenes (#33, log only)
         ds2coop::handprobe::Install();                  // log what puts a tool in your hand (#24, log only)
         ds2coop::gunbox::Install();                     // the case a gun is drawn out of, on the copies (#8)
         ds2coop::shots::EnableAudio(cfg.partner_shot_audio);

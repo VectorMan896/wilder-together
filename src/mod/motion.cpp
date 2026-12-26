@@ -50,6 +50,27 @@ constexpr double kSmoothSeconds = 0.15;  // the placed poses step a little uneve
 constexpr double kTeleportSpeed = 30.0;  // m/s: above this it is a jump, not a walk
 constexpr double kPoseTimeout = 0.25;    // s without a pose: it has stopped
 
+// The local player's mover while its steps are made longer (Hurry). The steps run on a job thread.
+struct {
+    std::atomic<void*> mover{nullptr};
+    std::atomic<std::uint64_t> until{0};
+    std::atomic<double> rate{1}, metres{0}, seconds{0}, told{0};
+    bool On(void* m) const { return m && m == mover.load(std::memory_order_acquire) && GetTickCount64() < until; }
+} g_hurry;
+
+using StepFn = void*(__fastcall*)(void*, float, void*, float*, void*, void*, void*, float);
+StepFn g_step = nullptr;
+
+void* __fastcall StepDetour(void* mover, float dt, void* a3, float* way, void* a5, void* a6, void* a7, float a8) {
+    if (way && g_hurry.On(mover)) {
+        g_hurry.metres = g_hurry.metres + std::hypot(way[0], way[1]);
+        g_hurry.seconds = g_hurry.seconds + dt;
+        const float rate = static_cast<float>(g_hurry.rate);
+        way[0] *= rate, way[1] *= rate;
+    }
+    return g_step(mover, dt, a3, way, a5, a6, a7, a8);
+}
+
 float* __fastcall VelocityDetour(void* mover, float* out) {
     if (mover)
         for (int s = 1; s <= bodies::kMaxBodies; ++s) {
@@ -61,7 +82,9 @@ float* __fastcall VelocityDetour(void* mover, float* out) {
             ReleaseSRWLockShared(&m.lock);
             return out;
         }
-    return g_velocity(mover, out);
+    float* v = g_velocity(mover, out);
+    if (v && g_hurry.On(mover)) g_hurry.told = std::max<double>(g_hurry.told, std::hypot(v[0], v[1]));
+    return v;
 }
 
 void Publish(int slot, const float v[3]) {
@@ -403,7 +426,22 @@ void LogBodyAnimation(void* body, void* local) {
     LOG("[motion] F6: %d variables differ (%d logged), %d the same", logged, logged < 150 ? logged : 150, same);
 }
 
+void Hurry(void* local, double rate) {
+    void* mover = nullptr;
+    if (!g_step || !local || !ReadMemory(static_cast<char*>(local) + 0xC0, &mover, sizeof(mover)) || !mover) return;
+    if (mover != g_hurry.mover && !IsClass(mover, "DSPlayerMover")) return;
+    g_hurry.rate = rate, g_hurry.until = GetTickCount64() + 200;
+    g_hurry.mover.store(mover, std::memory_order_release);
+}
+
+Steps TakeSteps() {
+    g_hurry.mover = nullptr;
+    return {g_hurry.metres.exchange(0), g_hurry.seconds.exchange(0), g_hurry.told.exchange(0)};
+}
+
 bool InstallBodyMotion() {
+    if (!Get().mover_step || !hooks::Create("mover_step", Get().mover_step, &StepDetour, &g_step))
+        LOG("[motion] the player's steps cannot be made longer: Tomorrow is no faster under the ground");
     if (!Get().mover_velocity) {
         LOG("[motion] address missing: the partner's body will not walk");
         return false;

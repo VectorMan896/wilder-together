@@ -28,14 +28,17 @@ struct View {
     std::string status, players, note; // as in the window
     std::string go_label = "Go to nearest";
     bool connected = false, many = false, friendly = false, god = false, welcome = true;
+    bool steam = false;         // ds2coop.ini's: a host lets friends join over Steam
+    std::string steam_problem;  // why Steam cannot be used now, "" when it can
+    std::string steam_address;  // hosting with Steam on: what friends paste as the host's address (a secret)
     int suit_colour = 0;  // ds2coop.ini's (bodies::PickedColour)
 };
 View GetView();
 
-enum class Action { connect, disconnect, friendly, go_to, next_target, god, welcome, suit_colour, power_key };
-// Runs the action on this window's thread, as its buttons do. god: `on` (this game only, a testing switch). connect: `join`, `host`, `port` as typed; friendly:
+enum class Action { connect, disconnect, friendly, go_to, next_target, god, welcome, suit_colour, power_key, steam_invite };
+// Runs the action on this window's thread, as its buttons do. god: `on` (this game only, a testing switch). connect: `join`, `host`, `port` as typed, a host's `on` = friends may join over Steam; steam_invite: Steam's friend picker; friendly:
 // `on` (refused unless this game is or will be the host: `join` false when not connected).
-// suit_colour: `value` (0 = by player number, 1..4), saved in ds2coop.ini. power_key: `value` is a key KeyName names, saved too.
+// suit_colour: `value` (0 = by player number, else bodies::SuitColour + 1), saved in ds2coop.ini. power_key: `value` is a key KeyName names, saved too.
 void Request(Action action, bool join = false, const std::string& host = {}, const std::string& port = {}, bool on = false,
              int value = 0);
 

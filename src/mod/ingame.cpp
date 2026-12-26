@@ -5,6 +5,7 @@
 #include "mod/powerfx.hpp"
 #include "mod/castindex.hpp"
 #include "mod/castload.hpp"
+#include "mod/bodies_logic.hpp"
 #include "mod/config.hpp"
 #include "mod/edition.hpp"
 #include "mod/bodyparts.hpp"
@@ -34,6 +35,7 @@
 #include "mod/likes.hpp"
 #include "mod/nametag.hpp"
 #include "mod/truckseats.hpp"
+#include "mod/skinprobe.hpp"
 #include "mod/party.hpp"
 #include "mod/puppet.hpp"
 #include "mod/overlay.hpp"
@@ -338,7 +340,7 @@ bool Up(ID3D12CommandQueue* queue, DXGI_FORMAT format, UINT width, UINT height) 
 // ---- the menu (present thread) ----
 
 struct Form {
-    bool join = false;
+    bool join = false, steam = false;
     char address[128] = "";
     char port[8] = "";
 } g_form;
@@ -348,17 +350,18 @@ struct Form {
 struct Filled {
     bool done = false;
     CoopRole role{};
-    bool join_saved = false;
+    bool join_saved = false, steam = false;
     std::string address;
     unsigned port = 0;
 } g_filled;
 
 void Fill(const overlay::View& v) {
     if (g_filled.done && g_filled.role == v.role && g_filled.join_saved == v.join_saved &&
-        g_filled.address == v.host_address && g_filled.port == v.port)
+        g_filled.address == v.host_address && g_filled.port == v.port && g_filled.steam == v.steam)
         return;
-    g_filled = {true, v.role, v.join_saved, v.host_address, static_cast<unsigned>(v.port)};
+    g_filled = {true, v.role, v.join_saved, v.steam, v.host_address, static_cast<unsigned>(v.port)};
     g_form.join = v.role != CoopRole::off ? v.role == CoopRole::guest : v.join_saved;
+    g_form.steam = v.steam;
     std::snprintf(g_form.address, sizeof(g_form.address), "%s", v.host_address.c_str());
     std::snprintf(g_form.port, sizeof(g_form.port), "%u", v.port);
 }
@@ -384,16 +387,29 @@ void MainTab(const overlay::View& v, float wrap) {
     if (ImGui::RadioButton("Join", g_form.join)) g_form.join = true;
     ImGui::BeginDisabled(!g_form.join);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-    ImGui::InputTextWithHint("Host's address", "empty: find it on this network", g_form.address, sizeof(g_form.address));
+    ImGui::InputTextWithHint("Host's address", "empty: find it on this network; or a Steam code", g_form.address, sizeof(g_form.address));
     ImGui::EndDisabled();
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
     ImGui::InputText("Port", g_form.port, sizeof(g_form.port), ImGuiInputTextFlags_CharsDecimal);
+    if (!g_form.join) ImGui::Checkbox("Friends can join over Steam", &g_form.steam);
     if (ImGui::Button(v.role == CoopRole::off ? "Connect" : "Reconnect"))
-        overlay::Request(overlay::Action::connect, g_form.join, g_form.address, g_form.port);
+        overlay::Request(overlay::Action::connect, g_form.join, g_form.address, g_form.port, g_form.steam);
     ImGui::SameLine();
     ImGui::BeginDisabled(v.role == CoopRole::off);
     if (ImGui::Button("Disconnect")) overlay::Request(overlay::Action::disconnect);
     ImGui::EndDisabled();
+    if (!v.steam_address.empty()) {
+        if (ImGui::Button("Invite a Steam friend")) overlay::Request(overlay::Action::steam_invite);
+        ImGui::SameLine();
+        if (ImGui::Button("Copy the Steam code")) ImGui::SetClipboardText(v.steam_address.c_str());
+    }
+    if (!g_form.join && g_form.steam) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+        ImGui::TextDisabled("%s", !v.steam_problem.empty() ? v.steam_problem.c_str()
+                                  : v.steam_address.empty() ? "Press Connect to host with Steam on."
+                                  : "Friends accept the invitation, or paste the code as the host's address. Give it only to people you trust.");
+        ImGui::PopTextWrapPos();
+    }
 
     ImGui::SeparatorText("Host settings");
     const bool host = v.role == CoopRole::host || (v.role == CoopRole::off && !g_form.join);
@@ -499,61 +515,18 @@ void SettingsTab(const overlay::View& v, float wrap) {
         PowerKey(v);
         if (now) perks::Options(now->who);
         ImGui::PopTextWrapPos();
-        if (castload::Wearing()) {  // Sam's own things on the character, for a test (the owner, 2026-12-25)
-            ImGui::TextUnformatted("Sam's gear on this character");
-            game::GearTuning t = game::GetGearTuning();
-            bool changed = false, save = false;
-            static constexpr struct { const char* name; castload::Piece bit; } kPieces[] = {
-                {"Glasses", castload::kGlasses}, {"Hat", castload::kHat}, {"Gloves", castload::kGloves},
-                {"Exoskeleton", castload::kExoskeleton}, {"Rain hood", castload::kHood}, {"Boots", castload::kBoots}};
-            for (const auto& p : kPieces) {
-                if (p.bit == castload::kBoots && !castload::BootsFit(chosen)) continue;
-                bool on = (t.pieces & p.bit) != 0;
-                if (&p != kPieces) ImGui::SameLine();
-                if (ImGui::Checkbox(p.name, &on)) t.pieces ^= p.bit, changed = save = true;
-            }
-            for (int k = 0; k < 2; ++k) {
-                if (!(t.pieces & (k ? castload::kGlasses : castload::kHat))) continue;
-                ImGui::PushID(k);
-                float up = t.head_up[k] * 100.f, back = t.head_back[k] * 100.f;
-                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-                if (ImGui::SliderFloat(k ? "Glasses up / down (cm)" : "Hat up / down (cm)", &up, -10.f, 10.f, "%.1f")) t.head_up[k] = up / 100.f, changed = true;
-                save |= ImGui::IsItemDeactivatedAfterEdit();
-                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-                if (ImGui::SliderFloat(k ? "Glasses back / forward (cm)" : "Hat back / forward (cm)", &back, -10.f, 10.f, "%.1f")) t.head_back[k] = back / 100.f, changed = true;
-                save |= ImGui::IsItemDeactivatedAfterEdit();
-                ImGui::PopID();
-            }
-            if (const int count = kDevTools ? castload::PieceCount() : 0; (t.pieces & (castload::kHat | castload::kHood)) && count > 0) {
-                int piece = castload::HiddenPiece();
-                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-                if (ImGui::SliderInt("Hide one piece (find the hair)", &piece, 0, count, piece ? "%d" : "none")) castload::RequestHidePiece(piece);
-            }
-            if constexpr (kDevTools) {
-                std::string name;
-                int count = 0, at = abilities::fx::Tried(&name, &count);
-                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-                if (ImGui::SliderInt("Try an effect at your feet", &at, 0, std::max(count, 1), at ? "%d" : "none") && at) abilities::fx::Try(at);
-                if (at) {
-                    ImGui::SameLine();
-                    if (ImGui::Button("Again")) abilities::fx::Try(at);
-                    ImGui::TextUnformatted(name.c_str());
-                }
-            }
-            if (changed) game::SetGearTuning(t);
-            if (save) castload::RequestSaveGear();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
-            ImGui::TextDisabled("What you wear as Sam shows on the character, for the others too. Kept for each look.");
-            ImGui::PopTextWrapPos();
-        }
     }
 
     ImGui::SeparatorText("Suit colour");
     {
-        static const char* const kColours[] = {"By player (host blue, guests purple and amber)", "Blue", "Purple", "Amber", "Teal"};
-        int colour = v.suit_colour >= 0 && v.suit_colour < int(std::size(kColours)) ? v.suit_colour : 0;
+        static const std::vector<const char*> s_colours = [] {
+            std::vector<const char*> list{"By player (host blue, guests purple and amber)"};
+            list.insert(list.end(), std::begin(bodies::kSuitColourNames), std::end(bodies::kSuitColourNames));
+            return list;
+        }();
+        int colour = v.suit_colour >= 0 && v.suit_colour < int(s_colours.size()) ? v.suit_colour : 0;
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18);
-        if (ImGui::Combo("##suit_colour", &colour, kColours, int(std::size(kColours))))
+        if (ImGui::Combo("##suit_colour", &colour, s_colours.data(), int(s_colours.size())))
             overlay::Request(overlay::Action::suit_colour, false, {}, {}, false, colour);
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
         ImGui::TextDisabled("Your suit's lights and your Odradek at rest, on your screen and the others'. Saved at once.");
@@ -572,6 +545,50 @@ void SettingsTab(const overlay::View& v, float wrap) {
 // Debug and testing: saved spots, cutscene characters, powers, god mode. Taken out (the owner, 2026-12-25): the MULE test, playing a
 // scene, what the bodies show, the game's own character switch.
 void DebugTab(const overlay::View& v, float wrap) {
+    if (castload::Wearing()) {  // tools to fit a character: not in the players' edition (the owner, 2026-12-26)
+        ImGui::SeparatorText("Character you wear");
+        game::GearTuning t = game::GetGearTuning();
+        bool changed = false, save = false;
+        for (int k = 0; k < 2; ++k) {
+            ImGui::PushID(k);
+            float up = t.head_up[k] * 100.f, back = t.head_back[k] * 100.f;
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+            if (ImGui::SliderFloat(k ? "Glasses up / down (cm)" : "Hat up / down (cm)", &up, -10.f, 10.f, "%.1f")) t.head_up[k] = up / 100.f, changed = true;
+            save |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+            if (ImGui::SliderFloat(k ? "Glasses back / forward (cm)" : "Hat back / forward (cm)", &back, -10.f, 10.f, "%.1f")) t.head_back[k] = back / 100.f, changed = true;
+            save |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::PopID();
+        }
+        if (const int count = castload::PieceCount(); count > 0) {
+            int piece = castload::HiddenPiece();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+            if (ImGui::SliderInt("Hide one piece (find the hair)", &piece, 0, count, piece ? "%d" : "none")) castload::RequestHidePiece(piece);
+        }
+        {
+            std::string name;
+            int count = 0, at = abilities::fx::Tried(&name, &count);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+            if (ImGui::SliderInt("Try an effect at your feet", &at, 0, std::max(count, 1), at ? "%d" : "none") && at) abilities::fx::Try(at);
+            if (at) {
+                ImGui::SameLine();
+                if (ImGui::Button("Again")) abilities::fx::Try(at);
+                ImGui::TextUnformatted(name.c_str());
+            }
+        }
+        {
+            bool on = skinprobe::WetTest() >= 0;
+            float wet = std::max(skinprobe::WetTest(), 0.f);
+            if (ImGui::Checkbox("Wetness (test)", &on)) skinprobe::SetWetTest(on ? 1.f : -1.f);
+            if (on) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+                if (ImGui::SliderFloat("##wetness", &wet, 0.f, 1.f, "%.2f")) skinprobe::SetWetTest(wet);
+            }
+        }
+        if (changed) game::SetGearTuning(t);
+        if (save) castload::RequestSaveGear();
+    }
     (void)v;
     truckseats::Options();
     ImGui::SeparatorText("Places");

@@ -130,17 +130,11 @@ inline constexpr Look kLooks[] = {
     {"B9F51E5498534FEBB7AF37EE04BC2CEF", "Tarman", "Usual clothes"},
     {"C48C0D1DCD82440A8A00F5429569032A", "Tarman", "Yellow jacket"},
 };
-// Sam's own things that can stay on a character you wear, one bit each (game::GearTuning::pieces, docs/re/worn-looks.md).
+// Sam's own things that stay on a character you wear, one bit each (docs/re/worn-looks.md).
 enum Piece : std::uint8_t { kGlasses = 1, kHat = 2, kGloves = 4, kExoskeleton = 8, kBoots = 16, kHood = 32 };
 
-// Sam's boots go through most characters' own shoes (the owner, 2026-12-25): only where his pictures show them right.
-constexpr bool BootsFit(std::string_view key) {
-    return key == "023D096EF3E347FDA46E5E1B97976235" || key == "F82E61C08D11404A946A9209935237D1" ||
-           key == "274AECAE4C6E487E96F3F1A4275DA35B";
-}
-constexpr std::uint8_t AllowedPieces(std::string_view key, std::uint32_t pieces) {
-    return static_cast<std::uint8_t>(BootsFit(key) ? pieces : pieces & ~std::uint32_t{kBoots});
-}
+// All of them, always, but his boots: they go through most characters' own shoes (the owner, 2026-12-26).
+inline constexpr std::uint8_t kKept = kGlasses | kHat | kGloves | kExoskeleton | kHood;
 
 // Which piece of a character is its hair, off under a hat or a raised hood: its number on the slider "Hide one piece", found by
 // the owner (2026-12-26). 0: not found, or none. Not the mesh number: those repeat within one character.

@@ -103,6 +103,16 @@ bool Link::Start(const LinkConfig& config, std::string* error) {
     if (!config.join_code.empty() && code.empty())
         return fail("the join code is not valid (20 letters and digits, like ABCDE-FGHJK-MNPQR-STVWX)");
     if (!crypto::Hmac(Str(kPskLabel), {B(code.data(), code.size())}, psk_)) return fail("could not derive the link key");
+    join_code::SteamAddress on_steam;
+    const bool over_steam = config.role == Role::guest && config.host_address.find('@') != std::string::npos;
+    if (over_steam && !join_code::ParseSteam(config.host_address, &on_steam))
+        return fail("the Steam code is not complete: ask the host to copy it again");
+    if (over_steam && !config.steam) return fail("this game cannot join over Steam");
+    if (config.role == Role::host && config.steam && (on_steam.code = join_code::Normalize(config.steam_code)).empty())
+        return fail("the Steam code is not valid: empty steam_code in ds2coop.ini for a new one");
+    if (!over_steam && config.role == Role::guest) cfg_.steam = nullptr;
+    if (cfg_.steam && !crypto::Hmac(Str(kPskLabel), {B(on_steam.code.data(), on_steam.code.size())}, steam_psk_))
+        return fail("could not derive the link key");
     if (!WinsockUp()) return fail("could not start Windows networking (WSAStartup)");
 
     Addr host_addr;
@@ -110,7 +120,9 @@ bool Link::Start(const LinkConfig& config, std::string* error) {
     if (config.role == Role::guest) {
         if (config.port == 0) return fail("no host port");
     }
-    if (config.role == Role::guest && !searching_) {
+    if (over_steam) {
+        host_addr.steam = on_steam.host;
+    } else if (config.role == Role::guest && !searching_) {
         addrinfo hints{};
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_DGRAM;
@@ -159,6 +171,7 @@ bool Link::Start(const LinkConfig& config, std::string* error) {
     } else {
         state_ = State::listening;
     }
+    if (cfg_.steam) cfg_.steam->Open(config.role == Role::host);
     started_clock_ = false;
     last_hello_ms_ = 0;
     my_slot_ = 0;
@@ -174,9 +187,12 @@ void Link::Stop() {
             SendKind(i, kBye, {});
         }
     if (sock_ != ~std::uintptr_t{0}) closesocket(static_cast<SOCKET>(sock_));
+    if (cfg_.steam) cfg_.steam->Open(false);
+    cfg_.steam = nullptr;
     sock_ = ~std::uintptr_t{0};
     for (Peer& p : peers_) p = Peer{};
     SecureZeroMemory(psk_, sizeof(psk_));
+    SecureZeroMemory(steam_psk_, sizeof(steam_psk_));
     state_ = State::idle;
     local_port_ = 0;
     my_slot_ = 0;
@@ -200,7 +216,14 @@ void Link::Tick(std::uint64_t now) {
                                reinterpret_cast<sockaddr*>(&from), &flen);
         if (n < 0) break;  // WSAEWOULDBLOCK: drained (other errors: try again next tick)
         if (flen != sizeof(from) || from.sin_family != AF_INET) continue;
-        OnPacket(Addr{from.sin_addr.s_addr, from.sin_port}, buf, static_cast<std::size_t>(n), now);
+        OnPacket(Addr{from.sin_addr.s_addr, from.sin_port, 0}, buf, static_cast<std::size_t>(n), now);
+        if (state_ == State::idle || state_ == State::failed) return;
+    }
+    for (int i = 0; i < 256 && cfg_.steam; ++i) {
+        std::uint64_t from = 0;
+        const std::size_t n = cfg_.steam->Receive(&from, buf, sizeof(buf));
+        if (!n) break;
+        OnPacket(Addr{0, 0, from}, buf, n, now);
         if (state_ == State::idle || state_ == State::failed) return;
     }
 
@@ -210,6 +233,9 @@ void Link::Tick(std::uint64_t now) {
             if (now - start_ms_ >= kConnectGiveUpMs) {
                 if (!other_version_note_.empty())
                     Fail(other_version_note_);
+                else if (h.addr.steam)
+                    Fail("no answer from the host over Steam: are they hosting with Steam on, is their code still this one, and is "
+                         "Steam running and signed in on both PCs?");
                 else
                     Fail(searching_ ? "no host found on this network: is your partner hosting, on the same network (LAN or "
                                       "ZeroTier), and does their firewall allow UDP port " + std::to_string(cfg_.port) +
@@ -356,7 +382,7 @@ void Link::OnHello(const Addr& from, const std::uint8_t* p, std::size_t n, std::
     if (hello_tokens_ < 1) return;  // bounds the HMAC work a flood can cause
     hello_tokens_ -= 1;
     std::uint8_t mac[crypto::kHmacSize];
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, kHeader + kNonce + kBuildIdSize)}, mac) ||
+    if (!crypto::Hmac(Key(from), {B(p, kHeader + kNonce + kBuildIdSize)}, mac) ||
         !crypto::Equal(mac, p + kHeader + kNonce + kBuildIdSize, sizeof(mac)))
         return;  // wrong code or garbage: no answer
     const std::uint8_t* gn = p + kHeader;
@@ -395,7 +421,7 @@ void Link::OnHello(const Addr& from, const std::uint8_t* p, std::size_t n, std::
         // retrying from a new port after a lost WELCOME was told "full" for 7 s with one other guest there
         // (2026-12-19 03:21:47). Not at once: a second guest behind that IP mid-handshake keeps its slot.
         for (int s = 1; s <= kMaxGuests && slot < 0; ++s)
-            if (peers_[s].used && peers_[s].addr.ip == from.ip &&
+            if (!from.steam && !peers_[s].addr.steam && peers_[s].used && peers_[s].addr.ip == from.ip &&
                 now - peers_[s].last_recv_ms >= (peers_[s].connected ? kReclaimMs : kReclaimPendingMs)) {
                 slot = s;
                 if (peers_[s].connected)
@@ -437,7 +463,7 @@ void Link::OnWelcome(const Addr& from, const std::uint8_t* p, std::size_t n, std
     if (state_ != State::connecting || n != kWelcomeSize || (!searching_ && !(from == h.addr))) return;
     std::uint8_t mac[crypto::kHmacSize];
     const std::size_t signed_n = kHeader + 2 * kNonce + 1 + kBuildIdSize;
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, signed_n)}, mac) || !crypto::Equal(mac, p + signed_n, sizeof(mac)))
+    if (!crypto::Hmac(Key(from), {B(p, signed_n)}, mac) || !crypto::Equal(mac, p + signed_n, sizeof(mac)))
         return;
     if (!crypto::Equal(p + kHeader, h.guest_nonce, kNonce)) return;  // an answer to another HELLO
     const int slot = p[kHeader + 2 * kNonce];
@@ -458,7 +484,7 @@ void Link::OnFull(const Addr& from, const std::uint8_t* p, std::size_t n) {
     if (state_ != State::connecting || n != kFullSize || (!searching_ && !(from == h.addr))) return;
     std::uint8_t mac[crypto::kHmacSize];
     const std::size_t signed_n = kHeader + kNonce + 1;
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, signed_n)}, mac) || !crypto::Equal(mac, p + signed_n, sizeof(mac)))
+    if (!crypto::Hmac(Key(from), {B(p, signed_n)}, mac) || !crypto::Equal(mac, p + signed_n, sizeof(mac)))
         return;
     if (!crypto::Equal(p + kHeader, h.guest_nonce, kNonce)) return;
     const unsigned max = p[kHeader + kNonce];
@@ -473,7 +499,7 @@ void Link::OnOtherBuild(const Addr& from, const std::uint8_t* p, std::size_t n) 
     if (state_ != State::connecting || n != kOtherBuildSize || (!searching_ && !(from == h.addr))) return;
     std::uint8_t mac[crypto::kHmacSize];
     const std::size_t signed_n = kHeader + kNonce + kBuildIdSize;
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, signed_n)}, mac) || !crypto::Equal(mac, p + signed_n, sizeof(mac)))
+    if (!crypto::Hmac(Key(from), {B(p, signed_n)}, mac) || !crypto::Equal(mac, p + signed_n, sizeof(mac)))
         return;
     if (!crypto::Equal(p + kHeader, h.guest_nonce, kNonce)) return;
     const std::string why = "version mismatch: the host at " + AddrText(from) + " runs build " +
@@ -543,7 +569,7 @@ void Link::OnData(const Addr& from, const std::uint8_t* p, std::size_t n, std::u
 bool Link::DeriveKeys(Peer& peer) {
     std::uint8_t k[crypto::kHmacSize], h2g[crypto::kHmacSize], g2h[crypto::kHmacSize];
     const bool ok =
-        crypto::Hmac(B(psk_, sizeof(psk_)), {Str("keys"), B(peer.guest_nonce, kNonce), B(peer.host_nonce, kNonce)}, k) &&
+        crypto::Hmac(Key(peer.addr), {Str("keys"), B(peer.guest_nonce, kNonce), B(peer.host_nonce, kNonce)}, k) &&
         crypto::Hmac(B(k, sizeof(k)), {Str("h2g")}, h2g) && crypto::Hmac(B(k, sizeof(k)), {Str("g2h")}, g2h) &&
         peer.send_key.Set(cfg_.role == Role::host ? h2g : g2h) && peer.recv_key.Set(cfg_.role == Role::host ? g2h : h2g);
     SecureZeroMemory(k, sizeof(k));
@@ -562,7 +588,7 @@ void Link::SendHello() {
     std::memcpy(p + kHeader, h.guest_nonce, kNonce);
     std::memcpy(p + kHeader + kNonce, build_, kBuildIdSize);
     std::uint8_t mac[crypto::kHmacSize];
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, kHeader + kNonce + kBuildIdSize)}, mac)) return;
+    if (!crypto::Hmac(Key(h.addr), {B(p, kHeader + kNonce + kBuildIdSize)}, mac)) return;
     std::memcpy(p + kHeader + kNonce + kBuildIdSize, mac, sizeof(mac));
     last_hello_ms_ = now_ms_;
     if (!searching_) {
@@ -570,7 +596,7 @@ void Link::SendHello() {
         return;
     }
     // Every IPv4 network's broadcast address (Windows sends 255.255.255.255 on one network only), then that too.
-    const Addr all{htonl(INADDR_BROADCAST), htons(cfg_.port)};
+    const Addr all{htonl(INADDR_BROADCAST), htons(cfg_.port), 0};
     INTERFACE_INFO nets[32];
     DWORD got = 0;
     if (WSAIoctl(static_cast<SOCKET>(sock_), SIO_GET_INTERFACE_LIST, nullptr, 0, nets, sizeof(nets), &got, nullptr,
@@ -579,12 +605,12 @@ void Link::SendHello() {
             const INTERFACE_INFO& f = nets[i];
             if (!(f.iiFlags & IFF_UP) || !(f.iiFlags & IFF_BROADCAST) || (f.iiFlags & IFF_LOOPBACK)) continue;
             const std::uint32_t ip = f.iiAddress.AddressIn.sin_addr.s_addr, mask = f.iiNetmask.AddressIn.sin_addr.s_addr;
-            const Addr b{(ip & mask) | ~mask, htons(cfg_.port)};
+            const Addr b{(ip & mask) | ~mask, htons(cfg_.port), 0};
             if (!(b == all)) SendRaw(b, p, sizeof(p));
         }
     }
     SendRaw(all, p, sizeof(p));
-    SendRaw(Addr{htonl(INADDR_LOOPBACK), htons(cfg_.port)}, p, sizeof(p));  // a host on this PC (tests)
+    SendRaw(Addr{htonl(INADDR_LOOPBACK), htons(cfg_.port), 0}, p, sizeof(p));  // a host on this PC (tests)
 }
 
 void Link::SendWelcome(int slot) {
@@ -597,7 +623,7 @@ void Link::SendWelcome(int slot) {
     std::memcpy(p + kHeader + 2 * kNonce + 1, build_, kBuildIdSize);
     const std::size_t signed_n = kHeader + 2 * kNonce + 1 + kBuildIdSize;
     std::uint8_t mac[crypto::kHmacSize];
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, signed_n)}, mac)) return;
+    if (!crypto::Hmac(Key(g.addr), {B(p, signed_n)}, mac)) return;
     std::memcpy(p + signed_n, mac, sizeof(mac));
     SendRaw(g.addr, p, sizeof(p));
 }
@@ -609,7 +635,7 @@ void Link::SendFull(const Addr& to, const std::uint8_t* guest_nonce) {
     p[kHeader + kNonce] = static_cast<std::uint8_t>(cfg_.max_guests);
     const std::size_t signed_n = kHeader + kNonce + 1;
     std::uint8_t mac[crypto::kHmacSize];
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, signed_n)}, mac)) return;
+    if (!crypto::Hmac(Key(to), {B(p, signed_n)}, mac)) return;
     std::memcpy(p + signed_n, mac, sizeof(mac));
     SendRaw(to, p, sizeof(p));
 }
@@ -621,7 +647,7 @@ void Link::SendOtherBuild(const Addr& to, const std::uint8_t* guest_nonce) {
     std::memcpy(p + kHeader + kNonce, build_, kBuildIdSize);
     const std::size_t signed_n = kHeader + kNonce + kBuildIdSize;
     std::uint8_t mac[crypto::kHmacSize];
-    if (!crypto::Hmac(B(psk_, sizeof(psk_)), {B(p, signed_n)}, mac)) return;
+    if (!crypto::Hmac(Key(to), {B(p, signed_n)}, mac)) return;
     std::memcpy(p + signed_n, mac, sizeof(mac));
     SendRaw(to, p, sizeof(p));
 }
@@ -650,6 +676,10 @@ bool Link::SendKind(int peer_index, std::uint8_t kind, std::span<const std::uint
 }
 
 void Link::SendRaw(const Addr& to, const std::uint8_t* p, std::size_t n) {
+    if (to.steam) {
+        if (cfg_.steam) cfg_.steam->Send(to.steam, p, n);
+        return;
+    }
     if (sock_ == ~std::uintptr_t{0}) return;
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -659,7 +689,15 @@ void Link::SendRaw(const Addr& to, const std::uint8_t* p, std::size_t n) {
            reinterpret_cast<const sockaddr*>(&a), sizeof(a));
 }
 
+std::string SteamName(std::uint64_t id) {
+    const std::string s = std::to_string(id);
+    return "Steam ..." + s.substr(s.size() > 4 ? s.size() - 4 : 0);
+}
+
+std::span<const std::uint8_t> Link::Key(const Addr& a) const { return a.steam ? steam_psk_ : psk_; }
+
 std::string Link::AddrText(const Addr& a) {
+    if (a.steam) return SteamName(a.steam);
     const std::uint32_t ip = ntohl(a.ip);
     return std::to_string(ip >> 24) + "." + std::to_string(ip >> 16 & 255) + "." + std::to_string(ip >> 8 & 255) + "." +
            std::to_string(ip & 255) + ":" + std::to_string(ntohs(a.port));

@@ -199,4 +199,15 @@ inline void FitToBones(float* joints, const float* own, int n, float hips) {
         if (!IsGrip(own + k * 12)) std::memcpy(joints + k * 12 + 4, own + k * 12 + 4, 0x20);
 }
 
+// Lowers a pose by its hips, all that hangs on it with it. Up is where the rest pose has the hips above the root (its joint 1);
+// null: they are not a body's height apart, nothing is lowered. Returns the number it changed.
+inline float* Lower(float* joints, const float* rest, float metres) {
+    int up = 4;
+    for (int t = 5; t < 7; ++t)
+        if (std::fabs(rest[12 + t]) > std::fabs(rest[12 + up])) up = t;
+    if (std::fabs(rest[12 + up]) < 0.5f) return nullptr;
+    joints[12 + up] -= rest[12 + up] < 0 ? -metres : metres;
+    return joints + 12 + up;
+}
+
 }  // namespace ds2coop::game

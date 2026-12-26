@@ -31,7 +31,7 @@ namespace ds2coop::net {
 enum class Role { host, guest };
 enum class State { idle, listening, connecting, connected, failed };
 
-inline constexpr std::uint8_t kProtocolVersion = 57;  // 57: where a lost parcel goes (floor entries). 56: the case a gun is drawn out of (event kind 7). 55: chiral bridges and transponders are shared structures; what of Sam's stays on a worn character. 54: a sign's likes, and a new drop's order link. 53: a building's likes (its flag 3 event) and those a guest's game added (flag 3, guid[8] = 1). 52: which hat or glasses a worn part is, and its colours (type 16, flag 64). 51: lost cargo is its carrier's extra (type 35 names the carrier). 50: the host's order pieces that were picked up (type 39); Post Boxes, safehouses and catapults players built (structure kinds 3, 2, 5); a post key's node is 1 for a built box; stations' shared lockers (carrier 8). 49: what is paid into the game's own postboxes and safehouses (event kind 6, in the host's list). 48: the likes received on the board (type 37 is longer). 47: likes, the board (type 37) and one for a player (type 38). 46: a finished order's score (type 35). 45: the host's boss fight (type 34, log only on the guests). 44: what a hand-in's cutscene goes on to (type 33); an anchor's rope points carry a 12-bit joint, 4 points an event. 43: a player's picked suit colour (gear byte 41). 42: a hand-in's cutscene is told to the others (type 12, what 6). 41: the host's network areas (type 32). 40: a guest at a terminal asks the host to hand in the host's cargo it carries (floor claim 8, result 3). 39: a story order's finish is asked, answered and given (type 12, what 3 to 5). 38: structures and signs go as the host's list (type 31), confirmed and repaired. 37: the flashlight's direction (gear scan_yaw and byte 47) while it is on. 36: the Odradek flashlight in the gear's shown bits (31), placed signs (event kind 5). 35: the name of who dropped a piece on ground entries. 34: materials put into structures. 33: the character a player wears. 32: a structure carries its owner's name and its wear. 31: a vehicle event carries its sender's clock, 30 a second; MULE positions 10 a second. 30: "in the private room" in the gear's shown bits (23). 29: party status and skip votes (type 29), a post piece's order link, cargo MULEs took from a guest (post ops made and stow), MULE positions (type 30). 28: a ladder's resting state and an anchor's rope points. 27: world events carry a structure's own fields and removals. 26: a host refuses a guest of another build (OTHER BUILD, packet 6); no log transfer (types 25, 26 gone). 25: the host's saved pick-ups (type 27, #85). 24: the Strand parts in the gear's shown bits (19..22). 23: a guest's earlier logs to the host (types 25, 26). 22: enemy event age. 21: MULE storage claim. 20: post withdrawals require host grants. 19: a carried piece can be marked as the host's (kCargoHostPiece); 18: a GONE claim carries the hand-in's terminal; 17: floor pieces carry their order link; 16: shared order cargo (type 24); 15: map markers (type 23), the floor wear claim; 14: world events (type 22); 13: shots carry the bullet record's data; 12: the floor sends each piece's saved state; 11: worn parts (type 16), the weapon id in the gear
+inline constexpr std::uint8_t kProtocolVersion = 58;  // 58: the BT boss area a player is in (type 14, a camp entry of kind 3); a BT's own name in its defeat. 57: where a lost parcel goes (floor entries). 56: the case a gun is drawn out of (event kind 7). 55: chiral bridges and transponders are shared structures; what of Sam's stays on a worn character. 54: a sign's likes, and a new drop's order link. 53: a building's likes (its flag 3 event) and those a guest's game added (flag 3, guid[8] = 1). 52: which hat or glasses a worn part is, and its colours (type 16, flag 64). 51: lost cargo is its carrier's extra (type 35 names the carrier). 50: the host's order pieces that were picked up (type 39); Post Boxes, safehouses and catapults players built (structure kinds 3, 2, 5); a post key's node is 1 for a built box; stations' shared lockers (carrier 8). 49: what is paid into the game's own postboxes and safehouses (event kind 6, in the host's list). 48: the likes received on the board (type 37 is longer). 47: likes, the board (type 37) and one for a player (type 38). 46: a finished order's score (type 35). 45: the host's boss fight (type 34, log only on the guests). 44: what a hand-in's cutscene goes on to (type 33); an anchor's rope points carry a 12-bit joint, 4 points an event. 43: a player's picked suit colour (gear byte 41). 42: a hand-in's cutscene is told to the others (type 12, what 6). 41: the host's network areas (type 32). 40: a guest at a terminal asks the host to hand in the host's cargo it carries (floor claim 8, result 3). 39: a story order's finish is asked, answered and given (type 12, what 3 to 5). 38: structures and signs go as the host's list (type 31), confirmed and repaired. 37: the flashlight's direction (gear scan_yaw and byte 47) while it is on. 36: the Odradek flashlight in the gear's shown bits (31), placed signs (event kind 5). 35: the name of who dropped a piece on ground entries. 34: materials put into structures. 33: the character a player wears. 32: a structure carries its owner's name and its wear. 31: a vehicle event carries its sender's clock, 30 a second; MULE positions 10 a second. 30: "in the private room" in the gear's shown bits (23). 29: party status and skip votes (type 29), a post piece's order link, cargo MULEs took from a guest (post ops made and stow), MULE positions (type 30). 28: a ladder's resting state and an anchor's rope points. 27: world events carry a structure's own fields and removals. 26: a host refuses a guest of another build (OTHER BUILD, packet 6); no log transfer (types 25, 26 gone). 25: the host's saved pick-ups (type 27, #85). 24: the Strand parts in the gear's shown bits (19..22). 23: a guest's earlier logs to the host (types 25, 26). 22: enemy event age. 21: MULE storage claim. 20: post withdrawals require host grants. 19: a carried piece can be marked as the host's (kCargoHostPiece); 18: a GONE claim carries the hand-in's terminal; 17: floor pieces carry their order link; 16: shared order cargo (type 24); 15: map markers (type 23), the floor wear claim; 14: world events (type 22); 13: shots carry the bullet record's data; 12: the floor sends each piece's saved state; 11: worn parts (type 16), the weapon id in the gear
 inline constexpr std::uint16_t kDefaultPort = 47823;
 inline constexpr std::size_t kMaxPayload = 1100;  // app bytes per packet (fits a 1280-byte path MTU)
 // A relayed message carries one more byte (its origin) in the same packet: every message that can be relayed must
@@ -41,13 +41,27 @@ inline constexpr std::size_t kMaxRelayed = kMaxPayload - kRelayOverhead;
 inline constexpr int kMaxGuests = 3;    // guest slots 1..3 (4 players); LinkConfig::max_guests may lower it
 inline constexpr std::size_t kBuildIdSize = 32;
 
+// The other way for the link's datagrams, beside the UDP socket: Steam (mod/steam.cpp; the tests have one without Steam). Peers are
+// Steam accounts. Called from the link's thread.
+class SteamLine {
+public:
+    virtual ~SteamLine() = default;
+    virtual void Open(bool strangers) = 0;  // whether accounts we have not written to may write to us (a host)
+    virtual void Send(std::uint64_t to, const std::uint8_t* data, std::size_t size) = 0;
+    virtual std::size_t Receive(std::uint64_t* from, std::uint8_t* data, std::size_t room) = 0;  // one datagram's size, 0 = none
+};
+std::string SteamName(std::uint64_t id);  // for logs and the menu: "Steam ...1234"
+
 struct LinkConfig {
     Role role = Role::host;
     std::uint16_t port = kDefaultPort;  // host: the port to listen on (0 = any free port); guest: the host's port
-    std::string host_address;           // guest only: IPv4 address or host name of the host; empty: find it on the LAN
+    std::string host_address;           // guest only: IPv4 address or host name of the host; empty: find it on the LAN;
+                                        // or its Steam address (join_code::SteamAddress), which needs `steam`
     std::string join_code;              // as typed; normalized inside; empty: no code (anyone who reaches the port)
     bool loopback_only = false;         // host: listen on 127.0.0.1 only (tests)
     int max_guests = 2;                 // host: guests at once (1..kMaxGuests); one more gets FULL
+    SteamLine* steam = nullptr;         // host: guests may join over Steam too, with steam_code. Must outlive the link
+    std::string steam_code;             // host: a guest on Steam always needs it (join_code is for the port alone)
     std::string build_id;               // sent in HELLO / WELCOME and logged by the other side (at most 32 bytes)
 };
 
@@ -114,6 +128,7 @@ private:
     struct Addr {
         std::uint32_t ip = 0;    // network order
         std::uint16_t port = 0;  // network order
+        std::uint64_t steam = 0; // on Steam: the account; ip and port are 0
         bool operator==(const Addr&) const = default;
     };
     struct Peer {
@@ -152,12 +167,14 @@ private:
     void Fail(const std::string& reason);
     void UpdateState();
     static std::string AddrText(const Addr& a);
+    std::span<const std::uint8_t> Key(const Addr& a) const;  // the key from the code for that way in
 
     LinkConfig cfg_;
     State state_ = State::idle;
     std::uintptr_t sock_ = ~std::uintptr_t{0};
     std::uint16_t local_port_ = 0;
     std::uint8_t psk_[crypto::kHmacSize] = {};
+    std::uint8_t steam_psk_[crypto::kHmacSize] = {};
     std::uint8_t build_[kBuildIdSize] = {};
 
     // peers_[0]: the host (guest side); peers_[1..max_guests]: the guests (host side)

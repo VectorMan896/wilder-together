@@ -10,8 +10,8 @@
 //     uuid is known, bit 1 the content id is known, bit 2 the position is known), age u8 (20 ms units, rounded up), uuid[16] (the Low
 //     component's locator GGUUID; zero without bit 0), content id u32 (zero without bit 1), position f32[3] (zero
 //     without bit 2; finite, within 1e7)
-//   per camp, 24 bytes: uuid[16] (the CP's GGUUID), kind u8 (1 MULE camp, 2 mech camp), phase u8 (0 Normal ..
-//     4 Alert), members u8 (0..254; 255 not known: the camp is not loaded), flags u8 (bit 0 loaded), distance from
+//   per camp, 24 bytes: uuid[16] (the CP's GGUUID), kind u8 (1 MULE camp, 2 mech camp, 3 the BT boss area that is on in
+//     the sender's world: always first, its phase is an AreaStart), phase u8 (0 Normal .. 4 Alert), members u8 (0..254; 255 not known: the camp is not loaded), flags u8 (bit 0 loaded), distance from
 //     the sender u32 (decimetres)
 // Sent by every game whose enemy log is on, when it changes (at most every kEnemyMinMs) and every kEnemyRepeatMs;
 // relayed by the host. The receiver keeps the newest by sequence and handles each (sender, event) once.
@@ -46,9 +46,13 @@ struct EnemyDefeat {
     bool operator==(const EnemyDefeat&) const = default;
 };
 
+// How a BT boss area began in the sender's world. Only `caught` starts it in another world.
+enum AreaStart : std::uint8_t { kAreaCaught = 0, kAreaWalkedIn = 1, kAreaStory = 2 };
+inline constexpr std::uint8_t kCampArea = 3;
+
 struct EnemyCamp {
     std::array<std::uint8_t, 16> uuid{};
-    std::uint8_t kind = 1;     // 1 MULE, 2 mech
+    std::uint8_t kind = 1;     // 1 MULE, 2 mech, 3 a BT boss area
     std::uint8_t phase = 0;    // 0..4
     std::uint8_t members = 255;
     bool loaded = false;

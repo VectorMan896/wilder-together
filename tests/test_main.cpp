@@ -12,7 +12,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -285,13 +287,13 @@ void TestGear() {
     std::memcpy(bad, buf, sizeof(bad));
     bad[0] = net::kMsgPose;
     CHECK(!net::DecodeGear(bad, &back));
-    {  // the picked suit colour, byte 41: 0..4 round trip, 5 refused
+    {  // the picked suit colour, byte 41: 0..10 round trip, 11 refused
         net::Gear c = g;
-        c.colour = 4;
+        c.colour = 10;
         std::uint8_t cb[net::kGearSize];
         net::EncodeGear(c, cb);
-        CHECK(cb[41] == 4 && net::DecodeGear(cb, &back) && back.colour == 4 && !back.SameAs(g));
-        cb[41] = 5;
+        CHECK(cb[41] == 10 && net::DecodeGear(cb, &back) && back.colour == 10 && !back.SameAs(g));
+        cb[41] = 11;
         CHECK(!net::DecodeGear(cb, &back));
         CHECK(bodies::PickedColour(0, 3) == bodies::SuitColour::amber && bodies::PickedColour(2, 1) == bodies::SuitColour::purple &&
               bodies::PickedColour(1, 2) == bodies::SuitColour::blue);
@@ -1276,7 +1278,7 @@ void TestAbilities() {
     j.Look(1200, {30, 0, 0});
     CHECK(j.Ask(60999) == Jumps::Press::back);
     j.Back(5000);
-    CHECK(j.Ask(5001) == Jumps::Press::rest && j.Ask(24999) == Jumps::Press::rest && j.Ask(25000) == Jumps::Press::jump);
+    CHECK(j.Ask(5001) == Jumps::Press::rest && j.Ask(9999) == Jumps::Press::rest && j.Ask(10000) == Jumps::Press::jump);
     j.Jumped(30000, {});
     j.Look(31000, {151, 0, 0});  // too far to go back
     CHECK(j.Ask(31000) == Jumps::Press::rest && j.Ask(50000) == Jumps::Press::jump);
@@ -1289,7 +1291,20 @@ void TestAbilities() {
     s.Start(1000, kRainMs, kRainRestMs);
     CHECK(s.On(10999) && !s.On(11000) && !s.Can(11000) && !s.Can(70999) && s.Can(71000));
     s = {}, s.Start(1000, kUnderMs, kDiveRestMs), s.End(5000, kDiveRestMs);
-    CHECK(!s.On(5000) && !s.Can(24999) && s.Can(25000));
+    CHECK(!s.On(5000) && !s.Can(9999) && s.Can(10000));
+    // The dive: down 2 m, then far below, and up from 2 m to the ground.
+    CHECK(SunkDown(0) > 0 && SunkDown(kSinkMs / 2) == 1 && SunkDown(kSinkMs) == kUnderDeep);
+    CHECK(SunkUp(0) == kDeep && SunkUp(kRiseMs) == 0 && SunkUp(kRiseMs + 50) == 0);
+    // The splashes over her: at once, one a second where she stands, every 1.5 m as she moves, four a second at most.
+    Splashes w;
+    CHECK(!w.Due(0, {9, 0, 0}) && !w.Rests(0, {}));
+    w.Begin(1000, 5000, {});
+    CHECK(!w.Due(1200, {2, 0, 0}) && !w.Due(1300, {1, 0, 0}) && w.Due(1300, {1.6, 0, 0}) && !w.Due(1500, {5, 0, 0}) && w.Due(1560, {5, 0, 0}));
+    CHECK(!w.Rests(1600, {5, 0, 0}) && !w.Rests(2100, {5.4, 0, 0}) && !w.Rests(2600, {5.4, 0, 0}));  // a slow walk is no rest
+    CHECK(w.Rests(2700, {5.4, 0, 0}) && !w.Rests(4000, {5.4, 0, 0}) && !w.Due(4000, {5.4, 0, 0}));    // one pool, no splash with it
+    CHECK(!w.Due(4100, {6.5, 0, 0}) && w.Due(4200, {7, 0, 0}) && !w.pool && w.count == 3);          // off again
+    CHECK(!w.Due(6000, {9, 0, 0}) && !w.Rests(6000, {7, 0, 0}));
+    CHECK(VisualFor(under).duration < Splashes::kSoonest * Splashes::kSplashes);
     // Where she looks. The eye is 4 m behind and 2 m above her feet.
     Point to;
     const Point me{0, 0, 0}, eye{0, -4, 2};
@@ -1321,7 +1336,7 @@ void TestAbilities() {
 
     CHECK(SoundFor(jump_out).name && SoundFor(jump_in).name);
     CHECK(SoundFor(dive).name && SoundFor(up).name);
-    CHECK(!SoundFor(under).name && !SoundFor(rain).name && !SoundFor(255).name);
+    CHECK(SoundFor(under).name && SoundFor(under).last && !SoundFor(rain).name && !SoundFor(255).name);
     CHECK(std::string_view(SoundFor(jump_out).name) != SoundFor(jump_in).name);
     CHECK(std::string_view(SoundFor(dive).name) != SoundFor(up).name);
     CHECK(Gain(0) == Gain(15) && Gain(15) > Gain(40) && Gain(40) > Gain(89));
@@ -1542,6 +1557,87 @@ void TestLinkSearch() {
     gc.host_address = "127.0.0.1";
     CHECK(coded.Start(gc, &err));
     CHECK(!Pump(host, coded, [&] { return coded.state() == net::State::connected; }, 1200));
+}
+
+// Steam without Steam: what one account sends waits for the other.
+struct FakeSteam final : net::SteamLine {
+    struct Mail { std::uint64_t from; std::vector<std::uint8_t> data; };
+    static inline std::map<std::uint64_t, std::deque<Mail>> post;
+    std::uint64_t me;
+    bool strangers = false;
+    explicit FakeSteam(std::uint64_t id) : me(id) {}
+    void Open(bool s) override { strangers = s; }
+    void Send(std::uint64_t to, const std::uint8_t* p, std::size_t n) override { post[to].push_back({me, {p, p + n}}); }
+    std::size_t Receive(std::uint64_t* from, std::uint8_t* data, std::size_t room) override {
+        auto& box = post[me];
+        if (box.empty()) return 0;
+        const Mail m = box.front();
+        box.pop_front();
+        if (m.data.size() > room) return 0;
+        *from = m.from;
+        std::memcpy(data, m.data.data(), m.data.size());
+        return m.data.size();
+    }
+};
+
+void TestSteam() {
+    constexpr std::uint64_t kPerson = 0x0110000100000000;
+    const std::string code = join_code::Generate();
+    const std::string address = join_code::FormatSteam(code, kPerson + 1);
+    join_code::SteamAddress a;
+    CHECK(join_code::ParseSteam(address, &a) && a.host == kPerson + 1 && join_code::Format(a.code) == code);
+    CHECK(!join_code::ParseSteam(code, &a) && !join_code::ParseSteam(code + "@12345", &a) && !join_code::ParseSteam("ABC@" + std::to_string(kPerson + 1), &a));
+    CHECK(!join_code::ParseSteam(address + "1", &a) && !join_code::ParseSteam(code + "@99999999999999999", &a) && join_code::FormatSteam("", kPerson).empty());
+    CHECK(join_code::FromInvite(join_code::kInvite + address) == address);
+    CHECK(join_code::FromInvite("\"C:\\a b\\DS2.exe\" " + (join_code::kInvite + address) + " -x") == address);
+    CHECK(join_code::FromInvite("DS2.exe").empty() && join_code::FromInvite(std::string(join_code::kInvite) + "calc.exe").empty());
+    CHECK(net::SteamName(kPerson + 1).size() == 13 && address.find(net::SteamName(kPerson + 1)) == std::string::npos);
+
+    FakeSteam hs(kPerson + 1), s1(kPerson + 2), s2(kPerson + 3), s3(kPerson + 4);
+    net::Link host, g1, g2, lan, bad;
+    net::LinkConfig hc;
+    hc.port = 0, hc.loopback_only = true, hc.max_guests = 3, hc.steam = &hs;
+    std::string err;
+    CHECK(!host.Start(hc, &err));  // never on Steam without a code
+    hc.steam_code = code;
+    CHECK(host.Start(hc, &err) && hs.strangers);
+    const auto guest = [&](net::SteamLine* s, const std::string& where) {
+        net::LinkConfig c;
+        c.role = net::Role::guest, c.port = host.local_port(), c.steam = s, c.host_address = where;
+        return c;
+    };
+    // no code of the host's: no answer, though its port needs none
+    CHECK(bad.Start(guest(&s3, join_code::FormatSteam(join_code::Generate(), kPerson + 1)), &err) && !s3.strangers);
+    CHECK(!Pump(host, bad, [&] { return bad.state() != net::State::connecting || host.connected_count(); }, 1200));
+    CHECK(!bad.Start(guest(nullptr, address), &err) && !bad.Start(guest(&s3, "ABC@1"), &err));
+    // two on Steam and one on the network, each in a slot of its own
+    CHECK(g1.Start(guest(&s1, address), &err) && g2.Start(guest(&s2, address), &err) && lan.Start(guest(nullptr, "127.0.0.1"), &err));
+    const auto until = GetTickCount64() + 3000;
+    const auto tick = [&] { for (net::Link* l : {&host, &g1, &g2, &lan}) l->Tick(GetTickCount64()); Sleep(2); };
+    while (GetTickCount64() < until && host.connected_count() < 3) tick();
+    CHECK(host.connected_count() == 3 && g1.my_slot() != g2.my_slot() && lan.state() == net::State::connected);
+    CHECK(g1.peer_address() == net::SteamName(kPerson + 1) && host.peer_address(lan.my_slot()).starts_with("127.0.0.1:"));
+    for (int i = 0; i < 5; ++i) tick();
+    host.TakeEvents(), g1.TakeEvents(), g2.TakeEvents();
+    std::vector<std::uint8_t> big(net::kMaxPayload, 7);
+    CHECK(g1.Send(big) && host.SendTo(g2.my_slot(), big));
+    for (int i = 0; i < 5; ++i) tick();
+    const auto got = [&](net::Link& l, int from) {
+        for (const auto& e : l.TakeEvents()) if (e.kind == net::LinkEvent::Kind::data && e.data == big && e.peer == from) return true;
+        return false;
+    };
+    CHECK(got(host, g1.my_slot()) && got(g2, 0) && !got(g1, 0));
+    // one leaves, comes back from the same account, and the other keeps its slot
+    const int second = g2.my_slot();
+    g1.Stop();
+    for (int i = 0; i < 5; ++i) tick();
+    CHECK(host.connected_count() == 2 && host.peer_connected(second));
+    CHECK(g1.Start(guest(&s1, address), &err));
+    const auto again = GetTickCount64() + 3000;
+    while (GetTickCount64() < again && host.connected_count() < 3) tick();
+    CHECK(host.connected_count() == 3 && g2.my_slot() == second && host.peer_connected(second));
+    host.Stop();
+    CHECK(!hs.strangers);
 }
 
 void TestLink() {
@@ -3014,6 +3110,13 @@ void TestHipScale() {
     const auto once = you;
     game::FitToBones(you.data(), rainy.data(), 80, game::HipScale(rainy.data(), you.data(), 80));
     CHECK(you == once);
+    // Sinking under the ground: the hips go down along the rest pose's height and back; a rig without that height is left alone.
+    auto rest = rainy;
+    rest[1 * 12 + 4] = rest[1 * 12 + 5] = 0, rest[1 * 12 + 6] = 0.9f;
+    CHECK(game::Lower(you.data(), rest.data(), 2.f) == &you[1 * 12 + 6] && close(you[1 * 12 + 6], once[1 * 12 + 6] - 2.f));
+    CHECK(game::Lower(you.data(), rest.data(), -2.f) && close(you[1 * 12 + 6], once[1 * 12 + 6]));
+    rest[1 * 12 + 6] = 0;
+    CHECK(!game::Lower(you.data(), rest.data(), 2.f) && close(you[1 * 12 + 6], once[1 * 12 + 6]));
     // How wide its upper body is against yours: a spine up from the hips with two shoulders out to the sides, turned a
     // quarter round the spine by your rotation; out of reason or another rig is 1.
     std::vector<std::int16_t> parents(80, 1);
@@ -3673,6 +3776,39 @@ void TestMuleHit() {
     std::memcpy(&v, rec + 16, 8);
     CHECK(v == id);      // an entity id is not an address
     CHECK(enemies::kPendingMs == 5000 && enemies::kRetryMs <= 100);
+    {  // the BT boss areas of other players
+        enemies::BossAreas b;
+        const std::array<std::uint8_t, 16> a{1}, c{2};
+        b.Report(1, &a), b.Report(1, &a), b.Report(2, &a);
+        CHECK(b.list.size() == 1 && b.list[0].who == 6 && !b.list[0].done);
+        b.Mine(a);
+        b.Report(1, nullptr);
+        CHECK(b.list.size() == 1 && b.list[0].done);  // still on for player 2: not joined a second time
+        b.Again();
+        CHECK(!b.list[0].done);                       // after your death or a load
+        b.Mine(a), b.Report(2, nullptr), b.Report(2, &a);
+        CHECK(!b.list[0].done);                       // it ended for everybody and began again
+        b.Report(2, &c);
+        CHECK(b.list.size() == 1 && b.list[0].guid == c);
+    }
+    {
+        net::Enemies e;
+        e.camps.push_back({.kind = net::kCampArea, .phase = net::kAreaStory, .loaded = true});
+        net::Enemies got;
+        CHECK(net::DecodeEnemies(net::EncodeEnemies(e, 1), &got, 1) && got.camps == e.camps);
+        e.camps[0].phase = 3;
+        CHECK(!net::DecodeEnemies(net::EncodeEnemies(e, 1), &got, 1));
+    }
+    {  // partners' BT kills
+        using enemies::BtKill, enemies::OnlyOne;
+        std::vector<BtKill> kills;
+        const std::array<std::uint8_t, 16> a{1}, b{2};
+        CHECK(enemies::NoteBtKill(kills, {1, 7, a, 1000}));
+        CHECK(!enemies::NoteBtKill(kills, {2, 9, a, 2000}));  // two players report the same one
+        CHECK(enemies::NoteBtKill(kills, {2, 9, b, 2000}) && kills.size() == 2);
+        CHECK(kills[0].Alive(1000 + enemies::kBtKillMs - 1) && !kills[0].Alive(1000 + enemies::kBtKillMs));
+        CHECK(OnlyOne(a, {b, a}) == 1 && OnlyOne(a, {b}) == -1 && OnlyOne(a, {a, b, a}) == -2);
+    }
     CHECK(!enemies::PendingAlive(1000, 999));
     CHECK(enemies::PendingAlive(1000, 1000 + enemies::kPendingMs - 1));
     CHECK(!enemies::PendingAlive(1000, 1000 + enemies::kPendingMs));
@@ -3979,6 +4115,8 @@ void TestConfig() {
     c = ParseConfig("role = guest ; me\r\nport=5000\nhost_address=100.64.1.2\njoin_code=ABCDE-FGHJK-MNPQR-STVWX\n", &warn);
     CHECK(warn.empty() && c.role == CoopRole::guest && c.port == 5000 && c.host_address == "100.64.1.2" &&
           c.join_code == "ABCDE-FGHJK-MNPQR-STVWX");
+    c = ParseConfig(UpdateConfigText(kDefaultConfigText, [] { Config s; s.steam = true, s.steam_code = "ABCDE-FGHJK-MNPQR-STVWX"; return s; }()), &warn);
+    CHECK(warn.empty() && c.steam && c.steam_code == "ABCDE-FGHJK-MNPQR-STVWX" && !ParseConfig(kDefaultConfigText, &warn).steam);
     CHECK(ParseConfig(kDefaultConfigText, &warn).max_players == 3 && ParseConfig(kDefaultConfigText, &warn).join_code.empty());
     CHECK(ParseConfig(kDefaultConfigText, &warn).partner_shot_audio && !ParseConfig("partner_shot_audio=0\n", &warn).partner_shot_audio);
     CHECK(ParseConfig(kDefaultConfigText, &warn).overlay_log && !ParseConfig("overlay_log=0\n", &warn).overlay_log);
@@ -4063,11 +4201,11 @@ void TestConfig() {
     CHECK(t.find("; off | host | guest") != std::string::npos && t.find("role=guest") != std::string::npos);
     t = UpdateConfigText("debug_keys=1\r\nrole = host ; old\r\nrole=guest\r\n# end", u);
     CHECK(t == "debug_keys=1\r\nrole=guest\r\n# end\r\nport=5001\r\nhost_address=100.64.1.2\r\n"
-               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nfriendly_fire=0\r\nwelcome=1\r\nsuit_colour=0\r\npower_key=F\r\n");
-    u.suit_colour = 3;  // the Settings tab's suit colour is saved and read back; out of range warns
-    CHECK(ParseConfig(UpdateConfigText(kDefaultConfigText, u), &warn).suit_colour == 3);
+               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nsuit_colour=0\r\npower_key=F\r\n");
+    u.suit_colour = 10;  // the Settings tab's suit colour is saved and read back; out of range warns
+    CHECK(ParseConfig(UpdateConfigText(kDefaultConfigText, u), &warn).suit_colour == 10);
     warn.clear();
-    CHECK(ParseConfig("suit_colour=5\n", &warn).suit_colour == 0 && !warn.empty());
+    CHECK(ParseConfig("suit_colour=11\n", &warn).suit_colour == 0 && !warn.empty());
     warn.clear();
     u.suit_colour = 0;
     u.friendly_fire = true;
@@ -4497,9 +4635,7 @@ void TestBodies() {
         CHECK(castload::CastName(part).empty());
     CHECK(!castload::CastFiles("4EE1C9B80E374DB99D3E08E0508643A9")[0].empty() && castload::CastFiles("00")[0].empty());
     // The Settings list: every look loads from its file, no look is there twice, and a character's looks stand together.
-    CHECK(castload::AllowedPieces("F82E61C08D11404A946A9209935237D1", 31) == 31);  // boots where they fit
-    CHECK(castload::AllowedPieces("085C24049A354D2A8EE30E351D7BD269", 31) == 15);  // not over Rainy's own
-    CHECK(castload::AllowedPieces("085C24049A354D2A8EE30E351D7BD269", 63) == 47);  // the hood stays
+    CHECK(castload::kKept == 47 && !(castload::kKept & castload::kBoots));  // all Sam wears but his boots
     CHECK(castload::HairPiece("023D096EF3E347FDA46E5E1B97976235") == 1 && castload::HairPiece("F82E61C08D11404A946A9209935237D1") == 28);
     CHECK(!castload::HairPiece("4300EE03119F469EB6ADE646D2F4AF34") && !castload::HairPiece(""));
     for (std::size_t i = 0; i < std::size(castload::kLooks); ++i) {
@@ -4609,6 +4745,12 @@ void TestBodies() {
     CHECK(rgb[0] == 1.2f && rgb[1] == 0.3f && rgb[2] == 2.0f);  // the two-player purple (own suit too)
     TintRgb(SuitColour::amber, 1.0f, rgb);
     CHECK(rgb[0] > rgb[1] && rgb[1] > rgb[2]);
+    for (int a = 1; a < kSuitColourChoices; ++a)  // every colour has a tint of its own
+        for (int b = a + 1; b < kSuitColourChoices; ++b) {
+            float one[3], two[3];
+            TintRgb(static_cast<SuitColour>(a), 1.0f, one), TintRgb(static_cast<SuitColour>(b), 1.0f, two);
+            CHECK(one[0] >= 0 && std::fabs(one[0] - two[0]) + std::fabs(one[1] - two[1]) + std::fabs(one[2] - two[2]) > 0.2f);
+        }
 
     // One create per frame.
     CreateGate gate;
@@ -5032,6 +5174,7 @@ int wmain(int argc, wchar_t** argv) {
     TestScan();
     TestLink();
     TestLinkSearch();
+    TestSteam();
     TestLinkThree();
     TestLinkSameAddress();
     TestLinkVersion();

@@ -18,12 +18,15 @@ enum Step : std::uint8_t { jump_out, jump_in, dive, under, up, rain, kSteps };
 struct Cue {
     const char* name;
     const char* alternate;
+    const char* last = nullptr;
 };
 constexpr Cue SoundFor(std::uint8_t step) {
     switch (step) {
     case jump_out: return {"sd_sfx_chr_higgs_effect_warp", "sd_sfx_sam_mvmt_jump_whoosh"};
     case jump_in: return {"sd_sfx_item_sync_warp_in", "sd_sfx_sam_mvmt_jump_double_whoosh"};
     case dive: return {"sd_sfx_gm_effect_tar_dive", "sd_sfx_bt_area_tar_wave_medium"};
+    // A BT's hands coming through the tar; its sounds may be loaded only near BTs, then the tar's own.
+    case under: return {"sd_sfx_hunter_pt_tar_mov_short", "sd_sfx_bt_area_tar_bubble_boil_plop", "sd_sfx_mvmt_tar_splash_impact"};
     case up: return {"sd_sfx_mvmt_tar_splash_impact", "sd_sfx_bt_area_tar_bubble_boil_plop"};
     default: return {};
     }
@@ -34,16 +37,46 @@ constexpr Cue SoundFor(std::uint8_t step) {
 struct Visual {
     std::array<const char*, 6> names{};
     Time duration{};
+    float scale = 1;
 };
 constexpr Visual VisualFor(std::uint8_t step) {
     switch (step) {
-    case jump_out: return {{"DSVehicle_ChiralJump", "Effect_ChiralJump", "effect_ChiralJump"}, 1500};
-    case jump_in: return {{"DSVehicle_ChiralLanding", "effect_ChiralLanding", "effect_ChiralJump_reverse", "Effect_ChiralJump", "effect_ChiralJump"}, 1500};
-    case dive: return {{"effect_tar_dive", "effect_hide_tar_dive", "effect_dive_tar", "effect_hide_tar", "Effect_HunterDragTar"}, 28000}  /* until she is up; this long if that is lost */;
+    case jump_out: return {{"DSVehicle_ChiralJump"}, 2500};  // the jumps' are the owner's picks of 2026-12-26, seen in the try-out
+    case jump_in: return {{"Effect_PowerGloveElectricAttackSmall"}, 2500};
+    case dive: return {{"effect_tar_dive", "effect_hide_tar_dive", "effect_dive_tar", "Effect_HunterDragTar"}, 2000};
+    case under:  // one splash of many along her way
     case up: return {{"effect_tar_surfacing", "effect_hide_tar_appear", "effect_appear_tar", "effect_coffinboard_down_tar", "Effect_HunterDragTar"}, 2000};
     default: return {};
     }
 }
+inline constexpr Visual kPuddle{{"effect_hide_tar"}, 2000};  // beside the splash where she comes up, and where she stands under the ground
+// Beside those of a jump. Too small as the game has them, on a body.
+inline constexpr Visual kBubbles{{"Effect_BodyBubble"}, 2500, 3}, kDust{{"Effect_FewGravityUnitChiralDust", "Effect_BodyBubble"}, 2500, 3};
+
+// What shows over her while she is under: splashes along her way, never more than fit in kSplashes, and a still pool where she stands,
+// until the next splash.
+struct Splashes {
+    static constexpr int kSplashes = 9;
+    static constexpr Time kSoonest = 250, kStill = 600;
+    static constexpr double kApart = 1.5, kStep = 0.3;
+    Time until = 0, last = 0, still_since = 0;
+    Point at{}, still_at{};
+    int count = 0;
+    bool pool = false;
+
+    void Begin(Time now, Time length, Point me) { *this = {}, until = now + length, last = still_since = now, at = still_at = me; }
+    bool Due(Time now, Point me) {
+        if (now >= until || now < last + kSoonest || me.Distance(at) < kApart) return false;
+        last = now, at = me, ++count, pool = false;
+        return true;
+    }
+    bool Rests(Time now, Point me) {
+        if (me.Distance(still_at) >= kStep) still_at = me, still_since = now;
+        if (pool || now >= until || now < still_since + kStill) return false;
+        at = me;
+        return pool = true;
+    }
+};
 
 // Wwise's AkWorldTransform. DS2 uses x,z,y for vectors and positions.
 struct EmitterTransform {
@@ -60,9 +93,11 @@ inline float Gain(double distance) {
 
 // Fragile: a jump to where you look, then one jump back to where you stood.
 inline constexpr double kJumpMetres = 30, kBackMetres = 150;
-inline constexpr Time kBackMs = 60000, kJumpRestMs = 20000;
+inline constexpr double kLandAbove = 0.15;  // she arrives this far over the ground, so that the game plays its landing
+inline constexpr Time kBackMs = 60000, kJumpRestMs = 5000;
 // Tomorrow: this long under the ground at most.
-inline constexpr Time kUnderMs = 20000, kDiveRestMs = 20000;
+inline constexpr Time kUnderMs = 20000, kDiveRestMs = 5000;
+inline constexpr double kUnderRate = 2;  // times her own speed
 // Rainy: rain and repairs, then a rest.
 inline constexpr Time kRainMs = 10000, kRainRestMs = 60000;
 
@@ -78,6 +113,14 @@ struct Jumps {
     void Jumped(Time now, Point from) { home = from, home_until = now + kBackMs, ready = now + kJumpRestMs; }
     void Back(Time now) { home_until = 0, ready = now + kJumpRestMs; }
 };
+
+// Tomorrow's dive: how far under her place the character is seen, `ms` into going down and into coming up. The player's own body
+// stays on the ground (sunk itself, the game had it fall and land). Under, she waits far below, not hidden: the game draws
+// no effect whose owner is hidden.
+inline constexpr Time kSinkMs = 900, kRiseMs = 700;
+inline constexpr double kDeep = 2.0, kUnderDeep = 15.0;
+inline double SunkDown(Time ms) { return ms < kSinkMs ? std::max(kDeep * ms / kSinkMs, 0.001) : kUnderDeep; }
+inline double SunkUp(Time ms) { return ms < kRiseMs ? kDeep * (kRiseMs - ms) / kRiseMs : 0; }
 
 // Something that runs for a while and then rests, counted from its end.
 struct Spell {

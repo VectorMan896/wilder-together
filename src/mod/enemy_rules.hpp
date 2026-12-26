@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace ds2coop::enemies {
 constexpr unsigned long long kLeaseMs = 1500;
@@ -57,6 +58,63 @@ inline int MuleRunner(int current, int me, double mine, const std::array<MuleCla
     if (current == me) return theirs < mine || (theirs == mine && best < me) ? best : me;
     return held_ms >= kHoldMs && mine + kTakeBack < theirs ? me : best;
 }
+// BTs other players killed, until each is gone here too. A BT may only be loaded here when you come nearer, so a kill is
+// kept for kBtKillMs; not longer, because BTs come back by themselves. (The idea and the 15 minutes: Stranded Together 2.)
+constexpr unsigned long long kBtKillMs = 15 * 60 * 1000;
+struct BtKill {
+    int player = -1;
+    std::uint32_t event = 0;
+    std::array<std::uint8_t, 16> guid{};
+    unsigned long long ms = 0;
+    bool Alive(unsigned long long now) const { return now >= ms && now - ms < kBtKillMs; }
+};
+// False if that BT is in the list already (or the list is full).
+inline bool NoteBtKill(std::vector<BtKill>& list, const BtKill& k) {
+    for (const BtKill& x : list)
+        if (x.guid == k.guid) return false;
+    if (list.size() >= 128) return false;
+    list.push_back(k);
+    return true;
+}
+// The one entry with this id: -1 for none, -2 for more than one (nobody could say which is meant).
+inline int OnlyOne(const std::array<std::uint8_t, 16>& guid, const std::vector<std::array<std::uint8_t, 16>>& here) {
+    int at = -1;
+    for (std::size_t i = 0; i < here.size(); ++i)
+        if (here[i] == guid) {
+            if (at >= 0) return -2;
+            at = static_cast<int>(i);
+        }
+    return at;
+}
+// The BT boss areas that are on in other players' worlds, and whether each was joined here. Joined once: not again until
+// nobody reports it any more, or after your own death or a load (Again).
+struct BossAreas {
+    struct One {
+        std::array<std::uint8_t, 16> guid{};
+        unsigned who = 0;  // the players it is on for, a bit each
+        bool done = false;
+    };
+    std::vector<One> list;
+    // What player `p` reports now: one area, or null for none (or one that is not shared).
+    void Report(int p, const std::array<std::uint8_t, 16>* guid) {
+        const unsigned bit = 1u << p;
+        bool known = false;
+        for (One& o : list) {
+            const bool his = guid && o.guid == *guid;
+            o.who = his ? o.who | bit : o.who & ~bit;
+            known |= his;
+        }
+        std::erase_if(list, [](const One& o) { return !o.who; });
+        if (guid && !known) list.push_back({*guid, bit, false});
+    }
+    void Mine(const std::array<std::uint8_t, 16>& guid) {
+        for (One& o : list)
+            if (o.guid == guid) o.done = true;
+    }
+    void Again() {
+        for (One& o : list) o.done = false;
+    }
+};
 // How much of the way to its runner's place a followed MULE goes this frame: nothing for a tiny drift, all for a big one.
 // Small drifts are closed too, a little every frame: left alone up to 0.25 m they were closed in visible steps.
 inline double FollowShare(double drift, double dt) {
