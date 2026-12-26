@@ -1,0 +1,3 @@
+#pragma once
+#define DS2COOP_VERSION "@PROJECT_VERSION@"
+#define DS2COOP_PROXY_NAME "@DS2COOP_PROXY@.dll"

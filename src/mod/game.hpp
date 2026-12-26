@@ -1,0 +1,709 @@
+#pragma once
+// Everything the mod uses inside the game exe, found by pattern at start-up (scan.hpp). A feature whose addresses
+// are missing stays off: a game update then turns features off instead of crashing the game.
+//
+// Add an entry: a field here and a row in game.cpp's table, with the pattern made unique in the exe's code
+// (tools/ghidra/MakePatterns.java; docs/reverse-engineering.md has the evidence for each).
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ds2coop::game {
+
+// Decima's WorldTransform: world position in doubles, then a 3x3 rotation (three column vectors).
+struct WorldTransform {
+    double pos[3];
+    float rot[9];
+    std::uint32_t pad;
+};
+static_assert(sizeof(WorldTransform) == 64);
+
+struct Addresses {
+    void* skip_check = nullptr;
+    void* scene_pause_update = nullptr;  // (DSUIDemoPauseMenu*) the scene's pause menu, each frame: 0x1507330
+    void* scene_pause_record = nullptr;  // () its record, u8 +0x28 the way the skip fades: 0x15060A0
+    void* skip_return = nullptr;
+    void* scene_network_update = nullptr;  // (SequenceNetworkInstance*) each frame: starts the network's next scene: 0x48A150
+    void* scene_jump = nullptr;            // (sequence, frame or -1: its end, u8) a scene jumps there: 0x3F8480
+    void* camera_transform = nullptr;  // (WorldTransform* out, Player*): 0x2680D0
+    void* outline_add = nullptr;  // DSOutlineEffectComponent* (Entity*, its resource): 0xB44920
+    void* entity_remove_component = nullptr;  // (Entity*, component, bool): 0x1360C0
+    void* outline_config_global = nullptr;  // [+0x18] = DSBaggageOutlineConfig (docs/re/scan-cargo.md)
+    void* camera_hfov = nullptr;       // float (Player*), degrees: 0x255060
+    void* entity_hp = nullptr;
+    void* entity_max_hp = nullptr;
+    // Optional, read-only combat observations (#55, #56).
+    void* probe_throw_create = nullptr;
+    void* probe_blast_blood = nullptr;
+    void* probe_blast_smoke = nullptr;
+    void* probe_blast_slip = nullptr;
+    void* probe_blast_tranq = nullptr;
+    void* probe_blast_gas = nullptr;
+    void* probe_blast_multi = nullptr;
+    void* probe_combo = nullptr;
+    void* probe_glove_combo = nullptr;
+    void* probe_kick = nullptr;
+    void* probe_tackle = nullptr;
+    void* probe_baggage_punch = nullptr;
+    void* probe_melee_weapon = nullptr;
+    void* probe_rider_kick = nullptr;
+    void* probe_back_attack = nullptr;
+    void* probe_bandit_apply = nullptr;
+    void* probe_hit_reaction = nullptr;
+    void* probe_blood_tick = nullptr;
+    // Nixxes' PC layer (nx::), the same code whatever the store:
+    void* low_latency_set_marker = nullptr;  // NxLowLatencyImpl vtable +0x10: (this, int marker, FrameToken*)
+    // Decima game code:
+    void* player_get_local = nullptr;            // Player* Player::GetLocalPlayer(int index): 0 = the local player
+    void* entity_get_world_transform = nullptr;  // WorldTransform* (WorldTransform* out, Entity*): copies it under the entity's lock
+    void* entity_set_resource = nullptr;         // Entity::SetResource (vfunc +0x28): (Entity*, EntityResource*), at creation
+    void* rtti_alloc = nullptr;                  // void* (const RTTI* engine type): allocates an object of that type (not zeroed)
+    void* player_game_ctor = nullptr;            // PlayerGame ctor (PlayerGame*, owner): owner = the local Player's +0x30
+    void* player_set_entity = nullptr;           // Player::SetEntity (Player*, Entity*), not virtual: Player+0x48, Entity+0x338
+    void* entity_build_components = nullptr;     // (Entity*, ...): makes the components, sends MsgEntityInit (spawn 0x16C450)
+    void* pose_to_slot = nullptr;                // (pose, slot): the finished local pose into a SkinnedModel's slot
+    void* ext_anim_get_pose = nullptr;           // ExternalAnimationComponent's MsgGetAnimatedPose handler (comp, msg)
+    void* pose_copy_from_source = nullptr;       // (pose*, source*): copies a pose source's joints into a pose
+    void* skinned_model_update = nullptr;        // SkinnedModel.MsgEntityUpdate (model, msg): dt at msg+0x1C
+    void* player_post_spawn = nullptr;           // DSPlayerEntity's MsgPostSpawnPlayerCharacter handler (DSPlayerEntity*, msg)
+    void* player_backpack_set = nullptr;         // (?, Entity* backpack or null): the global player state's backpack (0xD84ED0)
+    // The play-session logger's (trace.cpp; docs/re/cargo-menu.md, docs/re/cargo-world-and-pause.md)
+    void* menu_session = nullptr;                // BeginBaggageMenuSession (u8 situation, u8 flag, ...) (0x11E30B0)
+    void* menu_apply_move = nullptr;             // the cargo menu's move (work object, u8 flag) (0x11E65C0)
+    void* destructibility_die = nullptr;         // Destructibility's MsgEntityDie handler (self, msg) (0x1D5770)
+    // DSWeatherManager script natives (docs/re/weather.md): the manager global is read from reset_forecast's first
+    // instruction (mov rax,[rip+disp]).
+    void* destructibility_damage = nullptr;      // Destructibility MsgDamage worker (this, msg): 0x1CA210 (#9)
+    void* quake_start = nullptr;                 // StartEarthquake native (const GGUUID*, bool): 0x1EA21A0 (#14)
+    void* sandstorm_query = nullptr;             // DSWeatherManager_sIsInSandStormWeather () -> bool: 0x1EFB8F0 (#44)
+    void* decoy_holo_ctor = nullptr;             // DSThrowableDecoyHologramDeviceBehaviorComponent ctor (?, obj): 0x2021FC0 (#50)
+    void* stealth_holo_ctor = nullptr;           // DSThrowableStealthHologramDeviceBehaviorComponent ctor (?, obj): 0x1FCADD0 (#50)
+    // Player action states: each state's own entry function (vtable slot 11, set-up of the state; docs/re/player-actions.md).
+    void* act_strike = nullptr;                  // DSPlayerMartialArtsStrikeState (vtable 0x324DDD0): 0x108A0E0 (#55)
+    void* act_kick = nullptr;                    // DSPlayerMartialArtsKickState (0x324DFA0): 0x1088F00 (#55)
+    void* act_throw = nullptr;                   // DSPlayerMartialArtsThrowState (0x324D778): 0x108B4B0 (#55)
+    void* act_grab_throw = nullptr;              // DSPlayerInteractiveMartialArtsThrowState (0x3252488): 0x10EA880 (#55)
+    void* act_aed_revive = nullptr;              // DSPlayerAedReviveState (0x324FDC0): 0x10AF4A0 (#57)
+    void* act_rescue = nullptr;                  // DSPlayerInteractiveRescueState (0x324B080): 0x1031890 (#57)
+    void* act_death = nullptr;                   // DSPlayerDeathState (0x324F4A0): 0x10BAE00 (#57)
+    void* act_drag = nullptr;                    // DSPlayerInteractiveDragState (0x3252740): 0x10E14F0 (#57)
+    void* blood_explosive_ctor = nullptr;        // DSBloodExplosiveBehaviorComponent ctor (?, obj): 0x1FBE990 (#56)
+    void* flooding_check = nullptr;              // builds MsgDSConstructionFlooding (twice): 0x12749F0 (#52)
+    void* damage_area_deal = nullptr;            // sends MsgDamageAreaDealtDamage: 0x9DA2C0 (#51)
+    void* burning_shader_ctor = nullptr;         // DSGimmickBurningShaderComponent ctor (?, obj): 0x1E24C20 (#51)
+    void* wind_volume_ctor = nullptr;            // DSWindVolume ctor (?, obj): 0x1EF4310 (#54)
+    void* switch_character = nullptr;            // SwitchPlayerCharacter (PlayerGame*, GUID*): 0x750EF0 (#58)
+    void* player_list_global = nullptr;          // the player manager (0x619BC40, a pointer): its list +0x40, count +0x38
+    void* levitate_request = nullptr;            // DSPlayerSystem RequestLevitateControl_NeilBattle (): 0xD8B310 (#59)
+    void* levitate_request3 = nullptr;           // ... RequestLevitateControl_NeilBattle_Battle3 (): 0xD8B400 (#59)
+    void* levitate_cancel = nullptr;             // ... CancelLevitateControl_NeilBattle (): 0xD8B390 (#59)
+    void* magellan_warp_inside = nullptr;        // MagellanRequestPlayerWarpInside () script function: 0xBC1A80
+    void* player_manager_add = nullptr;          // PlayerManagerGame::AddPlayer (mgr, Player*): 0x7528C0 (docs/re/remote-players.md)
+    void* player_manager_remove = nullptr;       // PlayerManagerGame::RemovePlayer (mgr, Player*): 0x752B40
+    void* construction_register = nullptr;       // DSConstructionManager add (mgr, obj): 0x1257120 (#30, #15)
+    void* construction_make = nullptr;           // (?, u8 kind): allocates and constructs a construction object (0x124F400)
+    void* construction_init = nullptr;           // (obj, const WorldTransform*, u8 owner, int id or -1); its [rip] at +0x12 is the manager global (0x12CD1F0)
+    void* skip_request = nullptr;                // u8: 1 while a scene's skip is asked for, read by the next scene that can be skipped: 0x619B9E2 (#99)
+    void* construction_remove = nullptr;         // RemoveConstructionByPlayer (u32 id): 0x12CDF20 (#15)
+    void* online_sign_in = nullptr;              // DSNetLoginManager: every sign-in starts here (mgr, bool): 0xB832B0
+    void* network_error_update = nullptr;        // DSUINetworkErrorController's update (this, float dt): 0x145BCA0
+    void* field_rope_refresh = nullptr;          // DSFieldRope (this): its length and ends from the physics rope: 0x12DFE90
+    void* field_rope_points = nullptr;           // DSFieldRope (this, f32* out): its points from the physics rope: 0x12DF980
+    void* online_can_sign_in = nullptr;          // the menu's check () -> bool: 0x14C9580
+    void* construction_fill = nullptr;           // a structure's own part of its save record (component, record 0x190, out): 0x1273F90
+    void* road_is_complete = nullptr;            // holds the road manager's global (0x1EC3D20), log only (docs/re/world-features.md #45)
+    void* construction_cost = nullptr;           // what the levels up to n cost in all (config, n, kind, sub, i32[6] out): 0x1286180
+    void* construction_save_one = nullptr;       // the save's writer of one structure (ctx, record 0x190, component or null, buffer): 0x12508B0
+    void* construction_appear = nullptr;       // (component): its entity came; picks what it shows or prints with (0x1278D70)
+    void* construction_appear_next = nullptr;  // the first call in there after that choice (0x1282B80)
+    void* mission_tell = nullptr;                // (missions, message*, i32 0): tells the running missions (0x139D860)
+    void* point_notify_vtable = nullptr;         // MsgMissionDeliveryPointNotify (0x326A8D0)
+    void* qpid_global = nullptr;                 // the network area manager's holder: manager = [[it]] (0x619C388)
+    void* qpid_by_id = nullptr;                  // (manager, u32 id): the area's 0xF0-byte entry or null (0xC6B050)
+    void* qpid_state_by_id = nullptr;            // (u32 id, u8 state 0..2): the script's ChangeQpidStateByID (0xC6F340)
+    void* qpid_bandwidth_by_id = nullptr;        // (u32 id, u8 level 0..5): ChangeQpidBandwidthLevelByID (0xC6F3D0)
+    void* construction_take_down = nullptr;      // (component, u8 reason, u8, u8): a structure is taken away; reason 1 = by the player (0x1272F00)
+    void* construction_pass = nullptr;           // walks the manager's own list, clears mgr+0x751: 0x125A2A0 (#30)
+    void* paint_wash = nullptr;                  // DSPlayerMeshPaintComponent wash (comp, sphere, type, u8): 0xEB3A80 (#16)
+    void* quake_play = nullptr;                  // DSEarthquake vtable 0x33873C8 +8 (this, const GGUUID*, bool): 0x1E17C30 (#14)
+    void* quake_start_far = nullptr;             // StartFarEarthquake's worker (const GGUUID*): 0x1E95AB0 (#14)
+    void* weather_sample = nullptr;             // (manager, float[4] result, float[4] mutable map coordinates)
+    void* weather_reset_forecast = nullptr;      // ResetForecastTime (u8): 0x1EFBB00
+    void* scene_can_start = nullptr;             // script CanStartCutscene () -> bool: 0x13A48E0 (party-vote.md 12-22)
+    void* scene_sequence_start = nullptr;        // SequenceNetworkInstance start (instance, ?): 0x48B670 (party-vote.md 12-22)
+    void* scene_start_by_key = nullptr;          // script StartSequenceNetworkWithUUID (const GGUUID*): 0x49D4B0 (play-scene.md)
+    void* scene_manager = nullptr;               // the global that holds the scene manager: 0x619BD00 (play-scene.md)
+    void* scene_stop = nullptr;                  // script Stop (instance), nothing when it does not run: 0x49D950 (play-scene.md)
+    void* weather_set_forecast_direct = nullptr; // SetForecastTypeOfRegionDirect (u8 region, u8 type): 0x1EFBB70
+    void* weather_set_forecast = nullptr;        // SetForecastTypeOfRegion (body 0x1EEDAB0)
+    void* weather_set_direct_type = nullptr;     // SetDirectWeatherTypeOfRegion (body 0x1EEDCD0, 9 int args)
+    void* weather_set_direct_ex = nullptr;       // SetForecastTypeOfRegionDirectEx (body 0x1EEDBE0)
+    void* weather_region_of_player = nullptr;    // GetWeatherRegionIndexForPlayerPosition () (body 0x1EEDE20)
+    // Structures (docs/re/structures.md): script natives of ConstructionExportedFunctions.
+    void* construction_collect = nullptr;  // CollectConstructionsInRadius (Array<u32>* out, u8 filter, const double3* pos, float radius) (0x12CD7F0)
+    void* construction_entity = nullptr;   // GetEntityByConstructionID (u32 id, Entity** out) (0x12CE4F0)
+    void* engine_free = nullptr;           // the engine heap's free (void* p, u32 bytes): frees the collector's array (0xB69A0)
+    void* baggage_range_query = nullptr;   // (mgr, Baggage*[] out (count i32 +0x12000), u16 area, const double3* center, f32 radius, f32, u32 flags, u8) (0x11CE200, docs/re/floor-cargo.md)
+    void* ladder_start = nullptr;       // DSLadder: falls if it is this player's and new, else lies still (0x12E73B0)
+    void* signboard_request = nullptr;  // (unused, const Request*): queues a sign; takes the manager's lock (0x1294750)
+    void* signboard_remove = nullptr;   // (unused, DSSignboardInfo*, bool, bool): takes a sign away (0x12947B0)
+    void* signboard_create_batch = nullptr;  // DSSignboardManager: makes the queued sign requests (mgr) (0x129B120, docs/re/signs.md)
+    void* bullet_add = nullptr;                  // DSBulletSystem: queue one bullet (?, const params* 0x120 bytes) (0x1FA81B0)
+    void* bullet_make = nullptr;                 // the bullet record's constructor (record* 0x120 bytes) (0x1FA22B0)
+    void* ref_link = nullptr;                    // links a 0x20-byte object reference to the object its +0 points at (0x2064000)
+    void* ref_release = nullptr;                 // releases a 0x20-byte object reference (ref*), the record's +0x08/+0x28/+0x48 (0x2064080)
+    void* ground_search = nullptr;               // the ground nearest a point, 2 m up or down (humanoid entity, WorldTransform* out, const* in) (0x7EA8C0)
+    void* effect_call = nullptr;                 // plays an effect of the entity's own list (entity, const char* name) (0x33B810)
+    void* effect_play_index = nullptr;           // (collection, index, only_if_idle) -> bool
+    void* effect_stop_index = nullptr;           // (collection, index)
+    void* effect_stop = nullptr;                 // and ends it (0x33B8D0)
+    void* gun_case_build = nullptr;              // the draw-a-gun state: makes the gun's case, handle and pieces (state*, u8 size) (0x112E850)
+    void* part_let_go = nullptr;                 // a part pinned to a joint falls free (part*) (0x1CB06D0)
+    void* part_push = nullptr;                   // pushes a freed part (part*, vec4* velocity, world position*) (0x1CB0830)
+    void* spray_stop = nullptr;                  // DSSprayBehaviorComponent: stops its looping spray effect (comp) (0x1FE9FD0)
+    void* weapon_fire_request = nullptr;         // RangedWeaponMode's MsgRequestWeaponFire handler (self, msg) (0x8EA590)
+    void* time_of_day_glide = nullptr;           // the hour runs forward to float hour in float seconds, as after a rest (0x74D370)
+    void* time_of_day_set = nullptr;             // Game_SetTimeOfDayTimeOnly(float hour): keeps the day (0x74D390)
+    void* menu_can_apply_move = nullptr;         // its check, asked before it (work object) -> bool (0x11E6420)
+    void* pickup_action = nullptr;               // DSPlayerPickupActionPlugin (plugin, u32 action, Result*) (0xFEE430)
+    void* baggage_move_into = nullptr;           // (slot, Baggage*, u8): into a slot from wherever it is (0x1187E50)
+    void* baggage_first_pick = nullptr;          // (Baggage*, u8 4, i32 -1): order booking + "PickBaggage" (0x12225E0)
+    void* player_notify_vtable = nullptr;        // MsgMissionPlayerNotify (0x321E3B8)
+    void* order_all_picked = nullptr;            // script: were all pieces of (order) picked up (0x139EEF0)
+    void* order_some_picked = nullptr;           // script: were i32 n pieces of (order) picked up (0x139EFD0)
+    void* baggage_extract = nullptr;             // script: ExtractBaggageInfo(piece id, 26 out pointers) (0x11F86A0)
+    void* baggage_request = nullptr;             // (manager, u64* out id, request): a new baggage, made next update (0x11B9B10)
+    void* baggage_consume = nullptr;             // (Baggage*, float, float): delivered / used up (0x1229ED0)
+    void* delivery_put = nullptr;                // PutBaggageInDeliveryPoint's executor (0x13C9950)
+    void* delivery_list_build = nullptr;         // the terminal's hand-in list builder (0x13C8D20): (_, terminal id, list,
+                                                 // opts, u8, u8); the top menu fills [delivery_menu_global]+8
+    void* delivery_list_clear = nullptr;         // clears a hand-in list (0x13C89D0, the Put command's Fix)
+    void* delivery_menu_global = nullptr;        // the global holding the hand-in menu state (0x619C7D0): +8 its list
+    void* delivery_put_do = nullptr;             // the Put command's Do (0x13CF160): hands in [0x619C7D0]+8, then queues
+                                                 // the missions' updates; its arguments are not read
+    void* delivery_shelve = nullptr;             // 0x13D0260: puts the ids the hand-in left in [0x619C7D0]+0x28 on the
+                                                 // delivered shelf (slot 51) and clears that list
+    void* mission_deliver = nullptr;             // the mission side of a delivery (missions, list, float, ?, u8, u8) (0x14077D0)
+    void* mission_notify = nullptr;              // MsgMissionBaggageNotify sender (?, {Baggage*, u32 event}) (0x11CBAE0)
+    void* game_pause_set = nullptr;              // MenuModule_PauseGame's (game module, bool) (0x707290)
+    // OdradekArmStateUseSensor::Enter(state) (0xDD1A00): aims the scan (arm+0x280 target) with the pad-0 camera.
+    void* use_sensor_enter = nullptr;
+    // The scan launcher (DSOdradekBodyComponent, kind u8, ?, transform*, direction*, range float) (0xDDA540): it
+    // writes the one global scan record [0x619C678] (+0x28 active .. +0xA8; +0x98 time, +0xA4 count) that the
+    // local player's scanner HUD and cooldown read, whichever Odradek scanned (docs/re/copy-scan-direction.md).
+    void* scan_launch = nullptr;
+    void* hud_status_update = nullptr;  // fills the HUD's numbers each frame (owner, dt); +0x4FC of them: the running scan (0xE4B530)
+    void* art_value_add = nullptr;  // (art parts, name hash*, value, kind, part hash*): sets a model's light colour and the like, adding it if none is (0x33B0C0)
+    void* odradek_colour = nullptr;  // (DSOdradekBodyComponent): writes the head's light colour, on its state changes (0xDD6A80)
+    void* manual_light_update = nullptr;  // the Odradek flashlight state's update (state): aims the light with the local camera (0xDD4200)
+    // Orders (docs/re/orders-and-handout.md): ReservedStartMission Do (cmd, ctx) 0x13E4CA0, RequestStartMission
+    // (ctrl, instance, params) 0x13E3F50, and the mission system global [0x619C7B8] (+0x10 its start controller).
+    void* reserved_start_do = nullptr;
+    void* request_start_mission = nullptr;
+    void* mission_system_global = nullptr;
+    // The partner's weapons on the body (docs/re/partner-weapons.md).
+    void* weapon_create_by_id = nullptr;  // (u16 weapon id, const WorldTransform*) -> DSWeaponEntity*, made now (0x1F9AA90)
+    void* weapon_holster = nullptr;  // (DSBackpackComponent*, weapon): hangs it on the backpack (0xF358C0); only its backpack branch is safe on the body
+    void* ds_notify_vtable = nullptr;  // MsgDsNotify (0x31D8C00): {vtable, +8 handled u8, +0x10 id u32, +0x18 16 bytes}
+    void* item_colour = nullptr;       // (inventory, item id): a hat's or glasses' chosen colour, a float (0xE9B620)
+    void* equip_attach_helper = nullptr;  // (equipment, helper16*, parent, helper16*, mat4*, int): attaches it to a parent's helper (0x1DD6E20)
+    void* equip_set_anim = nullptr;  // (equipment, int index, u8, u8, u8): its animation (5 = hanging; 0x1DD8220)
+    void* equip_set_user = nullptr;  // (equipment, user entity, u8, u8): its user (DSWeaponEntity vtable +0xB8, 0x1DD65B0)
+    void* paint_sphere = nullptr;       // DSPlayerMeshPaintComponent: queue a stain brush on a sphere (0xEADB60)
+    void* paint_parts = nullptr;        // DSPlayerMeshPaintComponent: list the model parts to paint, clears +0x154 (0xEAF950)
+    void* paint_flush = nullptr;        // DSPlayerMeshPaintComponent: paint one pending sphere and update its records (0xEB0410)
+    void* component_ready_a = nullptr;  // component readiness checks the paint target needs (0x122B90, 0x122E70)
+    void* component_ready_b = nullptr;
+    void* player_state_notify = nullptr;  // DSPlayerState::MsgDsNotify (0xE0D670): needs the pad-0 Player (+0x298 -> +0x7508)
+    void* entity_update_after = nullptr;  // (entity + 0x230, entity, later, kind 0): `later` is updated after `entity` each frame (0x1B8100)
+    void* entity_set_rate = nullptr;  // Entity::SetUpdateFrequency(entity, byte): 0..6 = 7.5, 15, 30, 60, 120, 144, 240 Hz (0x130AC0)
+    void* entity_set_visible = nullptr;  // Entity::SetVisible(entity, bool): flag bit 1 and the visibility message (0x133670)
+    // Art-parts controllers (entity+0xD8 -> +0x58, 0x30 each; docs/re/hair-and-hidden-parts.md): one mesh of a model.
+    void* art_controller_visible = nullptr;  // (controller, bool): +0x2C asked, +0x2D shown, the mesh's switch (0x346C60)
+    void* art_controller_shadow = nullptr;   // (controller, bool): +0x2E, its shadow (0x346DF0)
+    void* entity_set_flag40 = nullptr;  // (entity, bool): flag bit 40 on it and its children (0x130990)
+    // The tutorial logger (v3, docs/re/tutorial-steps.md): fact setters, the menu-result node, the cargo menu close,
+    // the open-menu-page node, page results, conditions, menu tutorials; and the menu work global ([0x619C6C0]).
+    void* fact_bool_set = nullptr;
+    void* fact_int_set = nullptr;
+    void* fact_enum_set = nullptr;
+    void* menu_result_eval = nullptr;
+    void* menu_close = nullptr;
+    void* open_page_enter = nullptr;
+    void* page_close_result = nullptr;
+    void* condition_eval = nullptr;
+    void* find_menu_tutorial = nullptr;
+    void* node_advance = nullptr;
+    void* menu_work_global = nullptr;
+    // QueryTriggersAt(pos, world, out array, entity) (0x245C7E0): the per-frame point test of a trigger activator
+    // against the CollisionTriggers (docs/re/copy-triggers.md).
+    void* query_triggers_at = nullptr;
+    // Entity::SetCompartmentShadowFlag (entity, u8 value, u8 recursive) (0x13C060): docs/re/copy-shadow.md.
+    void* compartment_shadow_set = nullptr;
+    // The delivery glow (docs/re/delivery-glow.md): the game's "start outline" message, built as at 0x11C8EBB.
+    void* glow_msg_vtable = nullptr;             // MsgDsBaggageEvent vtable (0x31F51A0)
+    void* glow_msg_scale = nullptr;              // its +0x50 value, 1.0f (0x41A9350)
+    void* glow_msg_block = nullptr;              // its +0x30..+0x4F, 32 bytes (0x41A9330)
+    void* entity_send_msg = nullptr;             // send a message to an entity (Entity*, Msg*, int mode 0) (0x12FE90)
+    void* msg_release = nullptr;                 // releases the message's +0x70 part after the sends (0x2064080)
+    // Logger v2 (trace=1), docs/re/logger-v2.md.
+    void* menu_end = nullptr;                    // EndBaggageMenuSession (ws, u8, u8): the menu's commit (0x11E4C70)
+    void* slot_sync = nullptr;                   // SyncSlotFromCopy (real slot, copy slot) (0x118A330)
+    void* slot_insert = nullptr;                 // (slot, list): records into a slot (0x1185D50)
+    void* slot_detach_list = nullptr;            // (slot, list, u8, drop params) (0x1186F60)
+    void* slot_detach_all = nullptr;             // (slot, drop params) (0x11873B0)
+    void* baggage_set_transform = nullptr;       // (baggage, WorldTransform*, bool, bool) (0x1225F10)
+    void* menu_world_predicate = nullptr;       // 0x703DF0, called by GameModule update
+    void* wheel_toggle = nullptr;              // 0x1786800, selector +100 -> SceneCaptureElement
+    void* wheel_pause_return = nullptr;        // 0x1786862, after the reason 2 pause
+    void* menu_world_return = nullptr;          // 0x70D703
+    void* game_time_scale = nullptr;             // GameModule recompute scale (0x70A140)
+    void* game_pause = nullptr;                  // GameModule Pause (gm, u8 reason) (0x709F20)
+    void* game_unpause = nullptr;                // GameModule Unpause (gm, u8 reason) (0x70A040)
+    void* order_event = nullptr;                 // order event queue (list, order, int) (0x13E4380)
+    void* order_graded = nullptr;                // (unused, u64 order handle): adds it to the grading page's list (0x13C87F0, party-vote.md)
+    void* scene_node_may = nullptr;              // whether a scene node is played now: false = its skip condition is met (0x4A3A50)
+    void* shelf_deliver = nullptr;               // delivered baggage onto the shelf's slot 51 (?, baggage) (0x11CB820)
+    void* lifecycle_event = nullptr;             // world lifecycle dispatcher (?, int event 0..8) (0x1EB7E00)
+    void* backup_player = nullptr;               // the player's cargo into the backup slot 0x3E (0x11DE7A0)
+    void* restore_backup = nullptr;              // the player's cargo back from the backup (0x11DED80)
+    void* model_control_skeleton = nullptr;      // ModelControl: (mc, const ItemDef* or null, bool force) wears an exoskeleton (0xEBB5B0)
+    void* player_system_global = nullptr;        // [[it]+0x18] DSPlayerSystem: +0x130/+0x140/+0x150 suit light blue/yellow/red Vec4 (0x619C650)
+    void* battery_palette_global = nullptr;      // [[it]+0x50]: battery light blue/yellow/red/green Vec4s, 0x10 apart (0x619C2A0)
+    void* marker_manager = nullptr;              // the global holding DSMarkerManager* (0x619C330)
+    void* marker_remove = nullptr;               // DSMarkerManager: (manager, marker) removes the marker's category block, frees it (0xC2BA30)
+    void* baggage_manager = nullptr;             // the global holding DSBaggageManager* (0x619C6D0)
+    void* raw_material_system = nullptr;         // the global holding DSRawMaterialSystem* (0x619C220), log only (docs/re/stations-sync.md)
+    void* baggage_node_qualifies = nullptr;      // DSBaggageManager: (mgr, root node, flags) -> may a carrier search take it (0x11CE0C0)
+    void* baggage_register = nullptr;            // DSBaggageManager: (?, BaggageNode*) adds the node and links it by id (0x11CD040)
+    void* baggage_release = nullptr;             // (DSBaggageManager*, baggage): puts it in the world's spatial index (0x11CD730)
+    void* baggage_unindex = nullptr;             // (DSBaggageManager*, baggage): takes it out of that index (0x11CDA40)
+    void* model_control_clear = nullptr;         // DSPlayerModelControlComponent: drops its outfit effect entities (0xEB8020)
+    void* model_control_variant = nullptr;       // (ModelControl*, u8 variant): +0x50 / +0x2D03 (0xEB8100)
+    void* entity_set_art_parts = nullptr;        // Entity::SetArtParts (Entity*, art parts resource): new [e+0xD8] (0x12F540)
+    void* baggage_delete = nullptr;              // (DSBaggageManager*, baggage): the game's "delete this baggage" (0x11B9F40)
+    void* baggage_set_parent = nullptr;          // (BaggageNode*, BaggageNode* parent or null): links / unlinks (0x118D130)
+    void* component_send = nullptr;              // (component, msg): sends one message to one component (0x13C880)
+    void* mover_velocity = nullptr;              // DSPlayerMover vfunc +0xD0: float4* (mover, float4* out), world m/s (0xEBC600)
+    void* anim_tag_active = nullptr;             // bool (Entity*, enum): entity vfunc +0xA0 maps it, AnimationManager vfunc +0xD8 (0xDB3470)
+    void* anim_flush = nullptr;                  // DSPlayerState's request flush into the graph (state*): [state+0x2B0] the entity (0xDFC430)
+    void* collision_layer_table = nullptr;       // the global holding the collision layer-pair bit table (0x61A53B8)
+    void* capsule_set_filter = nullptr;          // PhysicsCharacterMoverProxy vfunc +0x260 (proxy, u32 filter, float): 0x2470A30
+    void* player_life_global = nullptr;          // the global player-state object (+0x6E8: the player's Life component+0x50)
+    void* entity_create = nullptr;               // EntityResource::CreateEntity: a new entity, added to the world
+    void* entity_set_parent = nullptr;           // Entity::SetParent (child, parent, 1): how the game hangs a cover or a
+                                                 // worn part on its owner (0x12FB30; docs/re/backpack-cover.md)
+    void* entity_place = nullptr;                // Entity::PlaceOnWorldTransform(Entity*, const WorldTransform*, bool adjust, u8)
+    void* entity_remove = nullptr;               // Entity.Remove script export: (Entity*, bool immediate)
+    void* game_state_global = nullptr;           // the global holding DSGameState* (0x619C1B8): +0x160/+0x168 state bits
+    void* game_module_global = nullptr;          // the global holding GameModule* (0x619C030): +0xB88/+0xB89/+0x4CC loading
+    // Streaming (the suit): the manager's global (StreamingManager*: vtable +0x20 bind (mgr, ref, object, 5), +0x30
+    // request (mgr, ref, 1, callback, 0), +0x38 release (mgr, ref), +0x40 priority (mgr, ref, u8)) and StreamingRef
+    // helpers, from DSPlayerStreamingControlComponent's update (0xE56C4E request, 0xE569E3 move).
+    void* streaming_manager_global = nullptr;    // 0x61C4540
+    void* streaming_ref_assign = nullptr;        // (dst, src) (0x26D2FB0)
+    void* streaming_ref_is_bound = nullptr;      // (ref) -> bool: requested or loaded (0x158250)
+    void* streaming_ref_reset = nullptr;         // (ref) (0x26D2F20)
+    void* streaming_entry_get = nullptr;         // StreamingManager find-or-make entry (mgr, ref, path, key) (0x26C79F0)
+    void* streaming_request_done = nullptr;      // StreamingManager: a request's file is in, call its callback (mgr, node) (0x26C81D0)
+    void* save_write = nullptr;                  // SaveDataSystemPC write job (system, job) -> u8 result, 2 ok (0x2151880)
+    void* save_delete = nullptr;                 // SaveDataSystemPC delete job, same (0x2152AE0)
+    void* load_flags = nullptr;                  // GameModule (gm, ?) -> u32: what a load still waits for (0x70B260)
+    // Cargo shown on the body: display copies from the baggage manager's copy pool (docs, "Carried cargo")
+    void* wheel_primary = nullptr;
+    void* wheel_equipment = nullptr;
+    void* wheel_actions = nullptr;
+    void* wheel_data_global = nullptr;
+    void* inventory_rearrange = nullptr;         // bool (): an inventory pass over the local player's cargo (0x11E79E0)
+    void* baggage_copy_create = nullptr;         // Baggage* (?, const Baggage* src, const WorldTransform*, bool no_entity)
+    void* baggage_copy_release = nullptr;        // (mgr, Baggage* copy): back to the copy pool (0x11CCA80)
+    void* baggage_make_entity = nullptr;         // (Baggage*): spawns its entity (0x122AB30)
+    void* baggage_item_by_name = nullptr;        // DSGameBaggageListItem* (?, u32 name code), null if unknown (0xB6C4C0)
+    void* baggage_lookup_c0 = nullptr;           // (Baggage*): fills +0xC0 from its item (0x1224010)
+    void* baggage_label_pass = nullptr;          // (mgr, float dt): the cargo labels' per-frame pass (0x11C3B70)
+    void* carrier_records = nullptr;             // (carrier, list*): appends the carrier's cargo records to a list
+                                                 // (count at list+0x12000; 128 callers) (0x1188220)
+    void* carrier_records_flagged = nullptr;     // the same for slots with +0x120 bit 2 (0x1188F20)
+    void* baggage_lookup_c8 = nullptr;           // (Baggage*): fills +0xC8 from its item (0x1224090)
+    void* baggage_volume = nullptr;              // u16 (u8 item+0x4D): Baggage +0xD8 (0x1225E90)
+    void* baggage_find_slot = nullptr;           // (node, u8 slot type) -> slot (0x118CEF0)
+    void* baggage_list_get = nullptr;            // (list**): a scratch record list, count u32 at +0x12000 (0x122C920)
+    void* baggage_slot_insert = nullptr;         // (slot, list*) -> bool: adds the list and re-lays the slot (0x1185D50)
+    void* baggage_backpack_layout = nullptr;     // (backpack slot, list*) -> bool: lays its stacks out again (0x11846E0)
+    void* baggage_list_free = nullptr;           // (list**) (0x122CAF0)
+    void* baggage_attach = nullptr;              // (node, Baggage*, u8 slot type): the slot insert (0x118C530)
+    void* baggage_detach = nullptr;              // (slot, Baggage*, 1, const WorldTransform* or null) (0x1185CD0)
+    // Shared floor cargo (docs/re/floor-cargo-spec.md, "game_calls"); optional: missing, the floor stays off.
+    void* baggage_request_init = nullptr;        // (Request* 0xF0 bytes): the request's defaults, pure (0xABB270)
+    // The orders logger (orders.cpp; docs/re/orders-logger.md), all optional: missing, that part is not logged.
+    void* event_timer_global = nullptr;          // the global holding the mission event timers (0x619C808)
+    void* play_record_global = nullptr;          // the global holding DSPlayRecordManager* (0x619C2E0)
+    void* play_record_key32 = nullptr;           // its u32 records' key table (0x3D6CA60, filled at start)
+    void* play_record_key64 = nullptr;           // its u64 records' key table (0x3D6FAB0)
+    void* order_record = nullptr;                // (map, u64 handle): a finished order's record, for the grading page (0x13AEC20)
+    void* order_rows_assign = nullptr;           // (list*, {rows*, count}*): copies its likes rows (0x13BEE40)
+    void* facility_add = nullptr;                // (_, facility, instance, result): a delivery's connection points (0xB32C20)
+    void* facility_record = nullptr;             // (_, facility): the save's record of it; reads only facility+0x28 (0xB33190)
+    void* likes_manager_global = nullptr;        // -> the likes received: +0x20 in the game, +0x28 online, +0x30/+0x38 only what was added (0x619D628)
+    void* set_record_likes = nullptr;            // void (?, u32 record id, u32 likes): what a building's record has from others (0x1E05920)
+    void* add_likes = nullptr;                   // (u64 likes[5]): a delivery's likes per category (0xC648D0)
+    void* complete_mission = nullptr;            // (_, instance, entry): a mission succeeds (0x138ADB0)
+    // The copies' fixes after the three-player test (2026-12-10; static research, each pattern unique in .text):
+    void* entity_set_hidden = nullptr;           // Entity::SetHiddenOverride(entity, bool): flag bit 2, which the game's
+                                                 // per-frame equipment update does not undo (0x1337A0)
+    void* voice_start = nullptr;      // void* (voice job, u8 out[2]): makes and starts a voice line's sound (0x3877B0)
+    void* animation_sound = nullptr;  // void (SoundComponent*, MsgAnimationSoundEvent*) (0x1EEBE0)
+    void* footstep_event = nullptr;   // void (DSPlayerFootstepImpactComponentRep*, MsgAnimationTextEvent*) (0xE80050)
+    void* vehicle_wheel_poses = nullptr;  // void (physics instance, positions, rotations): the wheels as drawn (0x246A470)
+    void* vehicle_lights = nullptr;       // void (vehicle +0xCF0, dt): headlights and battery lights, each frame (0x1F151A0)
+    void* vehicle_manager_global = nullptr;  // -> DSVehicleManager: +0x30 records of 0x110 (+8 id, +0xA0 the vehicle), +0x7950 their count (0x619D690)
+    void* locate_socket = nullptr;    // (Entity*, 0, const {GUID, float[16]}*, WorldTransform* out) (0x13F280)
+    void* sound_owner_flags = nullptr;           // u32 (Entity*, bool): a sound's owner flags (2 "caused by the player",
+                                                 // 4 "by its entity", 8 "the local player") (0x1EB8B0)
+    void* dollman_link_global = nullptr;         // the global holding the object whose +0x88 / +0xA8 weak links are "the
+                                                 // player's Dollman" and its belt (0x619C620)
+    void* placement_preview_update = nullptr;  // imaginary mesh update, shared vtable slot +0x88 (0x12D26C0)
+    void* map_board_update = nullptr;            // (board): the map's entries, each entry's object called (0x14E3B20)
+    void* pod_visibility = nullptr;              // (component, message): a BB pod part copies the visible bit of the
+                                                 // entity at [dollman_link_global]+0x48 (0xF03090)
+    void* weak_link_unlink = nullptr;            // void (void** slot) (0x2064080)
+    void* weak_link_link = nullptr;              // void (void** slot) (0x2064000)
+    void* weak_link_array_shift = nullptr;       // void (unused, entries, to, from, n): moves 0x20-byte weak links (0x2684F0)
+    // The label probe (labelprobe.cpp, log only; docs/HANDOFF.md "Porter names")
+    void* label_username_lookup = nullptr;  // user-name table lookup (table, const u32* user id) (0x1467950)
+    void* label_cargo_porters = nullptr;    // a cargo record's porter names (B, out, out) (0x1473960)
+    void* label_cargo_detail = nullptr;     // the cargo detail panel (controller) (0x154C8C0)
+    void* mission_by_handle = nullptr;      // an order of this game by its number (missions, u64) (0x1395520)
+    void* lost_order_dtor = nullptr;        // only read: its lea at +6 holds DSOfflineLostMissionResource's vtable (0x1371EF0)
+    void* label_menu_text = nullptr;        // the menu's other cargo text builder (this, node, r8, r9) (0x155BF20)
+    void* label_holo_names = nullptr;       // DSUIHoloName3DHUDLogic vtable slot 10 (this, rdx) (0x1681610)
+    // Porter names on the floating cargo labels (porters.cpp; docs/re/cargo-labels.md "The owner row")
+    void* net_user_manager = nullptr;       // the global holding DSNetUserManager* (0x619C370)
+    void* net_user_find_or_add = nullptr;   // entry* (mgr, const String* account id, bool* added), under its lock (0xC4C410)
+    void* net_user_add_ref = nullptr;       // void (int* handle) (0xC4E570)
+    void* net_user_release = nullptr;       // void (int* handle) (0xC4E630)
+    void* string_from_chars = nullptr;      // String* (String* s, const char* chars, int length) (0xA3C10)
+    void* string_assign = nullptr;          // String* (String* dst, const String* src) (0xA3450)
+    void* localized_text = nullptr;         // String* (LocalizedTextResource*, String* out) (0x26F04A0)
+    void* string_release = nullptr;         // void (String* s) (0xA33B0)
+    void* label_owner_row = nullptr;        // bool (?, DSBaggageMarker*): the label shows its owner row (0x163B1F0)
+    void* label_owner_handle = nullptr;     // void (DSBaggageMarker*, int* handle): the owner's user handle (0xC03B00)
+    void* user_marker_add = nullptr;             // player map marker add (mgr, float4* pos, u8, set, point, kind, u8, u8): 0xC07D10
+    void* user_marker_remove = nullptr;          // player map marker remove (mgr, DSUserMarker*, bool feed): 0xC07F40
+    void* info_log_add = nullptr;                // the info log ring's add (ring, String*, ...): 0x1625DC0 (every feed line)
+    void* info_log_show = nullptr;               // ShowInfoLogDirect: void (String* text): a line in the left feed (0x14BF770)
+    void* toast_add = nullptr;                   // every toast message: int (list*, String* text, int, u8, res*, id*) (0x22D8000)
+    void* cp_force_alert = nullptr;              // NpcCP_SetForceAlertCP: void (const GGUUID* cp): the camp to Alert (0x1B9DB80)
+    void* damage_info_init = nullptr;            // DSDamageInfo default constructor (0xBAC880)
+    void* mule_suspend_vtable = nullptr;        // MsgDSAISuspend
+    void* mule_active_vtable = nullptr;         // MsgDSAIActive
+    void* npc_defeat = nullptr;                  // DSNpcDamageComponent vfunc +0x308: void (comp*, DSDamageInfo*) (0x18A1640)
+    void* gazer_manager = nullptr;               // the global holding the pool of gazers (0x619CCE0): +0x20 count, +0x28 live records
+    void* catcher_manager = nullptr;             // the same for catchers (0x619CCA8): +0x88 count, +0x90 live records
+    void* entity_from_id = nullptr;              // (const u64* id) -> Entity* or null: 0x1774D0
+    void* bandit_manager = nullptr;              // the global holding DSBanditManager* (0x619CFC0)
+    void* ghostmech_manager = nullptr;           // the global holding DSGhostMechManager* (0x619CF90)
+    void* collectible_collect = nullptr;         // DSCollectibleManager Collect: float (record*): marks it picked, no item (0x1CFA9C0)
+    void* collectible_manager = nullptr;         // the global holding DSCollectibleManager* (0x619D5D0)
+    void* collectible_post_update = nullptr;     // its per-frame post-update (0x1D02E60)
+    void* collectible_kind = nullptr;            // u8 (record*): cryptobiote kind 0..4, 5 = not one (0x1CFC0D0)
+    void* baggage_save_record = nullptr;         // (out 0x1D0, const Baggage*): one record into the save (0x1178570)
+    void* baggage_slot_by_type = nullptr;        // slot* (BaggageNode*, u8 slot type): the node and its children, or null (0x118CEF0)
+    // The backpack's look (DSBackpackComponent +0x360 applied, +0x2638 wanted; docs, "The backpack")
+    void* backpack_init_look = nullptr;          // (block): defaults (0xB3D940)
+    void* backpack_copy_look = nullptr;          // (dst, src) (0xB376A0)
+    void* backpack_set_wanted = nullptr;         // (vis, block): wanted = block, marks what changed (0xB37580)
+    void* backpack_apply = nullptr;              // (vis, float dt, u8 force): rebuilds what changed (0xB39310)
+    void* backpack_option_param = nullptr;       // DSBackpackOptionParameter* (?, u8 type), null if none (0xBAA470)
+    void* backpack_set_life = nullptr;           // (comp, float life): its timefall wear, rust shown from it (0xF35580)
+    void* backpack_option_resource = nullptr;    // (param): its resource if loaded, else null (0xB419A0)
+    void* hood_request = nullptr;                // ModelControl (mc, u32 id, u8 add, u8 instant): hood request list (0xEB9780)
+};
+
+// The game versions this mod knows, by the exe's PE timestamp (docs/re/game-1.10.89.md). On another one it stays off.
+enum class Build { unknown, v1_0_48, v1_10_89 };
+Build GameBuild();
+const char* GameVersion();  // "1.0.48", "1.10.89" or "unknown"
+
+// Scans the exe (the process's main module) and logs each entry. Returns how many were found.
+bool ResolveOne(const char* name);  // one address before the rest (the whole scan takes 18 s); Resolve then keeps it
+int Resolve();
+const Addresses& Get();
+
+// Game thread only (the frame tick). The local player's entity, or null (none yet, or the addresses are missing).
+void* LocalPlayerEntity();
+void* WheelLocalDuringCreation();
+void LogWheelPages(const char* event);
+void* LocalPlayer();  // the local Player (PlayerGame), or null
+// Copies `size` bytes from any address; false if it cannot be read (guarded: only our own code runs).
+bool ReadMemory(const void* at, void* out, std::size_t size);
+bool WriteMemory(void* at, const void* in, std::size_t size);  // false on a fault
+// Whether the object's class is exactly `name` (plain, e.g. "DSPlayerMover": ClassName gives the decorated
+// ".?AVDSPlayerMover@@").
+bool IsClass(const void* object, const char* name);
+// The entity's component whose class name is `class_name` (components: +0xA0 u32 count, +0xA8 array), or null.
+void* FindComponent(void* entity, const char* class_name);
+// The first component of `entity` that is a `decorated` (RTTI name, derived classes too), or null.
+void* FindComponentKindOf(void* entity, const char* decorated);
+// Every entity whose components were built since the last call, oldest first; game thread. At most `max`; up to
+// 8192 are held between calls (older ones are lost).
+int TakeNewNpcs(void** out, int max);
+// Game thread: the loaded entity with this id, or null.
+void* EntityFromId(std::uint64_t id);
+// Game thread: `entity` stays visible whatever the game asks, one per slot (0, 1). Null lets go: it is then as the game last asked.
+void KeepVisible(int slot, void* entity);
+
+// T-pose characters copying your moves (docs/re/playable-characters.md, "Making T-pose characters move"). A cutscene
+// character's pose comes from its ExternalAnimationComponent (MsgGetAnimatedPose 0x318630: the cutscene's pose
+// sources copied in with 0x26736E0). A hook on it then copies your own current local pose in, for the followers.
+// Game thread, every frame: your SkinnedModel's last finished local pose becomes the source; returns its joints
+// (0 if there is none).
+int CapturePoseSource(void* local_entity);
+// Game thread: the entities that copy a player's pose from now on (at most 8; the rest are ignored).
+struct PoseFollow {
+    void* entity;
+    void* source;  // the player entity it copies: you, or a partner's body
+    bool worn;     // on the source: the source takes its bone lengths too, so backpack, cargo and guns sit on it
+};
+void SetPoseFollowers(const PoseFollow* list, int n);
+// The streaming keys first asked for since since_ms (GetTickCount64), oldest first, at most max (the last 1024 kept).
+int RecentStreamKeys(unsigned long long since_ms, unsigned char (*out)[16], int max);
+// Log only: each time the game binds one of these keys, its caller stack, path and entry; then when that entry gets
+// its object, with the requests that completed in the 3 s before (PollStreamWatch, game thread, each frame).
+void WatchStreamKeys(const unsigned char (*keys)[16], int n);
+void PollStreamWatch();
+// A fingerprint of your captured joint rotations (changes as you move), for the log.
+float PoseSourceDigest();
+void LogFollowerPose(int index, bool worn);
+void LogHands();  // what KeepHands (posescale.hpp) did on a worn character
+// Any thread: how many poses were given to followers since the last call, and whether a fault turned it off.
+std::uint64_t TakePoseFollowCalls(bool* off);
+// Any thread: since the last call, how far worn followers were from their wearers when their pose was given, in our
+// updates and in the game's own (a log line's text).
+std::string TakeWornGaps();
+// Any thread: poses given so far to follower `index` (0..7, as passed to SetPoseFollowers).
+std::uint64_t PoseFollowHits(int index);
+// Game thread: runs the entity's SkinnedModel update once (0x289880, under the entity lock, `dt` seconds), as the
+// game would. A made cutscene body is updated only once or twice by the game (test 19:32, as Stranded Together saw
+// in DS1), so the followers are updated by us when the game skipped them. False on a busy lock, fault or absent model.
+bool ForceModelUpdate(void* entity, float dt);
+// Game thread: the game updates the entity on every frame from now on (its update rate, byte +0x22C, set to the fastest).
+void UpdateEveryFrame(void* entity);
+// Has the game update `later` after `first` within each frame, as it does with gear and the body it hangs on. Call each frame:
+// it asks only when the game does not have it yet. The game drops it when either entity goes.
+void UpdateAfter(void* first, void* later);
+// The pose slot of a SkinnedModel finished last, null if none: this frame's ([+0x230]) once it says so, else the other.
+const char* FinishedPose(void* model);
+// The body's map and backpack markers are removed and those marker categories point at yours again (a second player
+// takes them over; yours, left untracked, is freed but still listed when your character is removed: the load crash).
+// Safe to call again: does nothing once the body has none. Game thread.
+void TakeBodyMarkers(void* body);
+// Reads only: logs the marker manager's player (1) and backpack (0x19) categories (count, start, what the start
+// holds) next to your markers, to see after each body's create and removal that they still point at yours.
+void LogMarkerCategories(const char* when);
+char* BackpackComponentOf(void* player);
+// Entity::SetVisible (flag bit 1). False if the address is missing or the call faulted. Game thread.
+bool SetEntityVisible(void* entity, bool visible);
+// One mesh of a model on or off (its shadow too), the way the game's player model control does it (0xEB8A70). ShadowOnly is not
+// "with a shadow": on, a shown mesh draws nothing but its shadow (normally off). Set on by mistake until 2026-12-25.
+bool SetArtControllerVisible(void* controller, bool on);
+bool SetArtControllerShadowOnly(void* controller, bool on);
+// Hangs `child` on `parent` the way the game hangs covers and worn parts (0x12FB30(child, parent, 1)), under the
+// parent's lock. Game thread only.
+bool SetEntityParent(void* child, void* parent);
+// Pins a rigid part to a helper of `parent` (equip_attach_helper 0x1DD6E20, as the weapons use), under the parent's
+// lock. helper and helper2 are 16-byte helper ids, offset a 4x4 matrix. Game thread only.
+bool AttachToHelper(void* part, const void* helper, void* parent, const void* helper2, const float* offset);
+// Whether the entity's visible flag (bit 1 of +0x98) is set.
+bool EntityVisible(const void* entity);
+// What kind of part an entity is: its class and its components' classes, in order. The body's child entities are
+// made from copies of the local player's child resources (other addresses), so this is how a child of the local
+// player is matched with the body's (the n-th of a kind with the n-th of that kind).
+std::string PartSignature(void* entity);
+// The entity's child entities and theirs (first child +0x88, next sibling +0x90), depth first, at most 256.
+std::vector<void*> ChildEntities(void* entity);
+// Game thread, each frame: the gear on you sits nearer your body when you wear a smaller character (game.cpp).
+void PullWornGear(void* player);
+// How the gear sits on a worn character, set live from the co-op menu (castload keeps it per character). Each item goes
+// by the body joint nearest it, by the joint's name (kGearGroups).
+inline constexpr int kGearGroups = 4;  // back and chest (spine, neck, head), arms and hands, hips, legs and feet
+struct GearTuning {
+    float pull[kGearGroups] = {-1, -1, -1, -1};  // how far toward the body, 0..1 of the way to the joint; below 0: as measured
+    float up[kGearGroups] = {};    // metres up (+) or down
+    float back[kGearGroups] = {};  // metres back (+) or forward, along your facing
+    float head_up[2] = {}, head_back[2] = {};  // the hat, the glasses: metres from their place on Sam's head
+    std::uint32_t pieces = 0;      // Sam's things that stay in sight (castload::Piece)
+};
+void SetGearTuning(const GearTuning& t);  // any thread
+GearTuning GetGearTuning();
+float MeasuredGearPull();  // what "as measured" is for the character worn now (1 - WidthScale), 0 if none
+
+// The game's state bits (DSGameState +0x160 / +0x168, and the pending +0x170 / +0x178; names from the script enum
+// EDSGameStateForScript) and the GameModule's loading fields. Plain reads, every frame.
+struct GameState {
+    bool known = false;      // the globals were found and set (false at the title / boot)
+    std::uint64_t lo = 0, hi = 0;
+    bool cutscene = false;   // bits 6, 7 (cutscene), 19, 20, 21 (in-game cutscene / movie)
+    bool loading = false;    // bits 13, 24 (loading), 28, 31, 40 (wait for the loading screen), hi bit 3 (title), or
+                             // GameModule +0xB88 / +0xB89 / +0x4CC
+};
+GameState ReadGameState();
+inline bool PrivateRoom(const GameState& s) {
+    // PrivateRoom, DirectIntoPrivateRoom, StayPrivateRoom.
+    return (s.lo & ((1ull << 3) | (1ull << 32) | (1ull << 38))) != 0;
+}
+// Copies the entity's world transform. False if the address is missing or the game faulted (then it stays off).
+bool GetWorldTransform(void* entity, WorldTransform* out);
+
+// Game thread only. Each returns null / false when an address is missing or the call faulted (the game features then
+// stay off for the session: a fault inside the engine may leave its state half done).
+void* CreateEntity(void* resource, const WorldTransform& at);  // a new entity from the resource, placed at `at`;
+                                                               // refuses anything that is not an EntityResource
+bool PlaceEntity(void* entity, const WorldTransform& at);
+// Keeps an entity's resource loaded (as the suit and the cast loader do): copies its StreamingRef (+0x68) into `ref`
+// (a new one, returned, when null) with the game's Assign, requests it, priority 7; null on failure. HeldResource: the
+// object a held ref has loaded, or null. Game thread.
+void** HoldResource(void** ref, const void* entity);
+// A callback object for the StreamingManager's request (vtable +0x30, 0x26C8040: mgr, ref, flag, callback, arg) whose
+// methods do nothing. With flag 1 the manager calls callback->vf[1](callback, object, arg) once the file is in
+// (0x26C81D0, from 0x26C8D34): a null callback crashed there (test 12-12 22:27). Pass this instead of nullptr.
+void* StreamNoOpCallback();
+void* HeldResource(void* const* ref);
+// immediate: removed inside this call (0x175B50), while the frame's jobs may still use what the entity is part of;
+// only for an entity that must not get one more update. Otherwise the engine removes it at its own safe point
+// (0x148150), as the game does.
+bool RemoveEntity(void* entity, bool immediate);
+// Hooks Entity::SetResource to catch the local player's DSPlayerEntityResource when the player is made (install
+// before game::EnableAll, at start-up). The entity's own reference to it cannot be trusted (docs: "Creating an entity").
+bool InstallResourceWatch();
+// Logs ("[visible]") each change of the visible bit on `owner`'s parts, with the game function that made it.
+void WatchVisibility(void* owner);
+// The partner's bodies set off no trigger (story, fact, area, shelter...): their trigger test finds nothing. One entry
+// per body slot (1..3, docs/three-player.md); null clears it. Set it right after the body is made and clear it when
+// it goes. Any thread may read it (a small lock-free table: the trigger query runs on job threads).
+void IgnoreTriggersFor(int slot, void* entity);
+
+// Which partner body (slot 1..3) the work on this thread is for: puppet.cpp sets it around each body's frame work and
+// its create, the removal guard around each removal handler (mute.cpp). The per-body state of the helpers (cargo,
+// weapons, backpack, dirt, mirror, outfit, motion) and the baggage tag of a new node follow it. 1 when none is set:
+// what the two-player mod always did.
+int CurrentBodySlot();
+struct BodySlotScope {
+    explicit BodySlotScope(int slot);
+    ~BodySlotScope();
+    BodySlotScope(const BodySlotScope&) = delete;
+    BodySlotScope& operator=(const BodySlotScope&) = delete;
+
+private:
+    int was_;
+};
+// The live bodies by slot (any thread reads; the game thread writes). Set when a body is made, cleared when the game
+// has removed it (or it was forgotten). SlotOfBody: 0 if it is not one of them.
+void RegisterBody(int slot, void* body);
+int SlotOfBody(const void* body);
+void* BodyInSlot(int slot);
+int BodyCount();
+// The player's resource caught by the watch (we hold a reference, so it stays valid), or null if none yet.
+void* PlayerResource();
+// Game thread: when it was not caught (the game made your player before the mod's hooks were in, as on 2026-12-22 00:05),
+// take it from your entity's resource ref (entity +0x68 -> entry, +0x20 the loaded resource) and hold it as the watch does.
+void* PlayerResourceFrom(void* player);
+// The newest entities the watch saw made from a HumanoidResource that is not a player's (NPCs, story characters),
+// newest first, at most `max`. Not referenced: one may be gone since, so only guarded reads on them.
+int RecentHumans(void** out, int max);
+// Route B (docs, "Creating an entity"): a second PlayerGame for the partner's body, never registered as a player
+// (not local, no pad, no net player). Ours for the session: never released. Null if anything does not match.
+void* CreatePartnerPlayer();
+// CreateEntity, giving the new body `player` (Player::SetEntity) once it is placed, before its components start
+// (hooks SetResource and entity_build_components), then the post-spawn step the engine's player spawn gives a body.
+// Null if the body was not ready (it is removed). Needs InstallResourceWatch. Faults inside are logged and crash the game (see LogFault).
+void* CreateEntityForPlayer(void* resource, const WorldTransform& at, void* player);
+// The local player's fields in the global player-state object that a second player body's parts overwrite with
+// themselves (at init, when added, when removed). Save before such a step, restore after (only what changed is
+// written; nothing if the game state object was replaced meanwhile).
+// Your inventory ([player+0x56D0], first 0x2000 bytes) and equipment manager ([player+0x5718], 0xD00 bytes), read
+// whole; GearDiff logs every 8-byte field that differs between two snapshots (the gear wheel trace, owner 2026-12-14:
+// "track what happens in code when a button is pressed").
+struct GearSnapshot {
+    const char* inv = nullptr;
+    const char* eqm = nullptr;
+    bool inv_ok = false, eqm_ok = false;
+    std::uint8_t inv_bytes[0x2000];
+    std::uint8_t eqm_bytes[0xD00];
+};
+void TakeGearSnapshot(void* player, GearSnapshot* out);
+// Logs up to `max_lines` changed fields as "[gear] <what>: inventory +0xOFF a -> b"; returns how many fields changed.
+int GearDiff(const GearSnapshot& before, const GearSnapshot& after, const char* what, int max_lines);
+struct PlayerSlots {
+    void* global = nullptr;
+    std::uint8_t bytes[0x168];
+    // The Dollman links (dollman_link_global's object +0x88, +0xA8): weak links, put back with the engine's own unlink /
+    // link, not a plain write. A body's Dollman parts claim them at init (the "Dollman while urinating on a new game").
+    // All six companion links (+0x28..+0xC8 step 0x20): Dollman +0x88, its belt +0xA8, and +0x28/+0x48/+0x68/+0xC8,
+    // set by other companion controllers (0xF26700/0xF26440/0xF26640, 0xF8FCF0: the BB and BB pod parts, [I]).
+    void* links_object = nullptr;
+    void* links[6] = {};
+    // The local player's equipment manager ([player+0x5718]): its held item (+0xBB8, +0xBC8, +0xC10) and the count of
+    // its item list (+0xCD0, weak links of 32 bytes at +0xCD8). A body's item init (0xEFB668) writes the held item and
+    // appends to the list of the player it finds, yours; once the body is gone those links are dead and the game reads
+    // them (crash 2026-12-14 13:05:52, DS2.exe+0x11F1D5 from 0xDBC27B, in the private room). Put back as they were.
+    char* eqm = nullptr;
+    void* eqm_held[3] = {};
+    std::int32_t eqm_count = 0;
+    GearSnapshot gear;  // your inventory and equipment manager, to log what the body's making changed (gear wheel)
+};
+bool SavePlayerSlots(PlayerSlots* out);
+// While one is alive on a thread, calls the partner's body makes into the global player state that are not done
+// through plain fields (the backpack registration, 0xD84ED0) are ignored: around its create and its removal handlers.
+bool InPartnerScope();  // on this thread
+struct PartnerScope {
+    PartnerScope();
+    ~PartnerScope();
+    PartnerScope(const PartnerScope&) = delete;
+    PartnerScope& operator=(const PartnerScope&) = delete;
+};
+// Around the body's removal handlers only (GuardedRemoval, mute.cpp): what its carriers drop then is "at removal",
+// whoever started the removal (F9, or the game itself at a reload or region change).
+bool InRemovalScope();  // on this thread
+struct RemovalScope {
+    RemovalScope();
+    ~RemovalScope();
+    RemovalScope(const RemovalScope&) = delete;
+    RemovalScope& operator=(const RemovalScope&) = delete;
+};
+void RestorePlayerSlots(const PlayerSlots& saved, const char* when);
+// Game thread, each frame: a copy's BB pod part, some frames after it is made, takes YOUR equipment manager's held
+// item (+0xBB8/+0xBC8/+0xBD0/+0xC10/+0xC18, the global +0x2265A8) and appends item links; removing the copy then
+// leaves them dead (#80). While +0xBC8 is not a copy's part (is_copy_part) yours are saved; when it is, they are put
+// back and the appended links unlinked. Then the null entries are taken out (DropDeadEquipmentLinks).
+void GuardEquipment(bool (*is_copy_part)(const void*));
+// Takes the null entries (item deleted) out of your equipment manager's item list (#80). Cheap when none.
+void DropDeadEquipmentLinks();
+// Reads only: logs the player's GUID and what its resource reference (Entity+0x68) holds, for the doc.
+void LogResourceRef(const void* entity);
+// Entity::SetHiddenOverride: hides an entity and its attached entities so that the game's own per-frame visibility
+// updates (equipment, backpack options) do not show it again; false undoes it. False if the address is missing.
+bool SetEntityHidden(void* entity, bool hidden);
+bool EntityHiddenOverride(const void* entity);
+// Entity vtable +0x80 (0x134570), as DisableEntityCollisionEvent calls it; the state is flag bit 14 of +0x98.
+bool SetEntityCollision(void* entity, bool on);
+bool EntityCollision(const void* entity);
+// A player entity's equipment entity (EDSPlayerEquipmentEntityIndex: 0 backpack, 2 BB pod, 3 BB, 4 canteen, 11 cap,
+// 12 glasses...), or null.
+void* EquipmentEntity(void* player, int index);
+// Bit i: the player's equipment entity i is shown (its +0x366 and +0x367 set: the DSAbstractEquipmentEntity draw rule,
+// docs/re/partner-weapons.md). False if the player has no equipment manager.
+bool EquipmentShown(void* player, std::uint32_t* mask);
+// The equipment entities of `which` (a mask) on a body shown or not as `mask` says (+0x366; +0x367 set when shown).
+// The body's equipment update, which sets +0x366 for the player, is muted, so nothing else does it (issues #11, #12).
+// Returns the bits it changed (each logged).
+std::uint32_t ApplyEquipmentShown(void* body, std::uint32_t mask, std::uint32_t which, void* local);
+// Logs which equipment entities the local player shows (by name).
+void LogEquipmentShown(std::uint32_t mask);
+// The C++ class name of a game object (from its RTTI), for the log; "?" if it cannot be read.
+const char* ClassName(const void* object);
+// Whether the object is a `decorated` (".?AVEntity@@") or derives from it (MSVC RTTI; guarded).
+bool IsKindOf(const void* object, const char* decorated);
+
+}  // namespace ds2coop::game

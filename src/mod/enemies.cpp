@@ -1,0 +1,1873 @@
+#include "mod/enemies.hpp"
+#include "mod/enemy_rules.hpp"
+#include "mod/perks.hpp"
+#include <atomic>
+#include "mod/mule_hit.hpp"
+#include <fstream>
+#include <iterator>
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <string>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "mod/castload.hpp"
+#include "mod/feed.hpp"
+#include "mod/game.hpp"
+#include "mod/hooks.hpp"
+#include "mod/log.hpp"
+#include "mod/mirror.hpp"
+#include "mod/session.hpp"
+#include "mod/weapons.hpp"
+#include "net/boss.hpp"
+#include "net/enemies.hpp"
+
+namespace ds2coop::enemies {
+
+namespace {
+
+// Layouts: docs/re/enemy-sync-spec.md sections 3, 4.1, 6 and 8.
+constexpr std::size_t kCpCount = 0x128, kCpArray = 0x130;               // manager: CP entries
+constexpr std::size_t kCpId = 0x08, kCpEntity = 0x88, kCpSavedPhase = 0xA8, kCpUuid = 0xD0, kCpComp = 0x100;
+constexpr std::size_t kCompPhase = 0x110, kCompMembers = 0xD0, kCompExtinct = 0xFC8;
+constexpr std::size_t kMuleCount = 0x180, kMuleArray = 0x188, kMuleSize = 0x1E0, kMuleEntity = 0x88;
+constexpr std::size_t kLowContentId = 0x5C, kLowLocator = 0x60, kLocatorUuid = 0x10;
+constexpr std::size_t kDmgEntity = 0x50, kDmgGauges = 0x168, kInfoDefeated = 0xFA, kInfoAttack = 0xA8,
+                      kInfoAttacker = 0xB0, kEntityId = 0x320;
+constexpr double kNear = 300.0;  // MULEs logged within this distance of you
+const char* const kPhases[] = {"Normal", "PreCaution", "Caution", "Evasion", "Alert"};
+const char* const kDefeats[] = {"Dead", "Faint", "Sleep", "Restrained", "none"};
+
+using DefeatFn = void(__fastcall*)(void* comp, void* info);
+DefeatFn g_defeat = nullptr;
+bool g_on = false;
+
+struct Gauges {
+    std::uint8_t flags[4];
+    float cur[4], max[4];
+};
+
+// The DSDamageInfo copied from a real knock-out (the ctor 0xBAC880 writes up to +0xFC; +0x11A is a flag): a template
+// for applying a partner's knock-out here (M1b), so the game's own reaction gets a record the game made.
+constexpr std::size_t kInfoCopy = 0x140;
+
+struct Defeat {
+    ULONGLONG since_ms;
+    void* entity;
+    void* comp;
+    std::uint64_t entity_id, attacker;
+    std::uint32_t attack, thread;
+    Gauges before, after;
+    bool ok_before, ok_after;
+    bool have_info;
+    std::uint8_t info[kInfoCopy];
+};
+SRWLOCK g_ring_lock = SRWLOCK_INIT;
+Defeat g_ring[64];
+unsigned g_ring_n = 0, g_ring_lost = 0;  // under g_ring_lock
+
+bool ReadGauges(void* comp, Gauges* g) {
+    __try {
+        const char* b = *reinterpret_cast<char* const*>(static_cast<char*>(comp) + kDmgGauges);
+        if (!b) return false;
+        for (int i = 0; i < 4; ++i) {
+            g->flags[i] = *reinterpret_cast<const std::uint8_t*>(b + 0x28 + 0x28 * i);
+            g->cur[i] = *reinterpret_cast<const float*>(b + 0x34 + 0x28 * i);
+            g->max[i] = *reinterpret_cast<const float*>(b + 0x38 + 0x28 * i);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The hit's facts, read before the original runs. False if it did not defeat (or could not be read).
+bool ReadHit(void* comp, void* info, Defeat* d) {
+    __try {
+        if (!*(static_cast<std::uint8_t*>(info) + kInfoDefeated)) return false;
+        d->comp = comp;
+        d->entity = *reinterpret_cast<void**>(static_cast<char*>(comp) + kDmgEntity);
+        d->entity_id = d->entity ? *reinterpret_cast<std::uint64_t*>(static_cast<char*>(d->entity) + kEntityId) : 0;
+        d->attacker = *reinterpret_cast<std::uint64_t*>(static_cast<char*>(info) + kInfoAttacker);
+        d->attack = *reinterpret_cast<std::uint32_t*>(static_cast<char*>(info) + kInfoAttack);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Records only (it may run on a job thread): no game calls, no allocation, no log.
+void __fastcall DefeatDetour(void* comp, void* info) {
+    Defeat d{};
+    d.since_ms = GetTickCount64();
+    const bool hit = g_on && comp && info && ReadHit(comp, info, &d);
+    if (hit) {
+        d.ok_before = ReadGauges(comp, &d.before);
+        d.have_info = game::ReadMemory(info, d.info, kInfoCopy);  // before the call: as the game built it
+    }
+    g_defeat(comp, info);
+    if (!hit) return;
+    d.ok_after = ReadGauges(comp, &d.after);
+    d.thread = GetCurrentThreadId();
+    AcquireSRWLockExclusive(&g_ring_lock);
+    if (g_ring_n < 64) g_ring[g_ring_n++] = d;
+    else ++g_ring_lost;
+    ReleaseSRWLockExclusive(&g_ring_lock);
+}
+
+template <class T>
+T Rd(const void* base, std::size_t off) {
+    T v{};
+    if (base) game::ReadMemory(static_cast<const char*>(base) + off, &v, sizeof(v));
+    return v;
+}
+
+std::string Hex(const void* p, std::size_t n) {
+    unsigned char b[32] = {};
+    if (n > sizeof(b) || !game::ReadMemory(p, b, n)) return "?";
+    std::string s;
+    char x[3];
+    for (std::size_t i = 0; i < n; ++i) {
+        std::snprintf(x, sizeof(x), "%02x", b[i]);
+        s += x;
+    }
+    return s;
+}
+
+// The entity's first component whose class name contains `part` (e.g. "LowComponent").
+void* ComponentLike(void* entity, const char* part) {
+    const std::uint32_t n = Rd<std::uint32_t>(entity, 0xA0);
+    const char* comps = Rd<const char*>(entity, 0xA8);
+    for (std::uint32_t i = 0; comps && i < n && i < 256; ++i) {
+        void* c = Rd<void*>(comps, std::size_t{i} * 8);
+        if (c && std::strstr(game::ClassName(c), part)) return c;
+    }
+    return nullptr;
+}
+
+struct Who {
+    std::string cls, low_cls, uuid = "-", cid = "-";
+    bool have_pos = false;
+    double pos[3] = {};
+    // The same identity as raw values, for the enemy report (net/enemies.hpp).
+    std::array<std::uint8_t, 16> uuid_raw{};
+    bool has_uuid = false;
+    std::uint32_t cid_raw = 0;
+    bool has_cid = false;
+};
+
+// The enemy's spawn identity (its Low component's locator GGUUID and content id) and where it stands.
+Who Identify(void* entity) {
+    Who w;
+    w.cls = game::ClassName(entity);
+    if (void* low = ComponentLike(entity, "LowComponent")) {
+        w.low_cls = game::ClassName(low);
+        char b[16];
+        w.cid_raw = Rd<std::uint32_t>(low, kLowContentId);
+        w.has_cid = true;
+        std::snprintf(b, sizeof(b), "%08X", w.cid_raw);
+        w.cid = b;
+        if (void* loc = Rd<void*>(low, kLowLocator)) {
+            w.uuid = Hex(static_cast<char*>(loc) + kLocatorUuid, 16);
+            w.has_uuid = w.uuid != "?" &&
+                         game::ReadMemory(static_cast<char*>(loc) + kLocatorUuid, w.uuid_raw.data(), w.uuid_raw.size());
+        }
+    } else {
+        w.low_cls = "(no Low component)";
+    }
+    game::WorldTransform t{};
+    if (game::GetWorldTransform(entity, &t)) {
+        w.have_pos = true;
+        for (int i = 0; i < 3; ++i) w.pos[i] = t.pos[i];
+    }
+    return w;
+}
+
+std::string GaugeText(const Gauges& g) {
+    static const char* const names[] = {"life", "faint", "sleep", "restrain"};
+    std::string s;
+    char b[64];
+    for (int i = 0; i < 4; ++i) {
+        if (!(g.flags[i] & 1)) continue;
+        std::snprintf(b, sizeof(b), "%s%s %.0f/%.0f", s.empty() ? "" : ", ", names[i], g.cur[i], g.max[i]);
+        s += b;
+    }
+    return s.empty() ? "no gauges" : s;
+}
+
+int DefeatType(const Gauges& g) {  // as npc_defeat_type 0x18A15D0: the first present gauge at 0
+    for (int i = 0; i < 4; ++i)
+        if ((g.flags[i] & 1) && g.cur[i] <= 0) return i;
+    return 4;
+}
+
+double Dist(const double* a, const double* b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); }
+
+std::string HexBytes(const std::uint8_t* b, std::size_t n);  // below
+bool g_cutscene_now = false;  // this game is in a cutscene (Tick)
+
+// ---- M1b: a partner's knock-out applied here (enemy_sync=1; docs/re/enemy-sync-spec.md 6.3 (a)+(b)) ----
+bool g_outcomes = false;               // the ini's enemy_sync; turned off by a fault
+bool g_camp_alert = false;             // the ini's enemy_sync (camp alerts); turned off by a fault
+std::uint8_t g_tmpl[kInfoCopy] = {};   // the newest local MULE knock-out's DSDamageInfo
+bool g_have_tmpl = false;
+std::unordered_set<std::string> g_applied;  // uuids applied this game run (each once)
+unsigned g_applied_n = 0;
+
+std::uint64_t ImageBase() { return reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)); }
+std::uint32_t BuildStamp() {  // the game exe's PE timestamp
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(ImageBase());
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(dos) + dos->e_lfanew);
+    return nt->FileHeader.TimeDateStamp;
+}
+std::wstring HitFile() {  // beside DS2.exe: shared by every copy of the game on this PC
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    std::wstring s(path, n);
+    const auto slash = s.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : s.substr(0, slash + 1) + L"ds2coop-mule-hit.bin";
+}
+bool g_tmpl_saved = false;
+
+void SaveTemplate() {
+    const std::wstring f = HitFile();
+    if (f.empty() || g_tmpl_saved) return;
+    g_tmpl_saved = true;
+    const auto bytes = EncodeHit(std::span<const std::uint8_t>(g_tmpl, kInfoCopy), BuildStamp());
+    const std::wstring tmp = f + L".tmp";
+    {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!o) return void(LOG("[enemy] outcomes: the MULE hit template could not be written beside the game"));
+    }
+    if (!MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING))
+        LOG("[enemy] outcomes: the MULE hit template could not be written beside the game");
+    else
+        LOG("[enemy] outcomes: the MULE hit template kept beside the game (ds2coop-mule-hit.bin): later runs and other "
+            "copies on this PC replay partners' knock-outs without one of their own first");
+}
+
+void LoadTemplate() {
+    const std::wstring f = HitFile();
+    std::ifstream i(f, std::ios::binary);
+    if (!i) return;
+    const std::vector<std::uint8_t> file((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+    if (!DecodeHit(file, BuildStamp(), std::span<std::uint8_t>(g_tmpl, kInfoCopy))) {
+        LOG("[enemy] outcomes: ds2coop-mule-hit.bin is from another game build or damaged: not used (your first "
+            "MULE knock-out makes a new one)");
+        return;
+    }
+    g_have_tmpl = g_tmpl_saved = true;
+    LOG("[enemy] outcomes: MULE hit template loaded from beside the game: partners' knock-outs apply from the start");
+}
+
+// A local knock-out of a MULE (game thread, from DrainDefeats): its damage record becomes the template.
+void KeepTemplate(const Defeat& d, const std::string& entity_cls, const char* damage_cls) {
+    if (!d.have_info || !damage_cls || !std::strstr(damage_cls, "Bandit")) return;
+    std::memcpy(g_tmpl, d.info, kInfoCopy);
+    ClearHeapAddresses(std::span<std::uint8_t>(g_tmpl, kInfoCopy), ImageBase(), 0x8000000);
+    if (!g_have_tmpl && g_outcomes)
+        LOG("[enemy] outcomes: a damage record kept from your own knock-out (%s, %s): partners' knock-outs can be "
+            "applied here now", entity_cls.c_str(), damage_cls);
+    g_have_tmpl = true;
+    if (g_outcomes) SaveTemplate();
+}
+
+// The damage components a partner's knock-out was queued on (ApplyOutcome), until the game ran it: its defeat then
+// comes through DefeatDetour like a local one, and DrainDefeats leaves it out of this game's report (no echo).
+struct Queued {
+    unsigned long long ms;  // when given
+    int player;
+    net::EnemyDefeat d;
+    bool expired = false;
+};
+std::unordered_map<void*, Queued> g_queued;  // component -> the knock-out given to it
+// Retry unavailable targets only until the original event deadline.
+struct Pending {
+    int player;
+    net::EnemyDefeat d;
+};
+std::vector<Pending> g_pending;
+void AddPending(int player, const net::EnemyDefeat& d) {
+    if (!(d.flags & net::EnemyDefeat::kHasUuid) || d.family != net::EnemyFamily::mule) return;
+    for (const Pending& x : g_pending)
+        if (x.d.uuid == d.uuid) return;
+    if (g_pending.size() < 32) g_pending.push_back({player, d});
+}
+// 2026-12-11 22:14-22:20 (2f6a106): most hits ran within 20 ms, some 6-7 s later (the MULE's damage component
+// updates less often when it is not close or not in a fight): after 5 s they were taken for this game's own
+// knock-outs and sent back. Keep this echo filter only. Never resubmit a queued hit.
+constexpr unsigned long long kQueuedMs = 60000;
+
+// Briefly group confirmed outcomes. Never announce a queued hit as a fall.
+struct KoFeed {
+    unsigned n = 0;
+    unsigned long long last_ms = 0;
+};
+KoFeed g_ko_feed[4];
+
+bool CanPrepareHit() { return g_have_tmpl || game::Get().damage_info_init; }
+
+// The damage component's "receive a hit" (vtable +0x80; DSBanditDamageComponent 0x18A4FD0): copies the record, sets
+// +0xFA, and appends it to the component's hit queue (+0x60, 0x100 bytes an entry, append 0x18A7730). The queue
+// runs on the component's next update (0x18A0930): the hit's gauges and state (+0xABC/+0xABD), the reaction, the
+// defeat check (+0x2F8: the state changed) and the defeat (+0x308, npc_defeat), the same as for a hit of your own.
+// Construct in place. The two inline arrays contain pointers into this very buffer.
+// Never accept a network-supplied damage record or persist a constructed fallback.
+bool DefaultHit(void* info) {
+    const auto ctor = reinterpret_cast<void*(__fastcall*)(void*)>(game::Get().damage_info_init);
+    if (!ctor) return false;
+    __try {
+        return ctor(info) == info;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool QueueHit(void* dmg, void* info) {
+    __try {
+        void** vt = *reinterpret_cast<void***>(dmg);
+        const auto fn = reinterpret_cast<void(__fastcall*)(void*, void*)>(vt[0x80 / 8]);
+        static const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        const auto a = reinterpret_cast<std::uintptr_t>(fn);
+        if (a < image || a >= image + 0x8000000) return false;  // not the game's code: not a damage component
+        fn(dmg, info);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool WriteGauge(void* dmg, int i, float value) {
+    __try {
+        char* b = *reinterpret_cast<char**>(static_cast<char*>(dmg) + kDmgGauges);
+        if (!b || !(*reinterpret_cast<std::uint8_t*>(b + 0x28 + 0x28 * i) & 1)) return false;
+        std::memcpy(b + 0x34 + 0x28 * i, &value, sizeof(value));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Applies a partner's knock-out to this world's matched, standing MULE: its gauge for the defeat type to 0, then a
+// copy of a real damage record (no attacker) given to the MULE as a hit, so the game runs the whole hit and the MULE
+// falls with its own faint / sleep / restrain reaction. 2026-12-11 21:15 (0f42f3c): calling npc_defeat directly set
+// "Faint" but the MULE kept standing (the state bytes and the fall come from the hit pass around it), and one hit
+// downed it. A kill is applied as a faint (spec: carried-over kills only as faints).
+// Returns the text for the log.
+std::string ApplyOutcome(int player, const net::EnemyDefeat& d, void* ent, void* dmg, int state_here, bool cutscene) {
+    if (!g_outcomes) return "log only (enemy_sync=0, or off after a fault)";
+    if (state_here != 4) return "not applied: already down here";
+    if (cutscene) return "not applied: a cutscene is playing";
+    if (!dmg) return "not applied: no damage component (too far: the game simplifies MULEs beyond ~300 m)";
+    if (!CanPrepareHit()) return "not applied yet: no local template or constructor";
+    const std::string key = HexBytes(d.uuid.data(), 16);
+    if (g_applied.count(key)) return "not applied: done once already";
+    const int type = d.type == 0 ? 1 : d.type;  // Dead -> Faint
+    if (type < 1 || type > 3) return "not applied: unknown defeat type";
+    if (!PendingAlive(d.since_ms, GetTickCount64())) return "expired before submission";
+    alignas(32) std::uint8_t info[kInfoCopy]{};
+    if (g_have_tmpl) std::memcpy(info, g_tmpl, kInfoCopy);
+    else {
+        if (!DefaultHit(info)) return "not applied: local damage record initialization failed";
+        LOG("[enemy] sync: initialized local record for event %u before first local knockout", d.event);
+    }
+    // 2026-12-11 21:04:25 (guest, c85e1e6): the second knock-out applied crashed in the game's defeat (DS2.exe
+    // +0x206404D writing 0xFF000690, from npc_defeat +0x3A) and the game froze; the first (21:01:11) had worked. The
+    // template was then a knock-out by a shot from 49 m: the copied record still pointed at objects of that hit (the
+    // bullet, the weapon) long gone. Every heap address in the copy is cleared (8-byte fields holding a value in the
+    // user heap range, not inside DS2.exe), as the attacker already is: the game null-checks these.
+    const int cleared = g_have_tmpl ? ClearHeapAddresses(std::span<std::uint8_t>(info, kInfoCopy), ImageBase(), 0x8000000) : 0;
+    static int s_clear_logs = 0;
+    if (s_clear_logs++ < 5) LOG("[enemy] outcomes: %d heap address(es) cleared in the copied damage record", cleared);
+    info[kInfoDefeated] = 1;
+    const std::uint64_t none = 0;
+    std::memcpy(info + kInfoAttacker, &none, sizeof(none));
+    if (!WriteGauge(dmg, type, 0.0f)) return "not applied: that gauge is missing on this MULE";
+    if (!QueueHit(dmg, info)) {
+        g_outcomes = false;
+        feed::Post("Wilder Together: shared MULE knock-outs off (a fault, see the log)");
+        return "FAULT giving the MULE the hit: knock-out sharing turned off for this game run";
+    }
+    if (g_queued.size() < 256) g_queued[dmg] = {GetTickCount64(), player, d};
+    if (g_applied.size() < 512) g_applied.insert(key);
+
+    Gauges g{};
+    const bool ok = ReadGauges(dmg, &g);
+    char b[200];
+    std::snprintf(b, sizeof(b), "QUEUED as %s (gauge %d set to 0, the hit given to the MULE: it falls when the game "
+                  "runs it); gauges [%s]", kDefeats[type], type, ok ? GaugeText(g).c_str() : "?");
+    (void)ent;
+    return b;
+}
+
+// ---- The enemy report (net/enemies.hpp; log only) ----
+std::deque<net::EnemyDefeat> g_my_defeats;  // newest first, at most kEnemyDefeatsMax
+std::vector<net::EnemyCamp> g_walk_camps;   // the camps within 1 km found by the current walk
+std::vector<net::EnemyCamp> g_my_camps;     // the last whole walk's, nearest first
+bool g_report_dirty = false;
+std::uint32_t g_event = 0;  // random start per game run (a restarted game never repeats a receiver's remembered ids)
+
+net::EnemyFamily FamilyOf(const std::string& entity_cls, const char* damage_cls) {
+    const std::string all = entity_cls + " " + (damage_cls ? damage_cls : "");
+    if (all.find("Bandit") != std::string::npos) return net::EnemyFamily::mule;
+    if (all.find("GhostMech") != std::string::npos) return net::EnemyFamily::mech;
+    return net::EnemyFamily::other;
+}
+const char* FamilyName(net::EnemyFamily f) {
+    return f == net::EnemyFamily::mule ? "MULE" : f == net::EnemyFamily::mech ? "ghost mech" : "enemy";
+}
+
+void ReportDefeat(const Who& w, bool alive, const char* damage_cls, int type, ULONGLONG since) {
+    if (!g_event) g_event = static_cast<std::uint32_t>(GetTickCount64() * 2654435761ull) ^ GetCurrentProcessId() ^ 0x5EED;
+    net::EnemyDefeat d;
+    d.since_ms = since;
+    d.event = g_event++;
+    d.family = alive ? FamilyOf(w.cls, damage_cls) : net::EnemyFamily::other;
+    d.type = static_cast<std::uint8_t>(type >= 0 && type <= 4 ? type : 4);
+    if (w.has_uuid) d.flags |= net::EnemyDefeat::kHasUuid, d.uuid = w.uuid_raw;
+    if (w.has_cid) d.flags |= net::EnemyDefeat::kHasCid, d.cid = w.cid_raw;
+    if (w.have_pos) {
+        d.flags |= net::EnemyDefeat::kHasPos;
+        for (int k = 0; k < 3; ++k) d.pos[k] = static_cast<float>(w.pos[k]);
+    }
+    g_my_defeats.push_front(d);
+    while (g_my_defeats.size() > net::kEnemyDefeatsMax) g_my_defeats.pop_back();
+    g_report_dirty = true;
+}
+
+void PublishReport() {
+    if (!session::Active()) return;
+    net::Enemies e;
+    e.defeats.assign(g_my_defeats.begin(), g_my_defeats.end());
+    e.camps = g_my_camps;
+    session::PublishLocalEnemies(e);
+    g_report_dirty = false;
+}
+
+void DrainDefeats(const double* me, bool have_me) {
+    Defeat local[64];
+    unsigned n, lost;
+    AcquireSRWLockExclusive(&g_ring_lock);
+    n = g_ring_n, lost = g_ring_lost;
+    std::memcpy(local, g_ring, sizeof(Defeat) * n);
+    g_ring_n = 0, g_ring_lost = 0;
+    ReleaseSRWLockExclusive(&g_ring_lock);
+    if (lost) LOG("[enemy] %u defeat(s) not logged (more than 64 in one frame)", lost);
+    for (unsigned i = 0; i < n; ++i) {
+        const Defeat& d = local[i];
+        // Still the same entity (it may have been removed since the hook)?
+        const bool alive = d.entity && Rd<std::uint64_t>(d.entity, kEntityId) == d.entity_id;
+        const Who w = alive ? Identify(d.entity) : Who{};
+        char where[96] = "position unknown";
+        if (w.have_pos)
+            std::snprintf(where, sizeof(where), "at %.1f %.1f %.1f (%.0f m from you)", w.pos[0], w.pos[1], w.pos[2],
+                          have_me ? Dist(w.pos, me) : -1.0);
+        LOG("[enemy] defeat: %s (by gauges) class %s, damage %s, low %s, uuid %s, cid %s, entity id %016llX, %s; "
+            "attacker %016llX attack %08X; gauges before [%s] after [%s]; thread %lu (frame thread %lu)%s",
+            d.ok_after ? kDefeats[DefeatType(d.after)] : "?", alive ? w.cls.c_str() : "?", game::ClassName(d.comp),
+            alive ? w.low_cls.c_str() : "?", w.uuid.c_str(), w.cid.c_str(), d.entity_id, where, d.attacker, d.attack,
+            d.ok_before ? GaugeText(d.before).c_str() : "?", d.ok_after ? GaugeText(d.after).c_str() : "?", d.thread,
+            GetCurrentThreadId(), alive ? "" : " (entity gone before the log)");
+        const auto q = g_queued.find(d.comp);
+        if (q != g_queued.end()) {  // the partner's knock-out, run by the game: not this game's own
+            const auto& queued = q->second;
+            const bool confirmed = d.ok_after && DefeatType(d.after) != 4;
+            const bool timely = PendingAlive(queued.d.since_ms, d.since_ms);
+            LOG("[enemy] sync: %s event %u at %llu ms, engine delay %llu ms, no echo",
+                !confirmed ? "unconfirmed" : timely ? "confirmed" : "late engine confirmation",
+                queued.d.event, d.since_ms - queued.d.since_ms, d.since_ms - queued.ms);
+            if (confirmed) {
+                ++g_applied_n;
+                if (timely && queued.player >= 0) {  // -1: downed again after a faint (SyncMules)
+                    KoFeed& kf = g_ko_feed[queued.player & 3];
+                    if (!kf.n++) kf.last_ms = GetTickCount64();
+                }
+            }
+            g_queued.erase(q);
+            continue;
+        }
+        ReportDefeat(w, alive, game::ClassName(d.comp), d.ok_after ? DefeatType(d.after) : 4, d.since_ms);
+        KeepTemplate(d, alive ? w.cls : std::string(), game::ClassName(d.comp));
+    }
+    const unsigned long long now = GetTickCount64();
+    for (auto it = g_queued.begin(); it != g_queued.end();) {
+        if (!it->second.expired && !PendingAlive(it->second.d.since_ms, now)) {
+            it->second.expired = true;
+            LOG("[enemy] sync: event %u missed 5 s deadline waiting for engine confirmation, no retry",
+                it->second.d.event);
+        }
+        if (now - it->second.ms < kQueuedMs) { ++it; continue; }
+        g_applied.erase(HexBytes(it->second.d.uuid.data(), 16));
+        it = g_queued.erase(it);
+    }
+}
+
+struct Camp {
+    int phase = -1;
+    int members = -1;
+    bool loaded = false, have_pos = false;
+    double pos[3] = {};
+};
+std::unordered_map<std::string, Camp> g_camps;  // by manager + uuid
+unsigned long long g_camps_ms = 0, g_camp_summary_ms = 0, g_census_ms = 0, g_tod_ms = 0;
+
+void WalkCamps(const char* which, void* global, const double* me, bool have_me, bool summary) {
+    void* mgr = Rd<void*>(global, 0);
+    if (!mgr) return;
+    const int n = Rd<int>(mgr, kCpCount);
+    const char* arr = Rd<const char*>(mgr, kCpArray);
+    int used = 0, live = 0, close_by = 0;
+    for (int i = 0; arr && i < n && i < 1024; ++i) {
+        const char* e = Rd<const char*>(arr, std::size_t(i) * 8);
+        if (!e || Rd<std::int64_t>(e, kCpId) == -1) continue;
+        ++used;
+        const std::string uuid = Hex(e + kCpUuid, 16);
+        void* comp = Rd<void*>(e, kCpComp);
+        const int saved = Rd<std::uint8_t>(e, kCpSavedPhase);
+        const int phase = comp ? Rd<std::uint8_t>(comp, kCompPhase) : saved;
+        const int members = comp ? Rd<int>(comp, kCompMembers) : -1;
+        if (comp) ++live;
+        double pos[3] = {};
+        bool have_pos = false;
+        if (void* ent = Rd<void*>(e, kCpEntity)) {
+            game::WorldTransform t{};
+            if (game::GetWorldTransform(ent, &t)) {
+                have_pos = true;
+                for (int k = 0; k < 3; ++k) pos[k] = t.pos[k];
+            }
+        }
+        const double d = have_pos && have_me ? Dist(pos, me) : -1;
+        if (d >= 0 && d < 1000) ++close_by;
+        Camp& c = g_camps[std::string(which) + uuid];
+        const bool first = c.phase == -1;
+        c.loaded = comp != nullptr, c.have_pos = have_pos;
+        for (int k = 0; k < 3; ++k) c.pos[k] = pos[k];
+        if (d >= 0 && d <= net::kEnemyCampRangeM && g_walk_camps.size() < 64) {  // for the report
+            net::EnemyCamp rc;
+            game::ReadMemory(e + kCpUuid, rc.uuid.data(), rc.uuid.size());
+            rc.kind = std::strcmp(which, "mech") == 0 ? 2 : 1;
+            rc.phase = static_cast<std::uint8_t>(phase >= 0 && phase <= 4 ? phase : 0);
+            rc.members = static_cast<std::uint8_t>(comp && members >= 0 ? std::min(members, 254) : 255);
+            rc.loaded = comp != nullptr;
+            rc.dist_dm = static_cast<std::uint32_t>(d * 10.0);
+            g_walk_camps.push_back(rc);
+        }
+        if (first || c.phase != phase || c.members != members) {
+            const char* name = phase >= 0 && phase <= 4 ? kPhases[phase] : "?";
+            if (first)
+                LOG("[enemy] camp %s %s: %s (saved %d)%s, members %d, extinction bytes %s, at %.1f %.1f %.1f (%.0f m)",
+                    which, uuid.c_str(), name, saved, comp ? "" : " (not loaded)", members,
+                    comp ? Hex(static_cast<char*>(comp) + kCompExtinct, 8).c_str() : "-", pos[0], pos[1], pos[2], d);
+            else
+                LOG("[enemy] camp %s %s: %s -> %s, members %d -> %d (%.0f m from you)", which, uuid.c_str(),
+                    c.phase >= 0 && c.phase <= 4 ? kPhases[c.phase] : "?", name, c.members, members, d);
+            c.phase = phase, c.members = members;
+        }
+    }
+    if (summary) LOG("[enemy] %s camps: %d in the list (%d loaded, %d within 1 km)", which, used, live, close_by);
+}
+
+// ---- Who the MULEs chase (issue #41, log only) ----
+// Every player's position here: you, and each other player's copy (body slots 1..3).
+struct PlayerAt {
+    const char* who;
+    double pos[3];
+};
+int Players(const double* me, PlayerAt* out) {
+    static const char* const kNames[4] = {"you", "copy 1", "copy 2", "copy 3"};
+    int n = 0;
+    out[n++] = {kNames[0], {me[0], me[1], me[2]}};
+    for (int slot = 1; slot <= 3; ++slot) {
+        game::WorldTransform t{};
+        if (void* b = game::BodyInSlot(slot); b && game::GetWorldTransform(b, &t))
+            out[n++] = {kNames[slot], {t.pos[0], t.pos[1], t.pos[2]}};
+    }
+    return n;
+}
+std::string Nearest(const double* at, const PlayerAt* ps, int n) {
+    std::string s;
+    int best = -1;
+    double bd = 1e18;
+    char b[48];
+    for (int i = 0; i < n; ++i) {
+        const double d = Dist(at, ps[i].pos);
+        std::snprintf(b, sizeof(b), "%s%s %.0f m", i ? ", " : "", ps[i].who, d);
+        s += b;
+        if (d < bd) bd = d, best = i;
+    }
+    return std::string("nearest ") + (best >= 0 ? ps[best].who : "-") + " (" + s + ")";
+}
+unsigned long long g_chase_ms = 0;
+int g_chase_lines = 0;
+constexpr int kMaxChaseLines = 600;
+constexpr std::size_t kCampTarget = 0x100 + 0x1A8;  // the camp's alert target, double3 (block+0x1A8)
+std::unordered_map<std::string, double> g_mule_last_d[4];  // uuid -> distance to each player at the last line
+
+// While a camp near you is on Alert: every 5 s, its target and each standing MULE within kNear with the distance to
+// every player and the change since the last line (who it closes in on).
+// Issue #41: the AI-facing components (stimuli, faction, target selection) of your body and of each copy, once per
+// body. The copies' per-frame updates are muted (mute.cpp): a stimulus that must update to be seen would explain why
+// MULEs never chase a partner.
+std::string AiParts(void* e) {
+    std::string out;
+    const std::string sig = game::PartSignature(e);
+    std::size_t at = sig.find('|');
+    while (at != std::string::npos) {
+        const std::size_t next = sig.find('|', at + 1);
+        const std::string c = sig.substr(at + 1, next == std::string::npos ? std::string::npos : next - at - 1);
+        if (c.find("Stimul") != std::string::npos || c.find("Faction") != std::string::npos ||
+            c.find("AI") != std::string::npos || c.find("Sensor") != std::string::npos ||
+            c.find("Target") != std::string::npos || c.find("Perception") != std::string::npos)
+            out += (out.empty() ? "" : " ") + c;
+        at = next;
+    }
+    return out.empty() ? "none" : out;
+}
+
+void LogAiParts() {
+    static void* seen[4] = {};
+    void* bodies[4] = {game::LocalPlayerEntity(), game::BodyInSlot(1), game::BodyInSlot(2), game::BodyInSlot(3)};
+    static const char* const kNames[4] = {"you", "copy 1", "copy 2", "copy 3"};
+    for (int i = 0; i < 4; ++i) {
+        if (!bodies[i] || bodies[i] == seen[i]) continue;
+        seen[i] = bodies[i];
+        LOG("[chase] AI parts of %s (%p): %s", kNames[i], bodies[i], AiParts(bodies[i]).c_str());
+    }
+}
+
+void LogChase(const double* me, unsigned long long now) {
+    if (g_chase_lines >= kMaxChaseLines || now - g_chase_ms < 5000) return;
+    bool alert = false;
+    for (const auto& [k, c] : g_camps)
+        if (c.phase == 4 && c.have_pos && Dist(c.pos, me) < kNear) alert = true;
+    if (!alert) return;
+    g_chase_ms = now;
+    PlayerAt ps[4];
+    const int np = Players(me, ps);
+    // camp targets
+    for (void* global : {game::Get().bandit_manager, game::Get().ghostmech_manager}) {
+        void* mgr = Rd<void*>(global, 0);
+        const int n = mgr ? Rd<int>(mgr, kCpCount) : 0;
+        const char* arr = mgr ? Rd<const char*>(mgr, kCpArray) : nullptr;
+        for (int i = 0; arr && i < n && i < 1024 && g_chase_lines < kMaxChaseLines; ++i) {
+            const char* e = Rd<const char*>(arr, std::size_t(i) * 8);
+            void* comp = e && Rd<std::int64_t>(e, kCpId) != -1 ? Rd<void*>(e, kCpComp) : nullptr;
+            if (!comp || Rd<std::uint8_t>(comp, kCompPhase) != 4) continue;
+            const double t[3] = {Rd<double>(e, kCampTarget), Rd<double>(e, kCampTarget + 8), Rd<double>(e, kCampTarget + 16)};
+            ++g_chase_lines;
+            LOG("[chase] camp %s on Alert: its target %.1f %.1f %.1f, %s", Hex(e + kCpUuid, 16).c_str(), t[0], t[1], t[2],
+                Nearest(t, ps, np).c_str());
+        }
+    }
+    void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
+    const int n = mgr ? Rd<int>(mgr, kMuleCount) : 0;
+    const char* arr = mgr ? Rd<const char*>(mgr, kMuleArray) : nullptr;
+    for (int i = 0; arr && i < n && i < 2048 && g_chase_lines < kMaxChaseLines; ++i) {
+        const char* r = arr + std::size_t(i) * kMuleSize;
+        void* ent = Rd<std::int64_t>(r, 8) != -1 ? Rd<void*>(r, kMuleEntity) : nullptr;
+        if (!ent) continue;
+        const Who w = Identify(ent);
+        if (!w.have_pos || Dist(w.pos, me) > kNear) continue;
+        Gauges g{};
+        void* dmg = ComponentLike(ent, "DamageComponent");
+        if (dmg && ReadGauges(dmg, &g) && DefeatType(g) != 4) continue;  // knocked out or dead
+        std::string moves;
+        for (int k = 0; k < np; ++k) {
+            const double d = Dist(w.pos, ps[k].pos);
+            auto [it, fresh] = g_mule_last_d[k].try_emplace(w.uuid, d);
+            char b[48];
+            if (!fresh) std::snprintf(b, sizeof(b), "%s%s %+.0f m", moves.empty() ? "" : ", ", ps[k].who, d - it->second), moves += b;
+            it->second = d;
+        }
+        ++g_chase_lines;
+        LOG("[chase] MULE %s at %.1f %.1f %.1f: %s; in 5 s: %s", w.uuid.c_str(), w.pos[0], w.pos[1], w.pos[2],
+            Nearest(w.pos, ps, np).c_str(), moves.empty() ? "first line" : moves.c_str());
+    }
+}
+
+std::unordered_set<std::string> g_seen_mules;  // per game run: uuid/cid + defeat type, logged once each
+
+void Census(const double* me) {
+    void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
+    if (!mgr) return;
+    const int n = Rd<int>(mgr, kMuleCount);
+    const char* arr = Rd<const char*>(mgr, kMuleArray);
+    int used = 0, loaded = 0, close_by = 0;
+    for (int i = 0; arr && i < n && i < 2048; ++i) {
+        const char* r = arr + std::size_t(i) * kMuleSize;
+        if (Rd<std::int64_t>(r, 8) == -1) continue;
+        ++used;
+        void* ent = Rd<void*>(r, kMuleEntity);
+        if (!ent) continue;
+        ++loaded;
+        const Who w = Identify(ent);
+        if (!w.have_pos) continue;
+        const double d = Dist(w.pos, me);
+        if (d > kNear) continue;
+        ++close_by;
+        Gauges g{};
+        void* dmg = ComponentLike(ent, "DamageComponent");
+        const bool gauges = dmg && ReadGauges(dmg, &g);
+        const int state = gauges ? DefeatType(g) : 4;
+        const std::string key = w.uuid + w.cid + char('0' + state);
+        if (g_seen_mules.size() < 4000 && g_seen_mules.insert(key).second)
+            LOG("[enemy] MULE %s: uuid %s, cid %s, class %s, low %s, at %.1f %.1f %.1f (%.0f m), %s, gauges [%s]",
+                state == 4 ? "standing" : kDefeats[state], w.uuid.c_str(), w.cid.c_str(), w.cls.c_str(),
+                w.low_cls.c_str(), w.pos[0], w.pos[1], w.pos[2], d, dmg ? game::ClassName(dmg) : "no damage component",
+                gauges ? GaugeText(g).c_str() : "?");
+    }
+    static int s_last = -1;
+    if (close_by != s_last) {
+        s_last = close_by;
+        LOG("[enemy] MULE records: %d in use, %d loaded, %d within %.0f m", used, loaded, close_by, kNear);
+    }
+}
+
+// ---- Partners' reports (log only) ----
+net::EnemyDedup g_dedup;
+// Each partner's camps as last logged: uuid hex -> phase, per player.
+std::unordered_map<std::string, int> g_partner_camps[4];
+struct SyncCounts {
+    unsigned match = 0, too_far = 0, cid_only = 0, none = 0, not_looked = 0;
+};
+SyncCounts g_counts;
+unsigned long long g_counts_ms = 0;
+
+std::string PlayerText(int p) {
+    char b[32];
+    if (p == 0) std::snprintf(b, sizeof(b), "the host (player 1)");
+    else std::snprintf(b, sizeof(b), "guest %d (player %d)", p, p + 1);
+    return b;
+}
+std::string HexBytes(const std::uint8_t* b, std::size_t n) {
+    std::string s;
+    char x[3];
+    for (std::size_t i = 0; i < n; ++i) {
+        std::snprintf(x, sizeof(x), "%02x", b[i]);
+        s += x;
+    }
+    return s;
+}
+
+// ---- BTs (log only; docs/re/bt-sync.md) ----
+// The gazers and catchers loaded now (the entity id's top byte is 6 or 5), read from the game's own two pools every
+// 200 ms. Noting them as they were built never caught one (runs to 2026-12-26). An entry whose entity no longer holds
+// that same component is dropped (gone, or the memory reused).
+struct Bt {
+    void* entity;
+    void* dmg;  // null: none found
+};
+std::vector<Bt> g_bts;  // game thread only
+constexpr std::size_t kBtsMax = 512;
+constexpr double kBtCensusM = 150.0, kBtMatchM = 30.0;
+
+bool BtAlive(const Bt& b) {
+    return game::IsKindOf(b.entity, ".?AVEntity@@") && ComponentLike(b.entity, "BTDamageComponent") == b.dmg;
+}
+
+std::string BtText(const Bt& b, const double* from) {
+    Gauges g{};
+    const bool gauges = ReadGauges(b.dmg, &g);
+    game::WorldTransform t{};
+    char s[200];
+    const std::uint64_t id = Rd<std::uint64_t>(b.entity, kEntityId);
+    if (!game::GetWorldTransform(b.entity, &t)) {
+        std::snprintf(s, sizeof(s), "id %016llX (place unknown), life %s", id,
+                      gauges ? GaugeText(g).c_str() : "?");
+        return s;
+    }
+    char far_[24] = "";
+    if (from) std::snprintf(far_, sizeof(far_), " (%.1f m)", Dist(t.pos, from));
+    std::snprintf(s, sizeof(s), "id %016llX at %.1f %.1f %.1f%s, %s", id, t.pos[0], t.pos[1], t.pos[2], far_,
+                  gauges ? GaugeText(g).c_str() : "?");
+    return s;
+}
+
+// One pool's live records (each: +8 the BT's entity id) into g_bts.
+void AddBts(void* global, std::size_t count, std::size_t list) {
+    const void* mgr = Rd<const void*>(global, 0);
+    const int n = Rd<int>(mgr, count);
+    const char* records = Rd<const char*>(mgr, list);
+    for (int i = 0; records && i < n && g_bts.size() < kBtsMax; ++i) {
+        const auto id = Rd<std::uint64_t>(Rd<const void*>(records, std::size_t(i) * 8), 8);
+        if (!id || id == ~0ull) continue;
+        if (void* e = game::EntityFromId(id)) g_bts.push_back({e, ComponentLike(e, "BTDamageComponent")});
+    }
+}
+
+void RefreshBts(unsigned long long now) {
+    static unsigned long long s_ms = 0;
+    if (now - s_ms < 200) return;
+    s_ms = now;
+    g_bts.clear();
+    AddBts(game::Get().gazer_manager, 0x20, 0x28);
+    AddBts(game::Get().catcher_manager, 0x88, 0x90);
+    static std::size_t s_most = 0;
+    if (g_bts.size() > s_most) s_most = g_bts.size(), LOG("[bt] the game has %zu BT(s) loaded, the most so far", s_most);
+}
+
+// Every 2 s: drops the gone ones; while BTs are within kBtCensusM of you, lists them (on the first sight and every
+// 30 s), so the logs of two worlds in the same BT area show whether a BT has the same id and place in both.
+void BtCensus(const double* me, unsigned long long now) {
+    std::erase_if(g_bts, [](const Bt& b) { return !BtAlive(b); });
+    static unsigned long long s_listed_ms = 0;
+    static bool s_near = false;
+    std::vector<const Bt*> seen;
+    for (const Bt& b : g_bts) {
+        game::WorldTransform t{};
+        if (game::GetWorldTransform(b.entity, &t) && Dist(t.pos, me) <= kBtCensusM) seen.push_back(&b);
+    }
+    if (seen.empty()) {
+        if (s_near) LOG("[bt] no BT within %.0f m any more (%zu noted in this world)", kBtCensusM, g_bts.size());
+        s_near = false;
+        return;
+    }
+    if (s_near && now - s_listed_ms < 30000) return;
+    s_near = true, s_listed_ms = now;
+    std::string list;
+    for (std::size_t i = 0; i < seen.size() && i < 16; ++i) list += (i ? "; " : "") + BtText(*seen[i], me);
+    LOG("[bt] %zu BT(s) within %.0f m of you at %.0f %.0f %.0f: %s%s", seen.size(), kBtCensusM, me[0], me[1], me[2],
+        list.c_str(), seen.size() > 16 ? "; ..." : "");
+}
+
+// The BT here nearest to where a partner's enemy fell, for "[enemy] sync" (log only: nothing is applied to BTs).
+std::string NearestBt(const net::EnemyDefeat& d) {
+    if (!(d.flags & net::EnemyDefeat::kHasPos)) return "position unknown: not looked up";
+    const double at[3] = {d.pos[0], d.pos[1], d.pos[2]};
+    const Bt* best = nullptr;
+    double best_m = kBtMatchM;
+    for (const Bt& b : g_bts) {
+        game::WorldTransform t{};
+        if (!BtAlive(b) || !game::GetWorldTransform(b.entity, &t)) continue;
+        if (const double m = Dist(t.pos, at); m < best_m) best_m = m, best = &b;
+    }
+    char s[64];
+    std::snprintf(s, sizeof(s), "no BT within %.0f m (%zu noted in this world)", kBtMatchM, g_bts.size());
+    return best ? "nearest BT " + BtText(*best, at) : std::string(s);
+}
+
+// ---- The boss fight (log only; docs/re/boss-sync.md step 1) ----
+// While a catcher fight or a boss battle is on: which BT is the boss, all its parts and each NPC damage part's
+// gauges (once), its life on every change (sampled every 250 ms) with the weapon you hold, a status line every 5 s,
+// the fight's state bits on each change, and how it ended. Reads only.
+constexpr std::uint64_t kBossBattle = 1ull << 16, kAfterBeatBoss = 1ull << 17, kAfterBeatBossTimer = 1ull << 56,
+                        kInCombatCatcher = 1ull << 57, kInCombatBt = 1ull << 58;
+constexpr std::uint64_t kFightBits = kBossBattle | kAfterBeatBoss | kAfterBeatBossTimer | kInCombatCatcher | kInCombatBt;
+constexpr double kBossSearchM = 400.0;
+struct Boss {
+    Bt bt{};
+    std::uint64_t id = 0;
+    std::array<std::uint8_t, 16> key{};  // its resource key (zero if unread)
+    float life = -1.0f, max = 0.0f;
+    unsigned long long sample_ms = 0, status_ms = 0;
+    bool missing_logged = false;
+};
+Boss g_boss;
+std::uint64_t g_fight_bits = 0;
+
+// The entity's resource key, as castload reads it: [[entity+0x68]+0]+0x10.
+bool ResourceKey(void* e, std::array<std::uint8_t, 16>* key) {
+    void* entry = Rd<void*>(Rd<void*>(e, 0x68), 0);
+    return entry && game::ReadMemory(static_cast<char*>(entry) + 0x10, key->data(), key->size());
+}
+std::string KeyText(const std::array<std::uint8_t, 16>& key) {
+    if (key == std::array<std::uint8_t, 16>{}) return "?";
+    char s[33];
+    for (int i = 0; i < 16; ++i) std::snprintf(s + i * 2, 3, "%02X", key[i]);
+    return s;
+}
+
+std::string BitsText(std::uint64_t b) {
+    std::string s;
+    const auto add = [&](std::uint64_t bit, const char* name) {
+        if (b & bit) s += (s.empty() ? "" : ", ") + std::string(name);
+    };
+    add(kBossBattle, "BossBattle"), add(kAfterBeatBoss, "AfterBeatBoss"), add(kAfterBeatBossTimer, "AfterBeatBossForTimer");
+    add(kInCombatCatcher, "InCombatCatcher"), add(kInCombatBt, "InCombatBT");
+    return s.empty() ? "none" : s;
+}
+
+// Every part of the boss (no cut), each NPC damage part's class and gauges, and where a life-gauge part is.
+void LogBossParts(void* e, void* local_entity) {
+    std::string parts, damage;
+    const std::uint32_t n = Rd<std::uint32_t>(e, 0xA0);
+    const char* comps = Rd<const char*>(e, 0xA8);
+    for (std::uint32_t i = 0; comps && i < n && i < 256; ++i) {
+        void* c = Rd<void*>(comps, std::size_t{i} * 8);
+        if (!c) continue;
+        const char* cls = game::ClassName(c);
+        parts += (parts.empty() ? "" : " ") + std::string(cls);
+        Gauges g{};
+        if (game::IsKindOf(c, ".?AVDSNpcDamageComponent@@") && ReadGauges(c, &g)) {
+            char b[96];
+            damage += (damage.empty() ? "" : "; ") + std::string(cls) + " [" + GaugeText(g) + "] flags";
+            std::snprintf(b, sizeof(b), " %02X %02X %02X %02X", g.flags[0], g.flags[1], g.flags[2], g.flags[3]);
+            damage += b;
+        }
+    }
+    LOG("[boss] its parts (%u): %s", n, parts.c_str());
+    LOG("[boss] its NPC damage parts: %s", damage.empty() ? "none" : damage.c_str());
+    void* on_boss = ComponentLike(e, "LifeGauge");
+    void* on_you = local_entity ? ComponentLike(local_entity, "LifeGauge") : nullptr;
+    LOG("[boss] a life-gauge part: on the boss %s, on you %s", on_boss ? game::ClassName(on_boss) : "none",
+        on_you ? game::ClassName(on_you) : "none");
+}
+
+void LocalBoss(const double* me, void* local_entity, std::uint64_t bits, unsigned long long now) {
+    if (bits != g_fight_bits) {
+        LOG("[boss] fight state now: %s (was %s)%s", BitsText(bits).c_str(), BitsText(g_fight_bits).c_str(),
+            g_boss.bt.entity && g_boss.max > 0
+                ? (", boss life " + std::to_string(static_cast<int>(g_boss.life)) + "/" + std::to_string(static_cast<int>(g_boss.max))).c_str()
+                : "");
+        g_fight_bits = bits;
+    }
+    if (!(bits & (kBossBattle | kInCombatCatcher))) {
+        if (g_boss.bt.entity)
+            LOG("[boss] the fight is over here: boss %016llX last seen at life %.0f/%.0f", g_boss.id, g_boss.life, g_boss.max);
+        g_boss = {};
+        return;
+    }
+    if (now - g_boss.sample_ms < 250) return;
+    g_boss.sample_ms = now;
+    if (g_boss.bt.entity && (!BtAlive(g_boss.bt) || Rd<std::uint64_t>(g_boss.bt.entity, kEntityId) != g_boss.id)) {
+        LOG("[boss] the boss %016llX is gone (last life %.0f/%.0f)", g_boss.id, g_boss.life, g_boss.max);
+        g_boss = {};
+    }
+    if (!g_boss.bt.entity) {
+        const Bt* best = nullptr;
+        double best_m = kBossSearchM;
+        for (const Bt& b : g_bts) {
+            game::WorldTransform t{};
+            if (!BtAlive(b) || !ComponentLike(b.entity, "Catcher") || !game::GetWorldTransform(b.entity, &t)) continue;
+            if (const double m = Dist(t.pos, me); m < best_m) best_m = m, best = &b;
+        }
+        if (!best) {
+            if (!g_boss.missing_logged)
+                LOG("[boss] no catcher within %.0f m of you (%zu BTs noted in this world)", kBossSearchM, g_bts.size());
+            g_boss.missing_logged = true;
+            return;
+        }
+        g_boss.bt = *best;
+        g_boss.id = Rd<std::uint64_t>(best->entity, kEntityId);
+        if (!ResourceKey(best->entity, &g_boss.key)) g_boss.key = {};
+        LOG("[boss] the boss: %s %p, resource %s, %s", game::ClassName(best->entity), best->entity,
+            KeyText(g_boss.key).c_str(), BtText(*best, me).c_str());
+        LogBossParts(best->entity, local_entity);
+    }
+    Gauges g{};
+    if (!ReadGauges(g_boss.bt.dmg, &g) || !(g.flags[0] & 1)) return;
+    const float life = g.cur[0], max = g.max[0];
+    game::WorldTransform t{};
+    const bool have = game::GetWorldTransform(g_boss.bt.entity, &t);
+    if (g_boss.life >= 0 && life != g_boss.life)
+        LOG("[boss] life %.0f -> %.0f (%+.0f), %.1f %% left; you hold weapon %u, %.0f m from it", g_boss.life, life,
+            life - g_boss.life, max > 0 ? life * 100.0 / max : 0.0, local_entity ? game::HeldWeaponId(local_entity) : 0,
+            have ? Dist(t.pos, me) : -1.0);
+    g_boss.life = life, g_boss.max = max;
+    if (now - g_boss.status_ms >= 5000) {
+        g_boss.status_ms = now;
+        LOG("[boss] status: %016llX life %.0f/%.0f (%.1f %%), at %.1f %.1f %.1f, %.0f m from you; state %s", g_boss.id,
+            life, max, max > 0 ? life * 100.0 / max : 0.0, t.pos[0], t.pos[1], t.pos[2], have ? Dist(t.pos, me) : -1.0,
+            BitsText(bits).c_str());
+    }
+}
+
+// ---- The host's boss fight over the network (type 34; log only on the guests; boss-sync.md step 2) ----
+std::uint64_t BitsOfFlags(std::uint8_t f) {
+    return (f & net::Boss::kBossBattle ? kBossBattle : 0) | (f & net::Boss::kInCombatCatcher ? kInCombatCatcher : 0) |
+           (f & net::Boss::kAfterBeatBoss ? kAfterBeatBoss : 0);
+}
+
+// Host: its fight's status every net::kBossEveryMs while it is on, and for net::kBossTailMs after it ends (so the
+// guests see the end).
+void HostBoss(std::uint64_t bits, unsigned long long now) {
+    static bool s_was = false;
+    static unsigned long long s_end_ms = 0, s_pub_ms = 0;
+    if (!session::Active() || session::MyPlayer() != 0) {
+        s_was = false, s_end_ms = 0;
+        return;
+    }
+    const bool fight = (bits & (kBossBattle | kInCombatCatcher)) != 0;
+    if (fight) s_was = true, s_end_ms = 0;
+    else if (s_was) s_was = false, s_end_ms = now;
+    if (!fight && (!s_end_ms || now - s_end_ms > net::kBossTailMs)) return;
+    if (now - s_pub_ms < net::kBossEveryMs) return;
+    s_pub_ms = now;
+    net::Boss b;
+    b.flags = (fight ? net::Boss::kFight : 0) | (bits & kBossBattle ? net::Boss::kBossBattle : 0) |
+              (bits & kInCombatCatcher ? net::Boss::kInCombatCatcher : 0) |
+              (bits & kAfterBeatBoss ? net::Boss::kAfterBeatBoss : 0);
+    game::WorldTransform t{};
+    if (g_boss.bt.entity && g_boss.max > 0 && g_boss.life >= 0 && g_boss.life <= g_boss.max &&
+        game::GetWorldTransform(g_boss.bt.entity, &t)) {
+        b.flags |= net::Boss::kFound;
+        b.key = g_boss.key, b.id = g_boss.id, b.life = g_boss.life, b.max = g_boss.max;
+        for (int k = 0; k < 3; ++k) b.pos[k] = static_cast<float>(t.pos[k]);
+    }
+    session::PublishBoss(b);
+}
+
+// Guest: the host's status next to this world's boss, on a change of its flags, boss or life, and every 5 s.
+void GuestBoss(const double* me, std::uint64_t bits, unsigned long long now) {
+    static net::Boss s_last;
+    static bool s_have = false, s_quiet_logged = false;
+    static unsigned long long s_seen_ms = 0, s_status_ms = 0;
+    if (!session::Active() || session::MyPlayer() <= 0) {
+        s_have = false;
+        return;
+    }
+    net::Boss h;
+    if (!session::TakeHostBoss(&h)) {
+        if (s_have && (s_last.flags & net::Boss::kFight) && !s_quiet_logged && now - s_seen_ms > 5000) {
+            LOG("[boss] the host's status stopped 5 s ago, its fight still on then (a cutscene or a load there?)");
+            s_quiet_logged = true;
+        }
+        return;
+    }
+    s_seen_ms = now, s_quiet_logged = false;
+    const bool found = (h.flags & net::Boss::kFound) != 0;
+    const bool changed = !s_have || h.flags != s_last.flags || (found && (h.key != s_last.key || h.life != s_last.life));
+    s_last = h, s_have = true;
+    if (!changed && now - s_status_ms < 5000) return;
+    s_status_ms = now;
+    char host[200] = "no boss known";
+    if (found)
+        std::snprintf(host, sizeof(host), "%s %016llX life %.0f/%.0f (%.1f %%) at %.0f %.0f %.0f", KeyText(h.key).c_str(),
+                      static_cast<unsigned long long>(h.id), h.life, h.max, h.max > 0 ? h.life * 100.0 / h.max : 0.0,
+                      h.pos[0], h.pos[1], h.pos[2]);
+    char here[240] = "no boss here";
+    game::WorldTransform t{};
+    if (g_boss.bt.entity && g_boss.max > 0) {
+        const bool have_t = game::GetWorldTransform(g_boss.bt.entity, &t);
+        const double hp[3] = {h.pos[0], h.pos[1], h.pos[2]};
+        char apart[32] = "";
+        if (found && have_t) std::snprintf(apart, sizeof(apart), ", %.0f m apart", Dist(t.pos, hp));
+        std::snprintf(here, sizeof(here), "%s %016llX life %.0f/%.0f (%.1f %%)%s, %.0f m from you",
+                      !found ? KeyText(g_boss.key).c_str() : g_boss.key == h.key ? "the same boss" : ("another boss " + KeyText(g_boss.key)).c_str(),
+                      static_cast<unsigned long long>(g_boss.id), g_boss.life, g_boss.max,
+                      g_boss.life * 100.0 / g_boss.max, apart, have_t ? Dist(t.pos, me) : -1.0);
+    }
+    LOG("[boss] the host's fight: %s; its boss %s. Here: fight %s; %s", BitsText(BitsOfFlags(h.flags)).c_str(), host,
+        BitsText(bits).c_str(), here);
+}
+
+void BossTick(const double* me, void* local_entity, std::uint64_t state_lo, unsigned long long now) {
+    const std::uint64_t bits = state_lo & kFightBits;
+    LocalBoss(me, local_entity, bits, now);
+    HostBoss(bits, now);
+    GuestBoss(me, bits, now);
+}
+
+// This world's loaded MULEs (the DSBanditManager pool), as match candidates; `ents` holds each one's entity.
+void MuleCandidates(std::vector<net::EnemyCandidate>* out, std::vector<void*>* ents) {
+    void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
+    if (!mgr) return;
+    const int n = Rd<int>(mgr, kMuleCount);
+    const char* arr = Rd<const char*>(mgr, kMuleArray);
+    for (int i = 0; arr && i < n && i < 2048; ++i) {
+        const char* r = arr + std::size_t(i) * kMuleSize;
+        if (Rd<std::int64_t>(r, 8) == -1) continue;
+        void* ent = Rd<void*>(r, kMuleEntity);
+        if (!ent) continue;
+        const Who w = Identify(ent);
+        net::EnemyCandidate c;
+        c.uuid = w.uuid_raw, c.has_uuid = w.has_uuid, c.cid = w.cid_raw, c.has_cid = w.has_cid;
+        c.has_pos = w.have_pos;
+        for (int k = 0; k < 3; ++k) c.pos[k] = w.pos[k];
+        out->push_back(c);
+        ents->push_back(ent);
+    }
+}
+
+// F12 runs on the render thread. Only the game thread touches entities or sends messages.
+std::atomic<int> g_probe_request{0};
+struct Probe {
+    void* entity = nullptr;
+    void* ai = nullptr;
+    void* controller = nullptr;
+    std::uint64_t id = 0;
+    std::array<std::uint8_t, 16> uuid{};
+    game::WorldTransform original{}, target{};
+    ULONGLONG start = 0;
+    bool attempted = false, moved = false;
+    unsigned releases = 0;
+    int activity = 0;  // LowComponent::SetActivityState can take ownership away from us
+};
+Probe g_probe;
+
+bool SendActivity(void* entity, void* table) {
+    struct alignas(16) Message { void* table; std::uint8_t handled; };
+    static_assert(sizeof(Message) == 16);
+    Message msg{table, 0};
+    __try {
+        // Mode 0 already dispatches to the scene and then the entity.
+        reinterpret_cast<void(__fastcall*)(void*, void*, int)>(game::Get().entity_send_msg)(entity, &msg, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int Flag(void* base, std::size_t off) {
+    std::uint8_t value{};
+    return base && game::ReadMemory(static_cast<char*>(base) + off, &value, 1) ? value : -1;
+}
+
+bool StillListed(const Probe& p) {
+    void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
+    const auto count = Rd<int>(mgr, kMuleCount);
+    const auto* list = Rd<const char*>(mgr, kMuleArray);
+    for (int i = 0; list && i < count && i < 2048; ++i) {
+        const auto* r = list + std::size_t(i) * kMuleSize;
+        if (Rd<std::int64_t>(r, 8) == -1 || Rd<void*>(r, kMuleEntity) != p.entity) continue;
+        if (Rd<std::uint64_t>(p.entity, kEntityId) != p.id) return false;
+        const Who w = Identify(p.entity);
+        return w.has_uuid && w.uuid_raw == p.uuid &&
+               Rd<void*>(ComponentLike(p.entity, "AIIndividualComponent"), 0x50) == p.ai &&
+               Rd<void*>(p.ai, 0xE10) == p.controller;
+    }
+    return false;
+}
+
+bool ProbeStanding(void* entity) {
+    void* dmg = ComponentLike(entity, "BanditDamageComponent");
+    Gauges gauges{};
+    // MsgBoundToSequence sets +0x59. Fail closed if the component isn't readable.
+    return Flag(dmg, 0x59) == 0 && ReadGauges(dmg, &gauges) && DefeatType(gauges) == 4;
+}
+
+void ProbeTick(void* me, ULONGLONG now) {
+    const int request = g_probe_request.exchange(0);
+    auto& p = g_probe;
+    if (!p.entity && request != 1) return;
+    const auto& a = game::Get();
+    const auto state = game::ReadGameState();
+    const bool safe = me && state.known && !state.loading && !state.cutscene && !game::PrivateRoom(state) &&
+                      !(state.lo & ((1ull << 2) | (1ull << 30))) && !session::PartnerConnected();
+    if (!p.entity) {
+        game::WorldTransform player{};
+        if (!safe || !a.entity_place || !a.entity_send_msg || !a.bandit_manager ||
+            !a.mule_suspend_vtable || !a.mule_active_vtable || !game::GetWorldTransform(me, &player)) {
+            LOG("[mule-test] skipped: solo free roam or required addresses unavailable");
+            feed::Post("MULE test unavailable. Use solo free roam and check the log.");
+            return;
+        }
+        std::vector<net::EnemyCandidate> candidates;
+        std::vector<void*> entities;
+        MuleCandidates(&candidates, &entities);
+        double nearest = 60.0;
+        Probe pick;
+        for (std::size_t i = 0; i < entities.size(); ++i) {
+            void* e = entities[i];
+            const auto& c = candidates[i];
+            game::WorldTransform t{};
+            if (!c.has_uuid || c.uuid == decltype(p.uuid){} || !game::GetWorldTransform(e, &t)) continue;
+            const double d = Dist(t.pos, player.pos);
+            if (!(d < nearest) || !ProbeStanding(e)) continue;
+            void* component = ComponentLike(e, "AIIndividualComponent");
+            void* ai = Rd<void*>(component, 0x50);
+            void* controller = Rd<void*>(ai, 0xE10);
+            const auto id = Rd<std::uint64_t>(e, kEntityId);
+            if (!id || id == ~0ull || !game::IsKindOf(ai, ".?AVDSAIIndividual@@") ||
+                Flag(ai, 0x4F40) != 0 || Flag(controller, 8) != 1) {
+                LOG("[mule-test] skipped %p component=%s AI=%s suspend=%d controller=%d", e,
+                    game::ClassName(component), game::ClassName(ai), Flag(ai, 0x4F40), Flag(controller, 8));
+                continue;
+            }
+            auto* low = static_cast<char*>(ComponentLike(e, "BanditLowComponent"));
+            int activity{};
+            if (!low || !game::ReadMemory(low + 0x380, &activity, sizeof(activity))) continue;
+            nearest = d;
+            pick = {e, ai, controller, id, c.uuid, t, t, now};
+            pick.activity = activity;
+        }
+        if (!pick.entity) {
+            LOG("[mule-test] no eligible standing MULE within 60 m (%zu loaded)", entities.size());
+            feed::Post("No eligible MULE within 60 m.");
+            return;
+        }
+        const bool sent = SendActivity(pick.entity, a.mule_suspend_vtable);
+        const int suspend = Flag(pick.ai, 0x4F40), enabled = Flag(pick.controller, 8);
+        LOG("[mule-test] suspend %s distance=%.1f sent=%d flags 0/1 -> %d/%d",
+            Hex(pick.uuid.data(), 16).c_str(), nearest, sent, suspend, enabled);
+        if (suspend != 1) {
+            feed::Post("MULE suspend was not confirmed. No movement requested.");
+            return;
+        }
+        p = pick;
+        if (sent && enabled == 0) return;
+        // Partial transition: release immediately without placing the entity.
+        p.start = now - kLeaseMs;
+    }
+
+    if (!StillListed(p)) {
+        LOG("[mule-test] identity changed or unloaded, no further engine calls");
+        p = {};
+        return;
+    }
+    const int suspended = Flag(p.ai, 0x4F40);
+    if (suspended == 0) {
+        LOG("[mule-test] engine resumed before release");
+        p = {};
+        return;
+    }
+    auto* low = static_cast<char*>(ComponentLike(p.entity, "BanditLowComponent"));
+    int activity{};
+    if (suspended != 1 || !low || !game::ReadMemory(low + 0x380, &activity, sizeof(activity)) ||
+        activity != p.activity || Flag(ComponentLike(p.entity, "BanditDamageComponent"), 0x59) != 0) {
+        LOG("[mule-test] activity changed, sequence bound or state unreadable. No release sent");
+        feed::Post("MULE test interrupted. Check the log and reload if still frozen.");
+        p = {};
+        return;
+    }
+    game::WorldTransform at{};
+    const bool have = game::GetWorldTransform(p.entity, &at);
+    const bool canMove = safe && !p.releases && have && Flag(p.controller, 8) == 0 &&
+                         ProbeStanding(p.entity) && Dist(at.pos, p.original.pos) < 2.0;
+    const auto elapsed = now - p.start;
+    const auto action = NextProbeAction(elapsed, canMove && request != 2, p.attempted, p.moved);
+    if (action == ProbeAction::nudge) {
+        p.attempted = true;
+        p.target = at;
+        p.target.pos[0] += 0.5;
+        p.moved = game::PlaceEntity(p.entity, p.target);
+        LOG("[mule-test] %llu ms pre-move drift=%.3f m, nudge +0.5 m X accepted=%d",
+            elapsed, Dist(at.pos, p.original.pos), p.moved);
+    } else if (action == ProbeAction::restore) {
+        const bool restored = game::PlaceEntity(p.entity, p.original);
+        LOG("[mule-test] %llu ms target error=%.3f m, restore accepted=%d",
+            elapsed, Dist(at.pos, p.target.pos), restored);
+        p.moved = false;
+    } else if (action == ProbeAction::release) {
+        if (canMove && p.moved) {
+            game::PlaceEntity(p.entity, p.original);
+            p.moved = false;
+        }
+        const bool sent = SendActivity(p.entity, a.mule_active_vtable);
+        const int flag = Flag(p.ai, 0x4F40), enabled = Flag(p.controller, 8);
+        LOG("[mule-test] %llu ms active sent=%d flags=%d/%d pre-release error=%.3f m",
+            elapsed, sent, flag, enabled, have ? Dist(at.pos, p.original.pos) : -1.);
+        if (flag == 1 && ++p.releases < 3) return;
+        feed::Post(flag == 0 && enabled == 1 ? "MULE test ended. AI active." : "MULE release unconfirmed. Reload your save.");
+        p = {};
+    }
+}
+
+void LogPartnerDefeat(int p, const net::EnemyDefeat& d, const std::vector<net::EnemyCandidate>& here,
+                      const std::vector<void*>& ents) {
+    char cid[12] = "-", where[64] = "position unknown", what[240];
+    if (d.flags & net::EnemyDefeat::kHasCid) std::snprintf(cid, sizeof(cid), "%08X", d.cid);
+    if (d.flags & net::EnemyDefeat::kHasPos)
+        std::snprintf(where, sizeof(where), "at %.1f %.1f %.1f", d.pos[0], d.pos[1], d.pos[2]);
+    std::snprintf(what, sizeof(what), "%s %s a %s (%s), uuid %s, cid %s, %s", PlayerText(p).c_str(),
+                  d.type == 0 ? "killed" : "knocked out", FamilyName(d.family), kDefeats[d.type <= 4 ? d.type : 4],
+                  d.flags & net::EnemyDefeat::kHasUuid ? HexBytes(d.uuid.data(), 16).c_str() : "-", cid, where);
+    if (d.family != net::EnemyFamily::mule) {  // only MULEs are matched; a BT kill is compared by place (log only)
+        ++g_counts.not_looked;
+        LOG("[enemy] sync: %s; here: %s (only MULEs are applied so far)", what,
+            d.family == net::EnemyFamily::other ? NearestBt(d).c_str() : "not looked up");
+        return;
+    }
+    const net::EnemyMatchResult m = net::MatchEnemy(d, here);
+    switch (m.kind) {
+        case net::EnemyMatch::match: ++g_counts.match; break;
+        case net::EnemyMatch::too_far: ++g_counts.too_far; break;
+        case net::EnemyMatch::cid_only: ++g_counts.cid_only; break;
+        default: ++g_counts.none; break;
+    }
+    if (m.index < 0) {
+        LOG("[enemy] sync: %s; here: %s among %zu loaded MULE(s) (not loaded here, or another identity in this world)",
+            what, net::EnemyMatchName(m.kind), here.size());
+        if (g_outcomes && d.type <= 3) AddPending(p, d);  // it may load within the remaining budget
+        return;
+    }
+    void* ent = ents[static_cast<std::size_t>(m.index)];
+    Gauges g{};
+    void* dmg = ComponentLike(ent, "DamageComponent");
+    const bool gauges = dmg && ReadGauges(dmg, &g);
+    const int state = gauges ? DefeatType(g) : 4;
+    const net::EnemyCandidate& c = here[static_cast<std::size_t>(m.index)];
+    // The same MULE, but where this world's AI took it (test 12-12 11:51: two MULEs chased the host ~300 m from
+    // their camp; on the guest they were still near it, "too far", and never fell). Same identity: moved to where the
+    // partner dropped it, then knocked out there, so it lies where they left it.
+    std::string moved;
+    const bool far_identity = m.kind == net::EnemyMatch::too_far && (d.flags & net::EnemyDefeat::kHasUuid) &&
+                              (d.flags & net::EnemyDefeat::kHasPos);
+    if (far_identity && g_outcomes && gauges && state == 4 && !g_cutscene_now && CanPrepareHit() &&
+        PendingAlive(d.since_ms, GetTickCount64())) {
+        game::WorldTransform wt{};
+        if (game::GetWorldTransform(ent, &wt)) {
+            for (int k = 0; k < 3; ++k) wt.pos[k] = d.pos[k];
+            moved = game::PlaceEntity(ent, wt) ? " (moved here from where this world's AI had it)" : " (the move FAILED)";
+        }
+    }
+    const std::string outcome = (m.kind == net::EnemyMatch::match || far_identity) && (d.flags & net::EnemyDefeat::kHasUuid)
+                                    ? ApplyOutcome(p, d, ent, gauges ? dmg : nullptr, state, g_cutscene_now) + moved
+                                    : std::string("not applied: not the same enemy");
+    if (outcome.starts_with("not applied yet") || outcome.starts_with("not applied: no damage component") ||
+        outcome.starts_with("not applied: a cutscene"))
+        AddPending(p, d);
+    LOG("[enemy] sync: %s; here: %s (uuid %s, cid %08X), %.1f m away, %s, gauges [%s]; %s", what,
+        net::EnemyMatchName(m.kind), c.has_uuid ? HexBytes(c.uuid.data(), 16).c_str() : "-", c.cid, m.distance,
+        state == 4 ? "standing" : kDefeats[state], gauges ? GaugeText(g).c_str() : "?", outcome.c_str());
+}
+
+// Game thread, every 100 ms while pending. Wait for a loaded, standing MULE and a
+// template is known. Dropped once the MULE is down here, or after kPendingMs.
+void RetryPending(unsigned long long now) {
+    static unsigned long long s_ms = 0;
+    if (g_pending.empty() || !g_outcomes || now - s_ms < kRetryMs) return;
+    // Nothing is given in a cutscene: that time does not count (2026-12-24 02:26:21: dropped in one, the MULE stayed up here and
+    // its cargo fell a second time).
+    if (g_cutscene_now)
+        for (auto& p : g_pending) p.d.since_ms += std::min(now - s_ms, 2 * kRetryMs);
+    s_ms = now;
+    // A second local copy can create the template while this game is running.
+    static ULONGLONG last_load = 0;
+    if (!g_have_tmpl && now - last_load >= 500) {
+        last_load = now;
+        LoadTemplate();
+    }
+    std::vector<net::EnemyCandidate> here;
+    std::vector<void*> ents;
+    if (CanPrepareHit() && !g_cutscene_now) MuleCandidates(&here, &ents);
+    for (auto it = g_pending.begin(); it != g_pending.end();) {
+        const std::string key = HexBytes(it->d.uuid.data(), 16);
+        if (!PendingAlive(it->d.since_ms, now) || !session::PlayerConnected(it->player)) {
+            LOG("[enemy] sync: %s's knock-out of MULE %s could not be given here within %llu s: dropped",
+                PlayerText(it->player).c_str(), key.c_str(), kPendingMs / 1000);
+            it = g_pending.erase(it);
+            continue;
+        }
+        if (!CanPrepareHit() || g_cutscene_now) { ++it; continue; }
+        const net::EnemyMatchResult m = net::MatchEnemy(it->d, here);
+        if (m.index < 0 || (m.kind != net::EnemyMatch::match &&
+            !(m.kind == net::EnemyMatch::too_far && (it->d.flags & net::EnemyDefeat::kHasPos)))) {
+            ++it;
+            continue;
+        }
+        void* ent = ents[static_cast<std::size_t>(m.index)];
+        void* dmg = ComponentLike(ent, "DamageComponent");
+        Gauges g{};
+        if (!dmg || !ReadGauges(dmg, &g)) { ++it; continue; }  // simplified (far): later
+        const int state = DefeatType(g);
+        const std::string outcome = state == 4 ? ApplyOutcome(it->player, it->d, ent, dmg, state, false)
+                                               : std::string("already down here");
+        LOG("[enemy] sync: %s's knock-out of MULE %s tried again %.3f s later: %s", PlayerText(it->player).c_str(),
+            key.c_str(), (now - it->d.since_ms) / 1000.0, outcome.c_str());
+        it = g_pending.erase(it);
+    }
+}
+
+// M1b camp alerts (spec 7, "camp_alert"): a partner's camp on Alert, with that partner and you both within 150 m of
+// it, is set to Alert here with the game's own NpcCP_SetForceAlertCP (aimed at you, this world's player). Never
+// lowers a phase. Track each reporting player separately until all calm or disconnect.
+constexpr double kAlertNearM = 150.0;
+std::unordered_map<std::string, AlertSources> g_alert_forced;  // kind + UUID
+unsigned g_alerts_n = 0;
+
+bool CallForceAlert(const std::uint8_t* uuid) {
+    __try {
+        reinterpret_cast<void(__fastcall*)(const void*)>(game::Get().cp_force_alert)(uuid);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Each player's newest position (NotePartnerPos), for aiming a camp's alert at the player whose alarm it is.
+struct PartnerPos {
+    double pos[3];
+    unsigned long long at;
+};
+PartnerPos g_partner_pos[4] = {};
+
+// NpcCP_SetForceAlertCP aims the camp at this world's player: it finds the camp in one of two lists (the globals its
+// two `mov rax, [rip+x]` read, at +4 and +0x5E; list at +0x130, count at +0x128, entries with the camp's uuid at
+// +0xD0/+0xD8 and -1 at +8 for a free one), takes the camp's alert block (entry+0x100), writes the player's position
+// at block+0x1A8 and copies it to block+0x1C0 (0x1BD4580 on block+0x180). Both positions are set to `pos` here, so
+// the camp's MULEs head for the partner who set off the alarm. 2026-12-11 21:15 (owner): "all mules ran straight to
+// me and ignored him". [I] that the members read the target from there.
+bool AimCamp(const std::uint8_t* uuid, const double* pos) {
+    __try {
+        const auto fn = static_cast<const std::uint8_t*>(game::Get().cp_force_alert);
+        std::uint64_t lo, hi;
+        std::memcpy(&lo, uuid, 8);
+        std::memcpy(&hi, uuid + 8, 8);
+        for (const std::size_t at : {std::size_t(4), std::size_t(0x5E)}) {
+            if (fn[at] != 0x48 || fn[at + 1] != 0x8B || fn[at + 2] != 0x05) continue;
+            std::int32_t disp;
+            std::memcpy(&disp, fn + at + 3, 4);
+            const char* mgr = *reinterpret_cast<char* const*>(fn + at + 7 + disp);
+            if (!mgr) continue;
+            char* const* list = *reinterpret_cast<char* const* const*>(mgr + 0x130);
+            const int n = *reinterpret_cast<const int*>(mgr + 0x128);
+            for (int i = 0; list && i < n && i < 4096; ++i) {
+                char* e = list[i];
+                if (!e || *reinterpret_cast<std::int64_t*>(e + 8) == -1) continue;
+                if (*reinterpret_cast<std::uint64_t*>(e + 0xD0) != lo || *reinterpret_cast<std::uint64_t*>(e + 0xD8) != hi)
+                    continue;
+                char* block = *reinterpret_cast<char**>(e + 0x100);
+                if (!block) return false;
+                std::memcpy(block + 0x1A8, pos, 24);
+                std::memcpy(block + 0x1C0, pos, 24);
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void MaybeForceAlert(int p, const net::EnemyCamp& rc, const std::string& uuid, const char* which, const double* me,
+                     bool have_me, unsigned long long now) {
+    const auto key = std::string(which) + uuid;
+    const bool alert = rc.phase == 4 && rc.loaded && rc.dist_dm <= kAlertNearM * 10;
+    if (auto it = g_alert_forced.find(key); it != g_alert_forced.end()) {
+        it->second.Observe(p, rc.phase == 4 && rc.loaded);
+        if (!it->second.mask) g_alert_forced.erase(it);
+        return;
+    }
+    if (!alert || !g_camp_alert || g_cutscene_now || !have_me || g_alert_forced.size() >= 512) return;
+    // ForceAlert defaults to targeting this game's player. Wait for a recent
+    // pose instead of redirecting to a previous occupant of this slot.
+    const PartnerPos& pp = g_partner_pos[p];
+    if (!FreshAlertPose(pp.at, now)) return;
+    const auto local = g_camps.find(key);
+    if (local == g_camps.end()) return;
+    const Camp& c = local->second;
+    if (!c.loaded || !c.have_pos || Dist(c.pos, me) > kAlertNearM || c.phase >= 3) return;
+    g_alert_forced[key].Observe(p, true);
+    const bool ok = CallForceAlert(rc.uuid.data());
+    if (!ok) g_camp_alert = false;
+    else ++g_alerts_n;
+    if (ok) feed::Post("%s set off a MULE camp's alarm: on alert here too", session::DisplayName(p).c_str());
+    else feed::Post("Wilder Together: shared camp alarms off (a fault, see the log)");
+    const char* aim = !ok ? "" : AimCamp(rc.uuid.data(), pp.pos) ? ", aimed at them"
+                                                         : ", aimed at you (the camp's alert block not found)";
+    LOG("[enemy] sync: %s's %s camp %s is on Alert with them %.0f m from it; here it was %s, you %.0f m from it: %s%s",
+        PlayerText(p).c_str(), which, uuid.c_str(), rc.dist_dm / 10.0, c.phase >= 0 && c.phase <= 4 ? kPhases[c.phase] : "?",
+        Dist(c.pos, me), ok ? "SET TO ALERT here (the game's force-alert called)"
+                            : "FAULT in the game's force-alert: camp alert sharing turned off for this game run", aim);
+}
+
+void LogPartnerCamps(int p, const net::Enemies& e, const double* me, bool have_me, unsigned long long now) {
+    for (const net::EnemyCamp& rc : e.camps) {
+        const std::string uuid = HexBytes(rc.uuid.data(), 16);
+        const char* which = rc.kind == 2 ? "mech" : "MULE";
+        MaybeForceAlert(p, rc, uuid, which, me, have_me, now);
+        auto& seen = g_partner_camps[p];
+        const auto key = std::string(which) + uuid;
+        const auto it = seen.find(key);
+        const bool known = it != seen.end();
+        if (known && it->second == rc.phase) continue;
+        if (known || seen.size() < 512) seen[key] = rc.phase;
+        const auto local = g_camps.find(key);
+        char here[160];
+        if (local == g_camps.end()) {
+            std::snprintf(here, sizeof(here), "not in this world's %s camp list", which);
+        } else {
+            const Camp& c = local->second;
+            std::snprintf(here, sizeof(here), "%s, members %d, %s, %.0f m from you",
+                          c.phase >= 0 && c.phase <= 4 ? kPhases[c.phase] : "?", c.members,
+                          c.loaded ? "loaded" : "not loaded", c.have_pos && have_me ? Dist(c.pos, me) : -1.0);
+        }
+        char members[16] = "?";
+        if (rc.members != 255) std::snprintf(members, sizeof(members), "%u", rc.members);
+        LOG("[enemy] sync: %s's %s camp %s: %s%s (members %s, %s, %.0f m from them); here: %s", PlayerText(p).c_str(),
+            which, uuid.c_str(), known ? "now " : "", kPhases[rc.phase], members,
+            rc.loaded ? "loaded" : "not loaded", rc.dist_dm / 10.0, here);
+    }
+}
+
+// Game thread: every partner's newest report, matched against this world (log only).
+void ReceiveReports(const double* me, bool have_me, unsigned long long now) {
+    const int mine = session::MyPlayer();
+    std::vector<net::EnemyCandidate> here;
+    std::vector<void*> ents;
+    bool collected = false;
+    unsigned connected = 0;
+    for (int p = 0; p < 4; ++p) {
+        if (p != mine && session::PlayerConnected(p)) connected |= 1u << p;
+        else {
+            g_partner_pos[p] = {};
+            g_partner_camps[p].clear();
+        }
+    }
+    for (auto it = g_alert_forced.begin(); it != g_alert_forced.end();) {
+        if (!it->second.Keep(connected)) it = g_alert_forced.erase(it);
+        else ++it;
+    }
+    for (int p = 0; p < 4; ++p) {
+        if (p == mine) continue;
+        net::Enemies e;
+        if (!session::TakePartnerEnemies(p, &e)) continue;
+        for (auto it = e.defeats.rbegin(); it != e.defeats.rend(); ++it) {  // oldest first
+            if (!g_dedup.First(p, it->event)) continue;
+            if (!PendingAlive(it->since_ms, GetTickCount64())) {
+                LOG("[enemy] sync: event %u already expired in mailbox", it->event);
+                continue;
+            }
+            if (!collected) MuleCandidates(&here, &ents), collected = true;
+            LogPartnerDefeat(p, *it, here, ents);
+        }
+        if (connected & (1u << p)) LogPartnerCamps(p, e, me, have_me, now);
+    }
+    const SyncCounts& c = g_counts;
+    if (now - g_counts_ms >= 60000 && (c.match || c.too_far || c.cid_only || c.none || c.not_looked)) {
+        g_counts_ms = now;
+        LOG("[enemy] sync so far: partners' MULE knock-outs found here as the same enemy %u, same identity too far %u, "
+            "same content id only %u, nothing with that identity %u; other enemies not looked up %u; confirmed here %u "
+            "(knock-out sharing %s); camps set to Alert here %u (%s)",
+            c.match, c.too_far, c.cid_only, c.none, c.not_looked, g_applied_n, g_outcomes ? "on" : "off", g_alerts_n,
+            g_camp_alert ? "on" : "off");
+    }
+}
+
+// ---- MULE positions (net/mules.hpp, enemy-sync-spec.md "Positions"): every MULE is run by the player nearest to it;
+// in the other games its AI stays awake and it is eased to where it stands in the runner's world. ----
+struct Followed {
+    int index = -1;  // its record in the pool
+    void* entity = nullptr;
+    void* dmg = nullptr;
+    std::uint64_t id = 0;
+    int runner = -1;
+    unsigned long long since = 0;  // when it became the runner here
+    std::array<MuleClaim, 4> claims;
+    std::array<net::MulePos, 4> at;
+    std::array<std::array<double, 3>, 4> speed{};
+};
+std::map<std::array<std::uint8_t, 16>, Followed> g_mules;
+struct FellAt {
+    double pos[3];
+    unsigned long long ms;  // when last seen with an empty gauge
+    int type;               // kDefeats
+};
+std::map<std::array<std::uint8_t, 16>, FellAt> g_fallen;  // FallenMule
+constexpr double kRunWithin = 150.0, kFollowWithin = 300.0;
+
+double Heading(const game::WorldTransform& t) { return std::atan2(t.rot[4], t.rot[3]); }
+
+void SyncMules(const double* me, unsigned long long now, unsigned long long since_faint) {
+    static unsigned long long s_scan = 0, s_sent = 0, s_log = 0;
+    static double s_frame = 0;
+    static unsigned s_moves = 0, s_jumps = 0, s_refused = 0, s_turns = 0;
+    static double s_worst = 0;
+    const int mine = session::MyPlayer();
+    if (!g_outcomes || mine < 0 || mine > 3 || !session::PartnerConnected()) {
+        g_mules.clear();
+        g_fallen.clear();
+        return;
+    }
+    void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
+    const char* arr = mgr ? Rd<const char*>(mgr, kMuleArray) : nullptr;
+    const int n = arr ? std::min(Rd<int>(mgr, kMuleCount), 2048) : 0;
+    if (now - s_scan >= 1000) {
+        s_scan = now;
+        for (auto& [uuid, f] : g_mules) f.index = -1;
+        for (int i = 0; i < n; ++i) {
+            const char* r = arr + std::size_t(i) * kMuleSize;
+            void* ent = Rd<std::int64_t>(r, 8) != -1 ? Rd<void*>(r, kMuleEntity) : nullptr;
+            if (!ent) continue;
+            const Who w = Identify(ent);
+            void* dmg = ComponentLike(ent, "BanditDamageComponent");
+            if (!w.has_uuid || w.uuid_raw == decltype(w.uuid_raw){} || !w.have_pos || !dmg || Dist(w.pos, me) > kFollowWithin)
+                continue;
+            auto [it, fresh] = g_mules.try_emplace(w.uuid_raw);
+            if (fresh) it->second.runner = mine;
+            it->second.index = i, it->second.entity = ent, it->second.dmg = dmg, it->second.id = Rd<std::uint64_t>(ent, kEntityId);
+        }
+        std::erase_if(g_mules, [](const auto& x) { return x.second.index < 0; });
+    }
+    for (int p = 0; p < 4; ++p) {
+        net::Mules got;
+        if (p == mine || !session::TakeMules(p, &got)) continue;
+        for (const net::MulePos& m : got.list) {
+            const auto it = g_mules.find(m.uuid);
+            if (it == g_mules.end()) continue;
+            Followed& f = it->second;
+            const double dt = (now - f.claims[p].ms) / 1000.0;
+            const bool known = f.claims[p].dist >= 0 && dt > 0.05 && dt < 1.0;
+            for (int k = 0; k < 3; ++k)
+                f.speed[p][k] = known ? 0.5 * f.speed[p][k] + 0.5 * std::clamp((m.pos[k] - f.at[p].pos[k]) / dt, -8.0, 8.0) : 0.0;
+            f.claims[p] = {m.dist, now}, f.at[p] = m;
+        }
+    }
+    LARGE_INTEGER freq, tick;  // GetTickCount64 moves in steps of 15.6 ms, longer than a frame
+    QueryPerformanceFrequency(&freq), QueryPerformanceCounter(&tick);
+    const double frame_s = double(tick.QuadPart) / double(freq.QuadPart), dt = s_frame ? frame_s - s_frame : 0.0;
+    s_frame = frame_s;
+    const bool send = now - s_sent >= 100;
+    std::vector<net::MulePos> out;
+    int following = 0;
+    for (auto& [uuid, f] : g_mules) {
+        if (f.index >= n || Rd<void*>(arr + std::size_t(f.index) * kMuleSize, kMuleEntity) != f.entity ||
+            Rd<std::uint64_t>(f.entity, kEntityId) != f.id || Rd<void*>(f.entity, 0x80))  // gone, or in a vehicle
+            continue;
+        Gauges g{};
+        game::WorldTransform t{};
+        if (Rd<std::uint8_t>(f.dmg, 0x59) || !ReadGauges(f.dmg, &g) || !game::GetWorldTransform(f.entity, &t))
+            continue;  // in a scripted move
+        if (const int down = DefeatType(g); down != 4) {  // left alone, the knock-outs are shared on their own
+            g_fallen[uuid] = {{t.pos[0], t.pos[1], t.pos[2]}, now, down};
+            continue;
+        }
+        if (const auto it = g_fallen.find(uuid); it != g_fallen.end()) {
+            FellAt& at = it->second;
+            const double moved = Dist(t.pos, at.pos);
+            const Fallen is = FallenMule(moved, since_faint);
+            if (is == Fallen::lies) {
+                if (now - at.ms < 5000) std::copy_n(t.pos, 3, at.pos);  // still falling or sliding
+                continue;
+            }
+            const FellAt fell = at;
+            g_fallen.erase(it);
+            const std::string id = HexBytes(uuid.data(), 16);
+            if (is == Fallen::reset) {
+                for (int k = 0; k < 3; ++k) t.pos[k] = fell.pos[k];
+                const bool back = game::PlaceEntity(f.entity, t);
+                net::EnemyDefeat d;
+                d.uuid = uuid, d.flags = net::EnemyDefeat::kHasUuid, d.family = net::EnemyFamily::mule;
+                d.type = static_cast<std::uint8_t>(fell.type), d.since_ms = GetTickCount64();
+                g_applied.erase(id);
+                LOG("[mule] %s was down and the game put it %.1f m away as you fainted: back %d, %s", id.c_str(), moved, back,
+                    ApplyOutcome(-1, d, f.entity, f.dmg, 4, false).c_str());
+                continue;
+            }
+            LOG("[mule] %s got up, %.0f s after its fall", id.c_str(), (now - fell.ms) / 1000.0);
+        }
+        const double d = Dist(t.pos, me);
+        const int was = f.runner;
+        f.runner = MuleRunner(was, mine, d, f.claims, now, now - f.since);
+        if (f.runner != was) {
+            f.since = now;
+            LOG("[mule] %s is run by %s now: you are %.1f m from it", HexBytes(uuid.data(), 16).c_str(),
+                f.runner == mine ? "you" : PlayerText(f.runner).c_str(), d);
+        }
+        if (f.runner == mine) {
+            if (!send || d > kRunWithin) continue;
+            net::MulePos m;
+            m.uuid = uuid, m.heading = static_cast<float>(Heading(t)), m.dist = static_cast<float>(d);
+            for (int k = 0; k < 3; ++k) m.pos[k] = static_cast<float>(t.pos[k]);
+            out.push_back(m);
+            continue;
+        }
+        ++following;
+        const net::MulePos& to = f.at[f.runner];
+        const double ahead = std::min((now - f.claims[f.runner].ms) / 1000.0, 0.4);
+        double goal[3];
+        for (int k = 0; k < 3; ++k) goal[k] = to.pos[k] + f.speed[f.runner][k] * ahead;
+        const double drift = Dist(t.pos, goal), share = FollowShare(drift, dt);
+        s_worst = std::max(s_worst, drift);
+        if (!std::isfinite(drift) || Dist(goal, me) > kFollowWithin) continue;
+        const double turn = FollowTurn(Heading(t), to.heading, share, dt);
+        if (share <= 0 && turn == 0) continue;
+        const double c = std::cos(turn), s = std::sin(turn);
+        if (share > 0)
+            for (int k = 0; k < 3; ++k) t.pos[k] += (goal[k] - t.pos[k]) * share;
+        for (int col = 0; col < 3; ++col) {
+            const float x = t.rot[col * 3], y = t.rot[col * 3 + 1];
+            t.rot[col * 3] = static_cast<float>(c * x - s * y), t.rot[col * 3 + 1] = static_cast<float>(s * x + c * y);
+        }
+        if (!game::PlaceEntity(f.entity, t)) ++s_refused;
+        else if (share == 0) ++s_turns;
+        else if (share >= 1) ++s_jumps;
+        else ++s_moves;
+    }
+    if (send) {
+        s_sent = now;
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.dist < b.dist; });
+        if (out.size() > net::kMulesMax) out.resize(net::kMulesMax);
+        if (!out.empty()) session::PublishMules(out);
+    }
+    if (now - s_log >= 10000) {
+        if (!g_mules.empty())
+            LOG("[mule] %zu near: %d follow another player's world now; in 10 s %u small moves, %u jumps, %u refused, "
+                "furthest off %.1f m, %u turns in place", g_mules.size(), following, s_moves, s_jumps, s_refused, s_worst, s_turns);
+        s_log = now, s_moves = s_jumps = s_refused = s_turns = 0, s_worst = 0;
+    }
+}
+
+// "the host (player 1), 2 guest(s) connected" / "guest 2 (player 3)" / "not in a session": which game's world a
+// log is of. Enemies are per world: each PC logs its own, and logs the partners' reports against it ("[enemy] sync"),
+// changing nothing.
+std::string WhoAmI() {
+    if (!session::Active()) return "not in a session";
+    const session::Status st = session::GetStatus();
+    char buf[96];
+    if (st.role == CoopRole::host)
+        std::snprintf(buf, sizeof(buf), "the host (player 1), %d guest(s) connected", st.partners);
+    else if (st.my_player > 0)
+        std::snprintf(buf, sizeof(buf), "guest %d (player %d), %d other player(s) connected", st.my_player,
+                      st.my_player + 1, st.partners);
+    else
+        std::snprintf(buf, sizeof(buf), "a guest, not connected yet");
+    return buf;
+}
+
+void TimeOfDay() {
+    void* gm = Rd<void*>(game::Get().game_module_global, 0);
+    void* tod = Rd<void*>(gm, 0x58);
+    if (!tod) return;
+    LOG("[enemy] time of day: hour %.2f, day %d (this world: %s)", Rd<float>(tod, 0x20), Rd<int>(tod, 0x28),
+        WhoAmI().c_str());
+}
+
+}  // namespace
+
+bool Install(bool on, bool outcomes) {
+    const auto& a = game::Get();
+    if (!on) {
+        LOG("[enemy] enemy_log=0: enemies are not logged%s", outcomes ? " (enemy_sync needs enemy_log=1: off)" : "");
+        return false;
+    }
+    g_outcomes = outcomes;
+    g_camp_alert = outcomes && a.cp_force_alert;
+    if (outcomes) LoadTemplate();
+    LOG("[enemy] enemy_sync=%d: %s%s", outcomes ? 1 : 0,
+        outcomes ? "a partner's MULE knock-out is applied to the same MULE here (a kill as a faint); a partner's camp "
+                   "on Alert goes on Alert here when you are both within 150 m"
+                 : "partners' knock-outs and camps are only logged here",
+        outcomes && !a.cp_force_alert ? " (cp_force_alert not found: camp alerts only logged)" : "");
+    if (!a.npc_defeat || !a.bandit_manager || !a.ghostmech_manager) {
+        LOG("[enemy] an address is missing: enemies are not logged");
+        return false;
+    }
+    g_on = hooks::Create("npc_defeat", a.npc_defeat, &DefeatDetour, &g_defeat);
+    return g_on;
+}
+
+void RequestProbe(bool cancel) { g_probe_request.store(cancel ? 2 : 1); }
+
+void Tick(void* local_entity, unsigned long long now) {
+    ProbeTick(local_entity, now);
+    if (local_entity) LogAiParts();
+    // The loaded MULEs into the F12 cast list too, every 5 s (test 18:24: none came through the component-build
+    // hook; the pool is the sure source). castload::NoteNpc looks at each entity once.
+    static unsigned long long s_cast_ms = 0;
+    if (local_entity && now - s_cast_ms >= 5000 && !game::ReadGameState().loading) {
+        s_cast_ms = now;
+        std::vector<net::EnemyCandidate> c;
+        std::vector<void*> ents;
+        MuleCandidates(&c, &ents);
+        for (std::size_t i = 0; i < ents.size(); ++i) {
+            const double at[3] = {c[i].pos[0], c[i].pos[1], c[i].pos[2]};
+            castload::NoteNpc(ents[i], at);
+        }
+    }
+    if (!g_on) return;
+    RefreshBts(now);
+    const game::GameState gs = game::ReadGameState();
+    game::WorldTransform t{};
+    const bool have_me = local_entity && !gs.loading && game::GetWorldTransform(local_entity, &t);
+    double me[3] = {};
+    if (have_me)
+        for (int i = 0; i < 3; ++i) me[i] = t.pos[i];
+    DrainDefeats(me, have_me);  // always: the ring must not fill up
+    for (int p = 0; p < 4; ++p) {
+        KoFeed& kf = g_ko_feed[p];
+        if (!kf.n || now < kf.last_ms || now - kf.last_ms < 150) continue;
+        if (kf.n == 1) feed::Post("%s knocked out a MULE: down here too", session::DisplayName(p).c_str());
+        else feed::Post("%s knocked out %u MULEs: down here too", session::DisplayName(p).c_str(), kf.n);
+        kf.n = 0;
+    }
+    static ULONGLONG s_who_ms = 0;  // the header: whose world this log is of, at the start and on every change
+    static std::string s_who;
+    if (now - s_who_ms >= 1000) {
+        s_who_ms = now;
+        std::string who = WhoAmI();
+        if (who != s_who) {
+            LOG("[enemy] log of this game's own world: this game is %s (enemies are per world; the partners' reports "
+                "are only compared with it: [enemy] sync)",
+                who.c_str());
+            s_who = std::move(who);
+        }
+    }
+    if (!have_me) {
+        if (g_report_dirty) PublishReport();  // a defeat logged just before a load still goes out
+        return;
+    }
+    g_cutscene_now = gs.cutscene;
+    ReceiveReports(me, have_me, now);  // also in cutscenes (nothing is applied in one)
+    RetryPending(GetTickCount64());
+    if (gs.cutscene) {
+        if (g_report_dirty) PublishReport();
+        return;
+    }
+    BossTick(me, local_entity, gs.lo, now);
+    static unsigned long long s_faint_ms = 0;
+    if (gs.lo & (1ull << 41 | 1ull << 42)) s_faint_ms = now;  // PlayerDied, PlayerFainted
+    if (!game::PrivateRoom(gs)) SyncMules(me, now, s_faint_ms ? now - s_faint_ms : ~0ull);
+    if (now - g_camps_ms >= 500) {
+        g_camps_ms = now;
+        const bool summary = now - g_camp_summary_ms >= 60000;
+        if (summary) g_camp_summary_ms = now;
+        g_walk_camps.clear();
+        WalkCamps("MULE", game::Get().bandit_manager, me, true, summary);
+        WalkCamps("mech", game::Get().ghostmech_manager, me, true, summary);
+        std::sort(g_walk_camps.begin(), g_walk_camps.end(),
+                  [](const net::EnemyCamp& a, const net::EnemyCamp& b) { return a.dist_dm < b.dist_dm; });
+        if (g_walk_camps.size() > net::kEnemyCampsMax) g_walk_camps.resize(net::kEnemyCampsMax);
+        g_my_camps = g_walk_camps;
+        PublishReport();
+    } else if (g_report_dirty) {
+        PublishReport();
+    }
+    if (now - g_census_ms >= 2000) {
+        g_census_ms = now;
+        Census(me);
+        BtCensus(me, now);
+    }
+    LogChase(me, now);
+    if (now - g_tod_ms >= 60000) {
+        g_tod_ms = now;
+        TimeOfDay();
+    }
+}
+
+void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std::uint64_t>& ids) {
+    out = {};
+    ids.clear();
+    RefreshBts(GetTickCount64());
+    std::uint64_t aimed = 0;  // the one your Odradek points at counts even when it is missing from the list
+    double at[3];
+    bool missing = game::OdradekBt(&aimed, at);
+    for (const Bt& b : g_bts) {
+        if (!BtAlive(b)) continue;
+        const auto id = Rd<std::uint64_t>(b.entity, kEntityId);
+        const auto kind = id >> 56;
+        if (kind != 5 && kind != 6) continue;
+        Gauges gauges{};
+        if (ReadGauges(b.dmg, &gauges) && (gauges.flags[0] & 1) && gauges.cur[0] <= 0) continue;
+        game::WorldTransform t{};
+        if (!game::GetWorldTransform(b.entity, &t)) continue;
+        if (id == aimed) missing = false;
+        if (out.Include({me.pos[0], me.pos[1], me.pos[2]}, {t.pos[0], t.pos[1], t.pos[2]}, me.rot[3], me.rot[4])) ids.push_back(id);
+    }
+    if (missing) {
+        if (out.Include({me.pos[0], me.pos[1], me.pos[2]}, {at[0], at[1], at[2]}, me.rot[3], me.rot[4])) ids.push_back(aimed);
+        static std::uint64_t s_logged = 0;
+        if (s_logged != aimed) s_logged = aimed, LOG("[bt] your Odradek points at BT %016llX, which is not in our list (%zu noted)", aimed, g_bts.size());
+    }
+}
+
+void NotePartnerPos(int player, const double pos[3]) {
+    if (player < 0 || player > 3) return;
+    for (int i = 0; i < 3; ++i) g_partner_pos[player].pos[i] = pos[i];
+    g_partner_pos[player].at = GetTickCount64();
+}
+
+}  // namespace ds2coop::enemies

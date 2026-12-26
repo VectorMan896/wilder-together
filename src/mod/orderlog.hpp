@@ -1,0 +1,99 @@
+#pragma once
+// The orders logger (log only; docs/re/orders-logger.md): what each order is, and what the other players' games have
+// of it, for the shared-orders work (one player takes an order, every player's game starts the same one).
+//   - A mission started in this game: its handle (stable across saves when bit 28 is clear: copied from game data),
+//     its resource (class, ObjectUUID, name), its state, time limits and cargo list; 2 s and 12 s later its cargo
+//     records (where each piece went: terminal shelf, backpack, ground...) and its running timers.
+//   - Sent to the other players (net/orders.hpp); each other game logs its own instance of the same mission (found by
+//     handle, else by ObjectUUID): its state there, or that it has none.
+//   - A mission completed; the likes a delivery gives per category; this game's porter levels and ranks (the
+//     DSPlayRecordManager's records), at the start and after each delivery.
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace ds2coop::orderlog {
+
+// Start-up thread, before hooks::EnableAll: the completion and likes hooks (call-through).
+void Install();
+// The game thread (ReservedStartMission Do / RequestStartMission): a mission this game starts. `share`: tell the other
+// players (false for a guest's order the host-takes-orders rule refuses). The same handle twice within 30 s: once.
+void NoteStarted(std::uint64_t handle, const char* how, bool share);
+// The title scene already has a player and a writable mission table (#93).
+// ReadGameState includes WaitOnTitle, Setup and pending load transitions in loading.
+constexpr bool WorldReady(bool player, bool known, bool loading) {
+    return player && known && !loading;
+}
+constexpr bool CanSync(bool world_ready, bool cutscene, std::uint64_t lo) {
+    constexpr auto paused = (1ull << 30) | (1ull << 2);  // SystemPause, PauseMenu
+    return world_ready && !cutscene && !(lo & paused);
+}
+// A guest's own copy of a story order the host finished.
+enum class HostDone {
+    drop,    // not in progress here any more
+    wait,    // the guest can finish it: it has its cargo, or the order needs none from a terminal (walk somewhere)
+    finish,  // only the host had the cargo: finished here too
+};
+constexpr HostDone AfterHostDone(unsigned state, int terminal_pieces, int records_here) {
+    if (state != 0x14) return HostDone::drop;
+    return terminal_pieces > 0 && records_here == 0 ? HostDone::finish : HostDone::wait;
+}
+// Whether the host's next story order may start here now: not over another story order still in progress (its ending
+// scenes would be skipped, 2026-12-20 00:28: the guest stood in the new order's terminal scene, 1.1 km from it), and
+// only after free play without a scene or a menu: longer when one was finished here lately, since its scenes come in a
+// row with gaps and the last of them may start the next order itself.
+constexpr bool MayStartNext(bool other_in_progress, std::uint64_t free_ms, bool finished_lately) {
+    return !other_in_progress && free_ms >= (finished_lately ? 60000u : 5000u);
+}
+// A story order's finish starts its cutscene, so it is shared (#99): a game that is about to finish one holds it and asks
+// the others, who finish their own at the same moment; each game's own story then plays the scene. Story orders only,
+// with a handle that is the same in every save (bit 28 clear), in progress here.
+constexpr bool SharesFinish(std::uint64_t handle, unsigned state) {
+    return state == 0x14 && ((handle >> 32) & 0x3F) == 1 && !(handle & 0x10000000);
+}
+// Bits per player. A player in a menu, a scene or a loading screen is waited for, but never for long.
+constexpr bool MayFinish(unsigned others, unsigned ready, std::uint64_t held_ms) {
+    return (others & ~ready) == 0 || held_ms >= 20000;
+}
+// Whether a player joins the cutscene of another's hand-in: only near who handed it in (the owner, 2026-12-23: nobody is
+// moved there from far away). -1 = the distance is not known.
+constexpr double kJoinMetres = 50;
+constexpr bool JoinsScene(double metres) { return metres >= 0 && metres <= kJoinMetres; }
+// This player's likes and porter level per category (delivery, battle, stealth, service, bridge link), from their save.
+// False while they are not there, or changed while being read.
+bool ReadPorter(std::array<std::uint64_t, 5>* likes, std::array<std::uint8_t, 5>* levels);
+// Game thread: how far this player is from another one, or -1.
+double MetresFrom(int player);
+// Whether the others are told to finish an order handed in here at a terminal, and its cutscene starts: once all of them are
+// near and ready, at most 60 s (the owner, 2026-12-23), then without them. `scene`: a cutscene waits. Without one within
+// 2 s the hand-in has none, and nobody has to come. Bits per player.
+constexpr bool MayStartScene(unsigned others, unsigned there, unsigned ready, bool scene, std::uint64_t ms) {
+    if (scene) return (others & ~there) == 0 || ms >= 60000;
+    return ms >= 2000 && MayFinish(others, ready, ms);
+}
+// Any thread: true while the cutscene of an order handed in here waits for the others. HoldScene also notes that there is
+// one; call it only for the network whose next node is a cutscene.
+bool SceneMayWait();
+bool HoldScene();
+// Any thread: a cutscene starts here, node `node` (-1: not found) of the sequence network `network`. The first one after a
+// story order is handed in here is told to the others, with what it goes on to. `instance`: that network.
+void NoteCutscene(const std::array<std::uint8_t, 16>& network, int node, const void* instance);
+// `ready`: CanSync. `world`: WorldReady.
+void Tick(std::uint64_t now, bool ready, bool world);
+// The host, when a guest connects (any thread): on the next Tick, every order the host has in progress is told to the
+// players again, so a guest who joined after the host took an order starts it too (the 2026-12-13 late join: the guest
+// never heard of the host's Main Order 3, took it itself and got 2 more pieces).
+void ResendActive();
+// Whether the mission with this handle is taken in this game: in progress (0x14), or accepted with its cargo made
+// (flag 0x40000) while it still reads available.
+bool Taken(std::uint64_t handle);
+inline constexpr std::uint64_t kLinkMask = 0xE00FFFFFFFFFFFFFull;  // a cargo piece's link without its piece index (bits 52..60)
+// Game thread: the order a cargo piece's link names, for the log. The name is in the game's language, and may be empty.
+struct OrderFacts {
+    std::string name, type, state;
+};
+OrderFacts About(std::uint64_t link);
+// The station (construction id) your lost cargo order goes to; 0: no such order, or not a lost cargo one.
+std::uint32_t LostDestination(std::uint64_t link);
+
+}  // namespace ds2coop::orderlog

@@ -1,0 +1,8 @@
+build*/
+*.log
+ds2coop-joincode.txt
+__pycache__/
+dist/
+ds2coop*.ini.*.cargo
+ds2coop*.ini.*.cargo.tmp
+.wilder-export
