@@ -43,6 +43,7 @@
 #include "mod/mute.hpp"
 #include "mod/scanprobe.hpp"
 #include "mod/shots.hpp"
+#include "mod/throws.hpp"
 #include "mod/stationprobe.hpp"
 #include "mod/abilities.hpp"
 #include "mod/fxprobe.hpp"
@@ -62,6 +63,7 @@
 #include "mod/outfit.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/music.hpp"
 #include "mod/nametag.hpp"
 #include "mod/party.hpp"
 #include "mod/combatprobe.hpp"
@@ -249,6 +251,11 @@ void SyncPlayers(ULONGLONG now) {
         for (int i = 0; i < 3; ++i) mine.pos[i] = t.pos[i];
         for (int i = 0; i < 9; ++i) mine.rot[i] = t.rot[i];
     }
+    mine.area = game::CurrentArea();
+    if (static std::uint16_t s_area = net::kAreaUnknown; mine.flags && mine.area != s_area) {
+        LOG("[area] you are in %s (%u) at %.1f %.1f %.1f", net::AreaName(mine.area), mine.area, mine.pos[0], mine.pos[1], mine.pos[2]);
+        s_area = mine.area;
+    }
     party::Tick(entity, world, mine, now);
     // Compare the position sent on the wire with the visible wheel freeze (#94).
     static bool tracking = false;
@@ -398,6 +405,8 @@ void SyncPlayers(ULONGLONG now) {
     enemies::Tick(entity, now);
     feed::Tick(entity != nullptr);
     steam::Tick();
+    if (entity && !game::ReadGameState().loading) music::Tick();
+    else music::Loading();
     storage::Tick(entity, now);
     posts::Tick(entity, now);
     if (entity) weather::Tick(now);
@@ -411,7 +420,7 @@ void SyncPlayers(ULONGLONG now) {
     Timed("stationprobe", [&] { stationprobe::Tick(entity, now); });
     Timed("fxprobe", [&] { fxprobe::Tick(entity, now); });
     Timed("worldlog", [&] { worldlog::Tick(entity, now); });
-    if (entity && !game::ReadGameState().loading) markers::Tick(now);  // map markers to and from the others
+    markers::Tick(now, entity && !game::ReadGameState().loading);  // the others, their markers and routes on the map
     if (entity) Timed("guard", [&] { game::GuardEquipment(&puppet::IsCopyPart); });  // #80: a copy's BB pod takes your held item
     if (entity) {  // the copies' far sounds are dropped against your position (#60, mute.cpp)
         game::WorldTransform me{};
@@ -456,13 +465,14 @@ void SyncPlayers(ULONGLONG now) {
     Timed("skinprobe", [&] { skinprobe::Tick(entity, now); });
     Timed("handinprobe", [&] { handinprobe::Tick(now); });
     Timed("suits", [&] { suits::Tick(entity); });
-    // God mode (overlay, testing): your player's damage handlers are wrapped once per player entity, when first on.
+    // Your player's damage handlers are wrapped once per player entity: for the log (#47) and for God mode (overlay, testing).
     static void* god_entity = nullptr;
-    if (entity && entity != god_entity && game::GodMode()) {
+    if (entity && entity != god_entity && !world.loading) {
         god_entity = entity;
         LOG("[god] wrapping your player's damage handlers: %d slots", game::WrapPlayerDamage(entity));
     }
     Timed("shots", [&] { shots::Tick(now); });
+    Timed("throws", [&] { throws::Tick(now); });
     Timed("gunbox", [&] { gunbox::Tick(now); });
     Timed("clock", [&] { clock::Tick(entity, now); });
     {  // other players' repair sprays on your cargo (issue #28)

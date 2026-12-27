@@ -66,6 +66,22 @@ void* Resource(int type) {
     return r && game::IsClass(r, "DSOutlineEffectComponentResource") ? r : nullptr;
 }
 
+// The look `r` in the mode of a scanned porter or MULE: seen through walls (the owner, 2026-12-26). A copy of ours, so the game's
+// cargo keeps its own; it stays for the whole run, for the renderer reads it too.
+constexpr std::uint8_t kOutlinePenetration = 4;  // EDSOutlineEffectMode
+constexpr std::size_t kLookSize = 0xD0;
+void* ThroughWalls(void* r) {
+    alignas(16) static std::uint8_t copy[kLookSize];
+    static void* from = nullptr;
+    if (!r || r == from) return r ? copy : nullptr;
+    if (!game::ReadMemory(r, copy, sizeof(copy))) return r;
+    LOG("[glow] teammates' outline: mode %u -> %u, seen through walls", copy[0x20], kOutlinePenetration);
+    copy[0x20] = kOutlinePenetration;
+    *reinterpret_cast<std::uint32_t*>(copy + 8) += 0x100000;  // references: never freed
+    from = r;
+    return copy;
+}
+
 void* __fastcall AddDetour(void* entity, void* resource) {
     if (g_partner_scan_ms) ++g_found;
     return g_add(entity, resource);
@@ -158,6 +174,7 @@ void PutOn(unsigned slots, unsigned long long since_scan) {
         LOG("[glow] strength of the %s:%s", at == 0x28 ? "outline" : "glow", line.c_str());
     }
     curves = true;
+    void* const through = ThroughWalls(look);
     int people = 0, cargo = 0, failed = 0, hidden = 0;
     std::string colours;
     for (int slot = 1; slot < bodies::kSlots; ++slot) {
@@ -173,7 +190,7 @@ void PutOn(unsigned slots, unsigned long long since_scan) {
                 continue;
             }
             const bool piece = game::FindComponent(e, "DSBaggageComponent") != nullptr;
-            void* made = Add(e, look);
+            void* made = Add(e, piece ? look : through);
             if (!made || game::FindComponent(e, kComponent) != made) {
                 ++failed;
                 continue;

@@ -29,6 +29,7 @@
 #include "mod/guest_carry.hpp"
 #include "net/crypto.hpp"
 #include "mod/game.hpp"
+#include "mod/orderpicks.hpp"
 #include "mod/puppet.hpp"
 #include "mod/handinprobe.hpp"
 #include "mod/hooks.hpp"
@@ -1909,7 +1910,8 @@ void HostRestore(void* mgr, ULONGLONG) {
     }
 }
 
-void PublishGuestView(std::unordered_map<const void*, ViewEntry>& v);
+void PublishGuestView(std::unordered_map<const void*, ViewEntry>& v, std::vector<const void*>& no_tags,
+                      std::vector<std::uint64_t>& no_markers);
 
 // Game thread: what the save view rewrites now. Host: the held records and where each would be given back. Guest: its
 // mirrors (published after each poll and each create, so a save sees a new mirror at most one frame late).
@@ -1918,9 +1920,11 @@ void PublishSaveView() {
     // Ordinary cargo stays in the guest save. The host's original mission record
     // gets a recovery position instead of being discarded with display copies.
     std::vector<const void*> no_tags;  // hidden where they lay: no floating tag either (issue #34)
+    std::vector<std::uint64_t> no_markers;  // another player carries them: no order's marker
     for (const auto& [id, h] : g_held)
         if (h.b) {
             v[h.b] = {id, RestoreSpot(h), !h.mission, h.link};
+            no_markers.push_back(id);
             if (!h.on_slot) no_tags.push_back(h.b);  // on the body: its tag may show there (the owner: on a scan)
         }
     // Keep the recovery entry across DROP and the pause before terminal commit.
@@ -1930,8 +1934,9 @@ void PublishSaveView() {
     };
     for (const auto& move : g_off_body) preserve(move.recovery);
     for (const auto& hand : g_host_handins) preserve(hand.recovery);
+    PublishGuestView(v, no_tags, no_markers);
     game::SetUnlabelled(std::move(no_tags));
-    PublishGuestView(v);
+    game::SetUnmarked(std::move(no_markers));
     AcquireSRWLockExclusive(&g_view_lock);
     g_view.swap(v);
     ReleaseSRWLockExclusive(&g_view_lock);
@@ -2020,6 +2025,8 @@ struct Extra {
     std::uint32_t name;
     ULONGLONG since;
     bool aside = false;  // hidden and out of the world index: it cannot be seen or picked up
+    bool on_host = false;  // a story parcel the host carries: it follows the host
+    WorldTransform home{};  // on_host: where it lay
 };
 std::unordered_map<std::uint64_t, Extra> g_extra;
 std::unordered_set<std::uint64_t> g_was_in_slot;            // records seen in a carrier (not a MULE's): somebody's cargo
@@ -2031,20 +2038,29 @@ constexpr ULONGLONG kOwnDropStillMs = 700, kOwnDropWaitMs = 8000;
 ClaimBook g_book;
 net::Ground g_snap;
 bool g_snap_new = false;
+bool g_elsewhere = false;             // guest: the host is on another continent, so its floor is not this one
 std::uint16_t g_area_here = 0xFFFF;  // B+0x80 of the nearest loose local piece (for the verify line)
+constexpr double kSameParcelM = 150;  // the host's list covers this much around a guest
 ULONGLONG g_drift_log_ms = 0, g_refused_log_ms = 0;
 int g_corrections_logged = 0;
 
 // The guest's part of the save view: a mirror it made is left out of the save unless it carries it (a piece it took,
 // granted by the host); its own piece put away (adopted, away) is saved where it lay.
-void PublishGuestView(std::unordered_map<const void*, ViewEntry>& v) {
+void PublishGuestView(std::unordered_map<const void*, ViewEntry>& v, std::vector<const void*>& no_tags,
+                      std::vector<std::uint64_t>& no_markers) {
     for (const auto& [hid, m] : g_mirrors) {
         if (!m.b || !m.local_id) continue;
+        if (m.state == MState::away) no_tags.push_back(m.b), no_markers.push_back(m.local_id);
         if (m.origin == Origin::created && m.state != MState::held)
             v[m.b] = ViewEntry{m.local_id, {}, true};
         else if (m.origin == Origin::adopted && m.state == MState::away)
             v[m.b] = ViewEntry{m.local_id, m.stash_saved, false};
     }
+    for (const auto& [id, x] : g_extra)  // following the host: saved where it lay
+        if (void* b = (x.aside || x.on_host) && g_mgr ? ById(g_mgr, id) : nullptr; b && !Rd<void*>(b, kSlot)) {
+            if (x.on_host) v[b] = ViewEntry{id, x.home, false};
+            if (x.aside) no_tags.push_back(b), no_markers.push_back(id);
+        }
 }
 
 bool SaveViewIn() { return g_save_view; }
@@ -2231,11 +2247,16 @@ void WearStep(Mirror& m, void* b, ULONGLONG now) {
     m.wear_case = set_c ? hc : c, m.wear_contents = set_k ? hk : k;
 }
 
+void ShowAside(void* b, const Extra& x) {
+    if (x.on_host) CallSetTransform(b, &x.home);
+    HideRecord(b, false);
+}
+
 void ShowExtra(std::uint64_t id, void* b, const char* why) {
     const auto it = g_extra.find(id);
     if (it == g_extra.end()) return;
     if (it->second.aside) {
-        HideRecord(b, false);
+        ShowAside(b, it->second);
         LOG("[floor] your world's %llX (name %08X) is shown again: %s", static_cast<unsigned long long>(id), it->second.name, why);
     }
     g_extra.erase(it);
@@ -2289,7 +2310,7 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
                 // Check the actual inventory before any adoption or create. A
                 // different save may own identical cargo. Never relink that.
                 bool carried = false;
-                void* match = nullptr;
+                void *match = nullptr, *own = nullptr;
                 for (auto id : g_carried_now) {
                     void* b = ById(mgr, id);
                     if (!b || g_own_picked.count(id) || (Rd<std::uint32_t>(b, kFlags) & 0xA) || !Rd<void*>(b, kSlot)) continue;
@@ -2298,6 +2319,7 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
                     const auto name = Rd<std::uint32_t>(Rd<void*>(b, kItem), kItemName);
                     if (name != e.name) continue;
                     carried = true;
+                    if (!own && !g_by_local.count(id)) own = b;
                     if (saved && !g_by_local.count(id) && saved->piece.Matches(id, link, name, e.link, e.name)) match = b;
                 }
                 if (match && saved) {
@@ -2320,6 +2342,22 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
                         g_book.Open(claim, now);
                         LOG("[floor] requesting saved mission piece %llX", static_cast<unsigned long long>(e.host_id));
                     }
+                }
+                // One parcel for a story order (the owner, 2026-12-27: check who has it, no second one): you carry yours, so it is the
+                // host's too, and the host's goes out of sight as for any piece you take.
+                if (own && !saved && !(e.flags & net::kGroundHeldByGuest) && !posts::PerSaveOrder(e.link) &&
+                    Dist(e.place.pos, g_me) <= kSameParcelM) {
+                    Mirror m;
+                    m.host_id = e.host_id, m.local_id = Rd<std::uint64_t>(own, kId), m.b = own;
+                    m.carry.link = e.link;
+                    m.origin = Origin::adopted, m.state = MState::held, m.entry = e, m.in_snapshot = true;
+                    std::memcpy(m.last_pos, e.place.pos, sizeof(m.last_pos));
+                    m.still_since = now;
+                    g_by_local[m.local_id] = m.host_id;
+                    Mirror& placed = g_mirrors[m.host_id] = m;
+                    LOG("[floor] host %llX is the order parcel you carry already (%llX): taking the host's, one for both",
+                        static_cast<unsigned long long>(m.host_id), static_cast<unsigned long long>(m.local_id));
+                    OpenTake(placed, now);
                 }
                 if (carried) continue;
             }
@@ -2376,9 +2414,21 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             const bool lost = (r.At<std::uint32_t>(kFlags) & kConsumedOnDetach) == kConsumedOnDetach;
             // This world's own order pieces are only the host's mirror when the guest itself dropped them (NEW_DROP
             // sent): never another piece of the same name (2026-12-11 20:34: the guest's order failed that way).
-            if (r.At<std::uint64_t>(kMission) != 0 && !lost && !g_own_sent.count(id)) continue;
+            // One parcel for both when it is the same story order's (the owner, 2026-12-26: each took one): the guest's own is then
+            // the mirror. When the host takes it, the guest's is only put out of sight, so its order still has it.
+            const auto order = r.At<std::uint64_t>(kMission);
+            // A lost parcel with an order number of its own lacks those two bits (2026-12-26 23:15: the host's copy and this world's own
+            // lay side by side, each player took one).
+            const bool lost_order = posts::OwnLostParcel(order) && std::any_of(need.begin(), need.end(), [&](const net::GroundEntry* e) {
+                return (e->flags & net::kGroundMission) && posts::OwnLostParcel(e->link) && e->name == name;
+            });
+            const bool same_order = order && !lost && !posts::PerSaveOrder(order) &&
+                                    std::any_of(need.begin(), need.end(), [&](const net::GroundEntry* e) {
+                                        return (e->flags & net::kGroundMission) && e->link == order && e->name == name;
+                                    });
+            if (order != 0 && !lost && !same_order && !lost_order && !g_own_sent.count(id)) continue;
             Spot s;
-            s.name = name, s.mission = false;
+            s.name = name, s.mission = same_order || lost_order;
             const WorldTransform t = TransformOf(r);
             std::memcpy(s.pos, t.pos, sizeof(s.pos));
             if (const double d = Dist(s.pos, g_me); d < nearest) nearest = d, g_area_here = r.At<std::uint16_t>(kArea);
@@ -2393,8 +2443,9 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             m.origin = Origin::adopted, m.state = MState::ground, m.entry = e, m.in_snapshot = true;
             std::memcpy(m.last_pos, candidates[mt.candidate].pos, sizeof(m.last_pos));
             m.still_since = now;
+            const auto extra = g_extra.find(m.local_id);
+            const bool move = mt.distance > 0.5 || (extra != g_extra.end() && extra->second.on_host);
             ShowExtra(m.local_id, m.b, "the host's floor has it");
-            const bool move = mt.distance > 0.5;
             LOG("[floor] adopt host %llX -> local %llX: name %08X, %.2f m, mission %d%s",
                 static_cast<unsigned long long>(e.host_id), static_cast<unsigned long long>(m.local_id), e.name,
                 mt.distance, entries[mt.entry].mission ? 1 : 0, move ? ", moved to the host's spot" : "");
@@ -2470,8 +2521,15 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
                 // guest dropped its story order piece, it was adopted as the host's plain copy, the host picked the
                 // copy up, the guest's piece was stashed and gone, and its order failed back to a checkpoint). It
                 // stays where it is, unlinked: the order belongs to this world.
-                LOG("[floor] host %llX (local %llX) left the host's floor: yours is order cargo here, kept and unlinked",
-                    static_cast<unsigned long long>(m.host_id), static_cast<unsigned long long>(m.local_id));
+                // The same order's parcel, taken by the host: out of sight and reach until it lies there again or the session ends.
+                const auto own = Rd<std::uint64_t>(m.b, kMission);
+                const bool same = m.entry.link && (m.entry.link == own || (posts::OwnLostParcel(own) && posts::OwnLostParcel(m.entry.link)));
+                const bool aside = same && HideRecord(m.b, true);
+                if (aside)
+                    g_extra[m.local_id] = Extra{{m.last_pos[0], m.last_pos[1], m.last_pos[2]}, m.entry.name, now, true};
+                LOG("[floor] host %llX (local %llX) left the host's floor: yours is order cargo here, kept and unlinked%s",
+                    static_cast<unsigned long long>(m.host_id), static_cast<unsigned long long>(m.local_id),
+                    aside ? ", out of sight: the host has the order's parcel" : "");
                 g_by_local.erase(m.local_id);
                 it = g_mirrors.erase(it);
                 continue;
@@ -2509,7 +2567,7 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
 // mirror of a host piece and not mission cargo, is sent to the host, which makes the same piece on its floor; the
 // guest then adopts its own piece as that piece's mirror when it shows in the snapshot. Context L.
 void GuestOwnDrops(void* mgr, ULONGLONG now) {
-    if (g_first_poll_after_load) {  // a load: what was carried before means nothing now
+    if (g_first_poll_after_load || g_elsewhere) {  // a load: what was carried before means nothing now; another continent: not the host's floor
         g_own_drops.clear();
         g_carried_prev = g_carried_now;
         return;
@@ -2570,9 +2628,37 @@ void GuestOwnDrops(void* mgr, ULONGLONG now) {
 // on the host's floor is put aside while the host is within 500 m. Farther away the host's game may not have loaded that ground,
 // so yours stays; what you pick up there is kept in mind, and the host's twin is taken when its list shows it. Never your own order's
 // cargo, nor anything you or a vehicle carried. Nothing is deleted: all of it is shown again when the session ends. Context L.
+// A story parcel put aside because the host carries it: your order's marker follows the record, so it stayed on the shelf where the
+// parcel had lain (the owner, 2026-12-27 01:50). It goes with the host, still hidden, as the host's own does with a guest.
+// The marker itself is left out meanwhile (game::SetUnmarked): on the host it never went away (the owner, 2026-12-27).
+void ExtrasFollowHost(void* mgr) {
+    if (!g_have_partner || g_elsewhere) return;
+    for (auto& [id, x] : g_extra) {
+        void* b = x.aside ? ById(mgr, id) : nullptr;
+        if (!b || Rd<void*>(b, kSlot) || !orderpicks::HostHas(Rd<std::uint64_t>(b, kMission))) continue;
+        WorldTransform at{};
+        if (!game::ReadMemory(static_cast<char*>(b) + kTransform, &at, sizeof(at))) continue;
+        WorldTransform t = at;
+        t.pos[0] = g_partner.pos[0], t.pos[1] = g_partner.pos[1], t.pos[2] = g_partner.pos[2] + kOnBackHeight;
+        if (Dist(at.pos, t.pos) <= 0.3) continue;
+        if (!x.on_host) {
+            x.on_host = true, x.home = at;
+            LOG("[floor] your world's %llX (name %08X) now follows the host who carries the order's parcel",
+                static_cast<unsigned long long>(id), x.name);
+        }
+        CallSetTransform(b, &t);
+    }
+}
+
 void GuestExtras(void* mgr, ULONGLONG now) {
+    ExtrasFollowHost(mgr);
     if (now - g_extras_ms < 1000) return;
     g_extras_ms = now;
+    if (g_elsewhere) {  // nothing to share this map's floor with
+        for (const auto& [id, x] : g_extra)
+            if (void* b = x.aside ? ById(mgr, id) : nullptr; b && !Rd<void*>(b, kSlot)) ShowAside(b, x);
+        g_extra.clear();
+    }
     if (!g_have_partner || !g_snap.seq) return;
     const double host_m = Dist(g_partner.pos, g_me);
     const double center[3] = {g_snap.center[0], g_snap.center[1], g_snap.center[2]};
@@ -2603,14 +2689,21 @@ void GuestExtras(void* mgr, ULONGLONG now) {
             if (g_was_in_slot.count(id) || g_own_sent.count(id) || g_abandoned.count(id) || storage::WasCarried(b) || !ReadRec(b, &r) ||
                 !Shareable(mgr, b, r, &name))
                 continue;
-            const bool lost = (r.At<std::uint32_t>(kFlags) & kConsumedOnDetach) == kConsumedOnDetach;
-            if (r.At<std::uint64_t>(kMission) && !lost) continue;  // your own order's
+            const auto order = r.At<std::uint64_t>(kMission);
+            const bool lost = (r.At<std::uint32_t>(kFlags) & kConsumedOnDetach) == kConsumedOnDetach || posts::OwnLostParcel(order);
+            // Your own order's stays, but for a story order's parcel the host has picked up: one for both (the owner, 2026-12-27).
+            const bool host_has = order && !lost && !posts::PerSaveOrder(order) && orderpicks::HostHas(order);
+            if (order && !lost && !host_has) {
+                // Its floor tells it before its picks do: not shown for that moment.
+                if (const auto it = g_extra.find(id); it != g_extra.end() && it->second.aside && now - it->second.since >= kExtraWaitMs) ShowExtra(id, b, "the host no longer has the order's parcel");
+                continue;
+            }
             const WorldTransform t = TransformOf(r);
             const auto [it, first] = g_extra.try_emplace(id, Extra{{t.pos[0], t.pos[1], t.pos[2]}, name, now});
             Extra& x = it->second;
             if (first || now - x.since < kExtraWaitMs) continue;
             const double piece_host_m = Dist(g_partner.pos, t.pos);
-            const bool aside = KeepAside(x.aside, piece_host_m, Dist(center, t.pos), g_snap.radius);
+            const bool aside = host_has || KeepAside(x.aside, piece_host_m, Dist(center, t.pos), g_snap.radius);
             if (!aside) {
                 if (x.aside) ShowExtra(id, b, "the host is far away");
                 continue;
@@ -2620,7 +2713,7 @@ void GuestExtras(void* mgr, ULONGLONG now) {
             static int s_logged = 0;
             if (!x.aside && s_logged < 300)
                 ++s_logged, LOG("[floor] your world's %llX (name %08X%s) at %.1f %.1f is not on the host's floor, the host %.0f m from it: %s",
-                                static_cast<unsigned long long>(id), name, lost ? ", lost cargo" : "", t.pos[0], t.pos[1], piece_host_m,
+                                static_cast<unsigned long long>(id), name, host_has ? ", the order parcel the host carries" : lost ? ", lost cargo" : "", t.pos[0], t.pos[1], piece_host_m,
                                 ok ? "put aside, out of sight and reach" : "could NOT be put aside, tried again");
             x.aside = x.aside || ok;
         }
@@ -2861,7 +2954,7 @@ void GuestLocked(void* mgr, ULONGLONG now) {
     // 5. The newest snapshot.
     if (g_snap_new) {
         g_snap_new = false;
-        ApplySnapshot(mgr, now);
+        if (!g_elsewhere) ApplySnapshot(mgr, now);
     }
     GuestMuleDrops(mgr, now);
     GuestExtras(mgr, now);
@@ -2952,7 +3045,7 @@ void GuestRestoreLocked(void* mgr, ULONGLONG) {
         if (void* b = ById(mgr, id); b && !Rd<void*>(b, kSlot)) g_to_delete.push_back(id);
     g_abandoned.clear();
     for (const auto& [id, x] : g_extra)
-        if (void* b = x.aside ? ById(mgr, id) : nullptr; b && !Rd<void*>(b, kSlot)) HideRecord(b, false);
+        if (void* b = x.aside ? ById(mgr, id) : nullptr; b && !Rd<void*>(b, kSlot)) ShowAside(b, x);
     g_extra.clear();
     for (const auto& [hid, m] : g_mirrors) {
         void* b = m.local_id ? ById(mgr, m.local_id) : nullptr;
@@ -3167,12 +3260,15 @@ void UpdateViews(void* mgr, bool ready, ULONGLONG now) {
 }  // namespace
 
 void NotePartnerPose(const net::Pose& pose) {
+    g_elsewhere = (pose.flags & net::Pose::kElsewhere) != 0;
+    if (g_elsewhere) g_have_partner = false;
     if (!(pose.flags & net::Pose::kHasEntity)) return;  // loading: keep the last place they stood
     g_partner = pose;
     g_have_partner = true;
 }
 
 void NoteGuestPose(int slot, const net::Pose& pose) {
+    if (slot >= 1 && slot <= 3 && (pose.flags & net::Pose::kElsewhere)) g_guest_pose[slot].have = false;  // no place on this map
     if (slot < 1 || slot > 3 || !(pose.flags & net::Pose::kHasEntity)) return;  // loading: keep the last place they stood
     g_guest_pose[slot] = {pose, true};
 }
@@ -3252,6 +3348,7 @@ void Tick(void* local_entity, unsigned long long now) {
                 for (auto& [id, h] : g_held) SuspendHeld(h);
                 // Publishing the normal save view here can walk the previous manager's hand-ins.
                 game::SetUnlabelled({});
+                game::SetUnmarked({});
                 AcquireSRWLockExclusive(&g_view_lock);
                 g_view.clear();
                 ReleaseSRWLockExclusive(&g_view_lock);
@@ -3493,6 +3590,9 @@ bool StowHeld(std::uint64_t host_id, int slot, void* node, std::uint8_t slot_typ
     void* b = ById(g_mgr, host_id);
     if (!b || b != it->second.b || Rd<void*>(b, kSlot)) return false;
     std::string what;
+    // For a piece in a MULE post that is marked as told to the missions, the game's cargo update reads its entity without
+    // looking whether it has one (DS2.exe+0x11FFA5: crash 2026-12-26 23:47:36). The next pick-up tells them again.
+    *reinterpret_cast<std::uint32_t*>(static_cast<char*>(b) + kFlags) &= ~kPicked;
     const bool ok = MovePiece(b, PieceMove::onto, nullptr, node, &what, slot_type);
     LOG("[floor] your piece %llX, taken from guest %d by MULEs, into your MULE post: %s",
         static_cast<unsigned long long>(host_id), slot, what.c_str());

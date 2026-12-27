@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // Stops the game logic of the partner's body, keeping only what draws and animates it.
 //
 // The body is a full DSPlayerEntity, but the player logic of its parts (controller, life, param, use-location, model
@@ -40,6 +41,8 @@ void SetSoundListener(const double pos[3]);  // game thread
 // wrapped. SilenceSounds: nothing of `entity` (a copy's body, or your player for slot 0) is heard until it is given null.
 void WrapPlayerSounds(void* player, void* worn);  // game thread
 void SilenceSounds(int slot, const void* entity);
+// The event and object of a sound the game started a short while ago, by the number the sound engine gave it.
+bool PostedAs(unsigned playing, unsigned* event, std::uint64_t* object);
 // Start-up thread. Some sounds (the exoskeleton) are started past those messages: while you are silent, nothing the game starts at
 // your place is played. Logged by event number (docs/re/catalog/sounds.txt has the names).
 void InstallSoundWatch();

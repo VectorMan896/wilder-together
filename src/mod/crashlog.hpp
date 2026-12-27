@@ -1,5 +1,5 @@
 #pragma once
-// Crash logger: when code outside the mod faults (access violation, illegal instruction, stack overflow...), logs
+// Crash logger: when code outside the mod faults, or any code and nobody catches it (access violation, illegal instruction, stack overflow...), logs
 // where (module+offset), the registers and the return addresses on its stack, and writes one minidump per game run
 // into ds2coop-logs. The game wrote no dump of its own for the 2026-12-10 11:11 crash, so this is our only trace.
 

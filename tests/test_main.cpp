@@ -55,6 +55,7 @@
 #include "net/qpid.hpp"
 #include "mod/qpid_scope.hpp"
 #include "net/boss.hpp"
+#include "net/throws.hpp"
 #include "net/shots.hpp"
 #include "net/posts.hpp"
 #include "net/events.hpp"
@@ -64,6 +65,7 @@
 #include "net/structures.hpp"
 #include "net/worldlist.hpp"
 #include "net/markers.hpp"
+#include "mod/map_rules.hpp"
 #include "net/ordercargo.hpp"
 #include "net/recording.hpp"
 #include "net/link.hpp"
@@ -95,6 +97,7 @@
 #include "net/scenesteps.hpp"
 #include "net/score.hpp"
 #include "net/likes.hpp"
+#include "net/music.hpp"
 #include "net/pulses.hpp"
 #include "net/interp.hpp"
 #include "net/pose.hpp"
@@ -172,6 +175,17 @@ void TestPose() {
     net::Pose q;
     CHECK(net::DecodePose(buf, &q));
     CHECK(q.flags == p.flags && q.player == 1 && q.seq == p.seq && std::memcmp(q.pos, p.pos, 24) == 0 && std::memcmp(q.rot, p.rot, 36) == 0);
+    CHECK(q.area == net::kAreaUnknown);
+    {  // the map they are on goes with it; "elsewhere" is worked out here, never sent
+        net::Pose a = p;
+        a.area = net::kAreaAustralia, a.flags = net::Pose::kHasEntity | net::Pose::kElsewhere;
+        std::uint8_t b[net::kPoseSize];
+        net::EncodePose(a, b);
+        CHECK(net::DecodePose(b, &q) && q.area == 200 && q.flags == net::Pose::kHasEntity);
+        b[1] = 0xFF;
+        CHECK(net::DecodePose(b, &q) && !(q.flags & net::Pose::kElsewhere));
+        CHECK(net::OtherMap(100, 200) && !net::OtherMap(100, 100) && !net::OtherMap(100, net::kAreaUnknown) && !net::OtherMap(net::kAreaUnknown, 200));
+    }
     CHECK(!net::DecodePose(crypto::Bytes(buf, net::kPoseSize - 1), &q));  // short
     buf[0] = 9;
     CHECK(!net::DecodePose(buf, &q));  // other message type
@@ -571,6 +585,7 @@ void TestSceneSteps() {
         f.key[0] = static_cast<std::uint8_t>(i), f.value[15] = static_cast<std::uint8_t>(i * 2), f.initial[3] = 5;
         s.facts.push_back(f);
     }
+    s.facts[5].flags = net::kFactOfFinish, s.areas = {0x68, 0xF1000002};
     auto parts = net::EncodeSceneSteps(s);
     CHECK(parts.size() == 3);
     for (const auto& p : parts) CHECK(p.size() <= net::kMaxRelayed);
@@ -579,13 +594,14 @@ void TestSceneSteps() {
     CHECK(!in.Take(s.handle, &back));
     CHECK(in.Add(parts[2]) && in.Add(parts[0]) && in.Add(parts[0]) && !in.Take(s.handle, &back));  // any order, twice
     CHECK(in.Add(parts[1]) && !in.Take(s.handle + 1, &back) && in.Take(s.handle, &back));
+    CHECK(back.areas == s.areas && back.facts[5].flags == net::kFactOfFinish);
     CHECK(back.callers.size() == 3 && back.callers[2].network[0] == 3 && back.callers[2].node == 102);
     CHECK(back.facts.size() == 40 && back.facts[39].key[0] == 39 && back.facts[39].value[15] == 78 && back.facts[39].kind == 1 &&
           back.facts[39].initial[3] == 5);
-    s.id = 78, s.callers.clear(), s.facts.clear();  // the next cutscene, with nothing after it, takes its place
+    s.id = 78, s.callers.clear(), s.facts.clear(), s.areas.clear();  // the next cutscene, with nothing after it, takes its place
     parts = net::EncodeSceneSteps(s);
-    CHECK(parts.size() == 1 && in.Add(parts[0]) && in.Take(s.handle, &back) && back.callers.empty() && back.facts.empty());
-    s.callers.resize(20), s.facts.resize(1000);
+    CHECK(parts.size() == 1 && in.Add(parts[0]) && in.Take(s.handle, &back) && back.callers.empty() && back.areas.empty() && back.facts.empty());
+    s.callers.resize(20), s.areas.resize(40, 7), s.facts.resize(1000);
     for (auto& f : s.facts) f.kind = 1;
     parts = net::EncodeSceneSteps(s);
     CHECK(parts.size() == net::kMaxSceneParts && parts[0].size() <= net::kMaxRelayed);
@@ -595,9 +611,9 @@ void TestSceneSteps() {
         bad[at] = value;
         return !net::SceneStepsIn{}.Add(bad);
     };
-    const std::size_t fact = net::kSceneHeader + net::kMaxSceneCallers * net::kSceneCaller;
-    CHECK(refused(0, 12) && refused(1, 8) && refused(2, 0) && refused(2, 9) && refused(3, 9) && refused(3, 7));
-    CHECK(refused(fact, 0) && refused(fact, 4) && refused(fact + 1, 4) && refused(fact + 2, net::kSceneContexts));
+    const std::size_t fact = net::kSceneHeader + net::kMaxSceneCallers * net::kSceneCaller + net::kMaxSceneAreas * 4;
+    CHECK(refused(0, 12) && refused(1, 8) && refused(2, 0) && refused(2, 9) && refused(3, 9) && refused(3, 7) && refused(16, 4) && refused(16, 16));
+    CHECK(refused(fact, 0) && refused(fact, 4) && refused(fact + 1, 8) && refused(fact + 2, net::kSceneContexts));
     CHECK(refused(net::kSceneHeader + 17, 4));  // node 1024
     auto shorter = parts[0];
     shorter.pop_back();
@@ -650,24 +666,175 @@ void TestLikes() {
           ParseConfig("", &warn).power_key == "F" && ParseConfig("power_key=Ctrl\n", &warn).power_key == "F");
 }
 
+// Two to four games, each with a pretend music player, joined by the messages themselves.
+void TestMusic() {
+    net::Music m;
+    m.state = net::MusicState::playing, m.seconds = 61, m.seq = 9, m.turn = 3, m.start = 5, m.number = 57, m.title = "A <song>";
+    const auto wire = net::EncodeMusic(m);
+    net::Music got;
+    CHECK(wire.size() == net::kMusicSize && net::DecodeMusic(wire, &got) && got.seconds == 61 && got.seq == 9 && got.turn == 3 && got.start == 5 &&
+          got.number == 57 && got.title == "A (song)" && got.state == net::MusicState::playing);
+    CHECK(net::Relayed(net::kMsgMusic));
+    for (const std::size_t at : {0, 1, 19, 20, 21}) {  // another type, no such state, a number below 0, too long, not text
+        auto bad = wire;
+        bad[at] = at == 21 ? 1 : 0xFF;
+        CHECK(!net::DecodeMusic(bad, &got));
+    }
+    CHECK(!net::DecodeMusic(std::span(wire).first(40), &got) && !net::DecodeMusic({}, &got));
+    m.title = std::string(63, 'a') + "\xC3\xA9";  // no half letter
+    CHECK(net::DecodeMusic(net::EncodeMusic(m), &got) && got.title == std::string(63, 'a'));
+
+    using L = net::ListenTogether;
+    using St = net::MusicState;
+    struct Game {
+        L listen;
+        L::Mine mine;
+        double at = 0;
+        bool on = true;
+        int locked = 0, next = 0, plays = 0, stops = 0, told = 0;
+        bool told_locked = false;
+        net::Music out;
+        void Start(int number) { mine.number = number, mine.state = St::playing, at = 0, ++mine.sound; }
+    };
+    struct World {
+        std::array<Game, 4> g;
+        std::uint64_t now = 100000;
+        void Run(int ms, int players) {
+            for (int t = 0; t < ms; t += 100) {
+                now += 100;
+                for (int p = 0; p < players; ++p) {
+                    Game& x = g[p];
+                    x.mine.length = 100;
+                    if (x.mine.state == St::playing && (x.at += 0.1) >= 100) x.Start(x.next);  // each game goes on by itself
+                    x.mine.seconds = int(x.at);
+                    if (!x.on) {
+                        x.listen = {}, x.out = {};
+                        continue;
+                    }
+                    std::array<const net::Music*, 4> others{};
+                    for (int o = 0; o < players; ++o)
+                        if (o != p) others[o] = &g[o].out;
+                    const auto s = x.listen.Tick(now, p, x.mine, others, [&](int n) { return n != x.locked; });
+                    if (s.tell >= 0) ++x.told, x.told_locked = s.locked;
+                    if (s.act == L::Do::play) x.Start(s.number), ++x.plays;
+                    if (s.act == L::Do::pause) x.mine.state = St::paused;
+                    if (s.act == L::Do::resume) x.mine.state = St::playing;
+                    if (s.act == L::Do::stop) x.mine.state = St::none, x.mine.number = 0, x.at = 0, ++x.stops;
+                    x.out = x.listen.Out(x.mine);
+                }
+            }
+        }
+    };
+    World w;
+    auto& a = w.g[0];
+    auto& b = w.g[1];
+    auto& c = w.g[2];
+    a.next = 11, b.next = 22, c.next = 33;
+    w.Run(4000, 3);
+    b.Start(5);  // a guest starts one: the others follow, once
+    w.Run(1000, 3);
+    CHECK(a.mine.number == 5 && c.mine.number == 5 && a.plays == 1 && c.plays == 1 && a.told == 1 && b.told == 0 && b.plays == 0);
+    b.mine.state = St::paused;  // the pause menu: a moment only
+    w.Run(200, 3);
+    b.mine.state = St::silenced;
+    w.Run(3000, 3);
+    CHECK(a.mine.state == St::playing);
+    b.mine.state = St::playing;
+    w.Run(500, 3);
+    b.mine.state = St::paused;  // a real pause
+    w.Run(1500, 3);
+    CHECK(a.mine.state == St::paused && c.mine.state == St::paused);
+    b.mine.state = St::playing;
+    w.Run(500, 3);
+    CHECK(a.mine.state == St::playing && a.plays == 1);
+    w.Run(100000, 3);  // the song ends in each game at another moment: all go on to the leader's next
+    CHECK(b.mine.number == 22 && a.mine.number == 22 && c.mine.number == 22 && a.plays == 2 && b.plays == 0);
+    c.Start(7);  // another player's song: they lead now
+    w.Run(1000, 3);
+    CHECK(a.mine.number == 7 && b.mine.number == 7 && c.plays == 2);
+    c.Start(7);  // the same one from the beginning
+    w.Run(3000, 3);
+    CHECK(a.plays == 3 && b.plays == 1);  // within 5 s of theirs: left alone
+    w.Run(20000, 3);
+    c.mine.state = St::silenced;  // the game silences it and its seconds jump back: not a new start (2026-12-27)
+    w.Run(1000, 3);
+    c.mine.state = St::playing, c.at -= 8;
+    w.Run(3000, 3);
+    CHECK(a.plays == 3 && b.plays == 1 && a.at > 20);
+    a.locked = 8;
+    c.Start(8);
+    w.Run(1000, 3);
+    CHECK(a.told_locked && a.mine.state == St::none && b.mine.number == 8);
+    a.locked = 0, a.mine.allowed = false;  // a fight: no music, then it takes the song up
+    c.Start(9);
+    w.Run(1000, 3);
+    CHECK(a.mine.number == 0 && b.mine.number == 9);
+    a.mine.allowed = true;
+    w.Run(500, 3);
+    CHECK(a.mine.number == 9);
+    c.mine.state = St::none, c.mine.number = 0;
+    w.Run(1500, 3);
+    CHECK(a.mine.state == St::none && b.mine.state == St::none);
+    w.Run(10000, 3);
+    a.Start(3);  // long after: still your own choice
+    w.Run(1000, 3);
+    CHECK(a.mine.number == 3 && b.mine.number == 3 && c.mine.number == 3);
+    a.on = false;  // switched off: the others are not told any more, and it follows nobody
+    b.Start(4);
+    w.Run(1000, 3);
+    CHECK(a.mine.number == 3 && c.mine.number == 4);
+    a.on = true;  // on again with a song of its own playing: the others' goes on
+    w.Run(4000, 3);
+    CHECK(a.mine.number == 4 && b.mine.number == 4 && c.mine.number == 4);
+
+    World again;  // the leader switches it off and on within a moment, then starts a song: the others follow
+    again.Run(4000, 2);
+    again.g[1].Start(1);
+    again.Run(1000, 2);
+    CHECK(again.g[0].plays == 1 && again.g[0].out.state == St::playing);
+    again.g[1].listen.Off();
+    again.g[1].mine.state = St::none, again.g[1].mine.number = 0;
+    again.Run(4000, 2);
+    CHECK(again.g[1].out.seconds == net::kHearsOn);
+    again.g[1].Start(2);
+    again.Run(1000, 2);
+    CHECK(again.g[0].plays == 2 && again.g[0].mine.number == 2);
+    again.g[1] = {};  // their game starts anew and counts from the beginning
+    again.Run(4000, 2);
+    again.g[1].Start(3), again.Run(1000, 2);
+    CHECK(again.g[0].mine.number == 3 && again.g[0].plays == 3);
+    again.g[0].mine.state = St::none, again.g[0].mine.number = 0, again.g[0].mine.allowed = false;
+    again.Run(1000, 2);
+    CHECK(again.g[0].out.state == St::none && again.g[0].out.seconds == net::kHearsNotNow);
+
+    World two;  // both start one in the same moment: one song in the end
+    two.Run(4000, 2);
+    two.g[0].Start(1), two.g[1].Start(2);
+    two.Run(3000, 2);
+    CHECK(two.g[0].mine.number == two.g[1].mine.number && two.g[0].plays + two.g[1].plays == 1);
+
+    std::string warn;
+    CHECK(!ParseConfig("", &warn).listen_together && ParseConfig("listen_together=1\n", &warn).listen_together && warn.empty());
+}
+
 void TestScore() {
     net::Score carrier;  // the hand-in of 2026-12-24: 189 150 60 for who carried it, 100 150 60 for the others
     carrier.event = 5, carrier.handle = 0x0000010100000014ull, carrier.uuid[3] = 7, carrier.likes = {189, 150, 60, 0, 0};
     carrier.facility = 102, carrier.points = 12.5f, carrier.delivered = 3, carrier.grade = 4, carrier.damage = 2, carrier.numbers[0] = 9;
-    carrier.rows.push_back({189, 0, 1, 1, 0, {1}});
+    carrier.rows.push_back({189, 0, 1, 1, 0, {1}}), carrier.ranks = {{0, 3}, {1, 2}};
     const auto wire = net::EncodeScore(carrier);
     net::Score got;
     CHECK(net::DecodeScore(wire, &got) && got.event == 5 && got.handle == carrier.handle && got.uuid == carrier.uuid);
     CHECK(got.likes == carrier.likes && got.facility == 102 && got.points == 12.5f && got.delivered == 3 && got.grade == 4 &&
-          got.damage == 2 && got.numbers == carrier.numbers && got.rows.size() == 1 && got.rows[0].likes == 189 && got.rows[0].rule[0] == 1);
+          got.damage == 2 && got.numbers == carrier.numbers && got.rows.size() == 1 && got.rows[0].likes == 189 && got.rows[0].rule[0] == 1 && got.ranks == carrier.ranks);
     CHECK(net::Relayed(net::kMsgScore));
 
     net::Score host = carrier;
-    host.likes = {100, 150, 60, 0, 0}, host.points = 0, host.delivered = 0, host.grade = 3, host.rows[0].likes = 100;
+    host.likes = {100, 150, 60, 0, 0}, host.points = 0, host.delivered = 0, host.grade = 3, host.rows[0].likes = 100, host.ranks = {{0, 0}, {1, 0}};
     bool page = false;
     net::Score missing = net::RaiseScore(&host, got, &page);
     CHECK(page && missing.likes == (std::array<std::uint32_t, 5>{89, 0, 0, 0, 0}) && missing.points == 12.5f && missing.delivered == 3);
-    CHECK(host.likes == carrier.likes && host.grade == 4 && host.rows[0].likes == 189);
+    CHECK(host.likes == carrier.likes && host.grade == 4 && host.rows[0].likes == 189 && host.ranks == carrier.ranks);
     missing = net::RaiseScore(&host, got, &page);  // again, or the third player's lower one: nothing
     CHECK(!page && missing.likes == (std::array<std::uint32_t, 5>{}) && missing.points == 0 && missing.delivered == 0);
     net::Score low = got;
@@ -689,7 +856,7 @@ void TestScore() {
         bad[at] = value;
         return !net::DecodeScore(bad, &got);
     };
-    CHECK(refused(0, 34) && refused(1, 2) && refused(1, 29) && refused(2, 16) && refused(3, 101) && refused(35, 1) && refused(59, 0xFF) &&
+    CHECK(refused(0, 34) && refused(1, 2) && refused(1, 28) && refused(2, 16) && refused(3, 101) && refused(63, 7) && refused(81, 5) && refused(35, 1) && refused(59, 0xFF) &&
           refused(net::kScoreHeader + 3, 0x80) && refused(net::kScoreHeader + 4, 16));
     auto shorter = wire;
     shorter.pop_back();
@@ -1276,15 +1443,15 @@ void TestAbilities() {
     j.Jumped(1000, {1, 2, 3});
     CHECK(j.Ask(1100) == Jumps::Press::back && j.home.x == 1);
     j.Look(1200, {30, 0, 0});
-    CHECK(j.Ask(60999) == Jumps::Press::back);
+    CHECK(j.Ask(10999) == Jumps::Press::back && j.Ask(11000) == Jumps::Press::jump);
     j.Back(5000);
     CHECK(j.Ask(5001) == Jumps::Press::rest && j.Ask(9999) == Jumps::Press::rest && j.Ask(10000) == Jumps::Press::jump);
     j.Jumped(30000, {});
     j.Look(31000, {151, 0, 0});  // too far to go back
     CHECK(j.Ask(31000) == Jumps::Press::rest && j.Ask(50000) == Jumps::Press::jump);
     j.Jumped(100000, {});
-    j.Look(160000, {});
-    CHECK(j.Ask(160000) == Jumps::Press::jump);  // too late to go back
+    j.Look(110000, {});
+    CHECK(j.Ask(110000) == Jumps::Press::jump);  // too late to go back
     // Rainy: 10 s, then 60 s. Tomorrow's rest starts when she comes up.
     Spell s;
     CHECK(s.Can(0) && !s.On(0));
@@ -2151,6 +2318,57 @@ void TestBoss() {
     CHECK(!net::DecodeBoss(std::span<const std::uint8_t>(m.data(), m.size() - 1), &back));
 }
 
+void TestThrows() {
+    net::Throw l;
+    l.id = 9, l.seq = 4, l.weapon = 80, l.ammo = 40, l.projectile = 140, l.level = 2;
+    l.start[0] = -1121.5, l.start[1] = 2.25, l.start[2] = 357;
+    l.rot[0] = l.rot[4] = l.rot[8] = 1;
+    l.v[0] = 12, l.v[2] = 3;
+    l.abc[0] = 1.45f;
+    const auto m = net::EncodeThrow(l);
+    CHECK(m.size() == net::kLaunchSize && m.size() <= net::kMaxRelayed && m[0] == net::kMsgThrow && net::Relayed(net::kMsgThrow));
+    net::Throw back;
+    CHECK(net::DecodeThrow(m, &back));
+    CHECK(back.what == net::Throw::kLaunch && back.id == 9 && back.seq == 4 && back.weapon == 80 && back.ammo == 40 &&
+          back.projectile == 140 && back.level == 2 && back.start[0] == l.start[0] && back.rot[8] == 1 && back.v[2] == 3 &&
+          back.factors[1] == 1 && back.abc[0] == l.abc[0] && back.abc[2] == -1);
+    net::Throw e;
+    e.what = net::Throw::kEnd, e.id = 10, e.seq = 4, e.bang = 1, e.start[1] = 5, e.rot[0] = 1;
+    const auto me = net::EncodeThrow(e);
+    CHECK(me.size() == net::kEndSize && net::DecodeThrow(me, &back) && back.what == net::Throw::kEnd && back.seq == 4 &&
+          back.bang == 1 && back.start[1] == 5);
+    // malformed
+    CHECK(!net::DecodeThrow(std::span<const std::uint8_t>(m.data(), m.size() - 1), &back));
+    CHECK(!net::DecodeThrow(std::span<const std::uint8_t>(me.data(), me.size() - 1), &back));
+    auto bad = m;
+    bad[1] = 3;  // an unknown kind
+    CHECK(!net::DecodeThrow(bad, &back));
+    bad = m, bad[1] = net::Throw::kEnd;  // a launch's size with the end's kind
+    CHECK(!net::DecodeThrow(bad, &back));
+    bad = m, bad[6] = 1;  // padding
+    CHECK(!net::DecodeThrow(bad, &back));
+    bad = me, bad[8] = 2;  // bang is 0 or 1
+    CHECK(!net::DecodeThrow(bad, &back));
+    // the rules: what is shared, and values out of range
+    const auto refused = [&](auto change) {
+        net::Throw c = l;
+        change(c);
+        net::Throw out;
+        return !net::ThrowSane(c) && !net::DecodeThrow(net::EncodeThrow(c), &out);
+    };
+    CHECK(net::ThrowSane(l));
+    CHECK(refused([](net::Throw& c) { c.projectile = 220; }));  // calls a BT
+    CHECK(refused([](net::Throw& c) { c.projectile = 216; }) && refused([](net::Throw& c) { c.projectile = 0; }));
+    CHECK(refused([](net::Throw& c) { c.weapon = 63; }) && refused([](net::Throw& c) { c.weapon = 94; }));  // they lie and wait
+    CHECK(refused([](net::Throw& c) { c.weapon = 0; }) && refused([](net::Throw& c) { c.ammo = 0; }));
+    CHECK(refused([](net::Throw& c) { c.v[1] = std::nanf(""); }) && refused([](net::Throw& c) { c.v[1] = 500; }));
+    CHECK(refused([](net::Throw& c) { c.rot[8] = 1.5f; }) && refused([](net::Throw& c) { c.start[0] = 1e9; }));
+    CHECK(refused([](net::Throw& c) { c.factors[0] = -1; }) && refused([](net::Throw& c) { c.abc[1] = std::nanf(""); }));
+    CHECK(net::ThrowShared(241) && net::ThrowRod(241) && net::ThrowShared(264) && net::ThrowShared(192) &&
+          !net::ThrowShared(247) && !net::ThrowShared(226) && !net::ThrowShared(213) && !net::ThrowRod(192));
+    CHECK(net::ThrowWaits(62) && net::ThrowWaits(86) && net::ThrowWaits(93) && !net::ThrowWaits(80) && !net::ThrowWaits(96));
+}
+
 void TestPicks() {
     constexpr std::uint64_t one = 0x0010010100000028, two = 0x0020010100000028, order = 0x0000010100000028, other = 0x0010010100000014;
     const std::vector<net::Pick> list = {{one, false}, {other, true}};
@@ -2733,14 +2951,25 @@ void TestStructures() {
 
 void TestMaterials() {
     net::Structure s;
-    s.kind = net::kBridge, s.id = 0x2B30, s.pos[0] = 5, s.owner = "Sam", s.materials = {0, 10, 20, 0, 0, 300};
+    s.kind = net::kBridge, s.id = 0x2B30, s.pos[0] = 5, s.owner = "Sam", s.materials = {0, 10, 20, 0, 0, 300}, s.area = 200;
     const std::vector<net::WorldEvent> all = net::ToEvents(s);
     CHECK(all.size() == 3);
     net::StructureInbox inbox;
     bool removed = false, bad = false;
     CHECK(!inbox.Add(all[2], &removed, &bad) && !inbox.Add(all[0], &removed, &bad) && !bad);  // not before its materials are in
     const auto whole = inbox.Add(all[1], &removed, &bad);
-    CHECK(whole && whole->materials == s.materials && whole->owner == "Sam");
+    CHECK(whole && whole->materials == s.materials && whole->owner == "Sam" && whole->area == 200);
+    {  // its continent, in the host's file too; a line of an older build has none
+        net::Structure f, rope = s;
+        std::string who;
+        const std::string line = net::StructureLine(s, "Two Words");
+        CHECK(net::ParseStructureLine(line, &f, &who) && f.area == 200 && who == "Two Words");
+        std::string old = line;
+        old.erase(old.find('@'), 4);
+        CHECK(net::ParseStructureLine(old, &f, &who) && f.area == net::kAreaUnknown && who == "Two Words");
+        rope.kind = net::kRope, rope.state = {}, rope.points = {{{5, 0, 0}, 0}, {{6, 0, 0}, 300}};
+        CHECK(net::ParseStructureLine(net::StructureLine(rope, "x"), &f, &who) && f.area == 200 && f.points.size() == 2);
+    }
     net::WorldEvent wrong = all[2];
     const std::int32_t minus = -1;
     std::memcpy(wrong.state.data(), &minus, 4);
@@ -3007,6 +3236,9 @@ void TestOrderStartup() {
     CHECK(AfterHostDone(0x14, 2, 0) == HostDone::finish && AfterHostDone(0x14, 0, 0) == HostDone::wait);
     CHECK(AfterHostDone(0x14, 1, 1) == HostDone::wait && AfterHostDone(0x14, 1, -1) == HostDone::wait);
     CHECK(AfterHostDone(0xA, 2, 0) == HostDone::drop);
+    // New, offered; finished before, taken, in progress (flags of the log 2026-12-26).
+    CHECK(FollowsStart(0xA, 0) && FollowsStart(0xA, 4));
+    CHECK(!FollowsStart(0xA, 0x8000006) && !FollowsStart(0xA, 0x40004) && !FollowsStart(0x14, 0x8040104));
     CHECK(!MayStartNext(true, 999999, false) && !MayStartNext(false, 4000, false) && MayStartNext(false, 5000, false));
     CHECK(!MayStartNext(false, 53000, true) && MayStartNext(false, 60000, true));  // gaps of up to 53 s between scenes
     // A story order's finish waits for every other player, at most 20 s; one who left does not count.
@@ -3136,41 +3368,75 @@ void TestHipScale() {
     game::FitToBones(fitted.data(), narrow.data(), 80, 1.f);
     CHECK(fitted[20 * 12 + 4] == 0.155f && game::WidthScale(narrow.data(), fitted.data(), parents.data(), 80) == 1.f);
     CHECK(game::WidthScale(none.data(), wide.data(), parents.data(), 80) == 1.f);
-    // Hands that meet on you meet on a narrower body with shorter arms too, and point the same way; hands far apart are left alone.
+    // Arms and legs of other lengths: feet where yours are, hands by the body or at your very places, and nothing twice.
     {
         std::vector<std::int16_t> up(80, 1);
         up[0] = -1, up[1] = 0, up[2] = 1;
-        for (const auto& arm : game::kArms) up[arm[0]] = 2, up[arm[1]] = std::int16_t(arm[0]), up[arm[2]] = std::int16_t(arm[1]);
-        std::vector<float> big(80 * 12, 0.f);
-        for (int k = 0; k < 80; ++k) big[k * 12 + 3] = 1.f;
-        big[2 * 12 + 6] = 0.5f;
-        auto small = big;
-        for (int a = 0; a < 2; ++a) {
-            const float side = a ? -1.f : 1.f;
-            const auto& arm = game::kArms[a];
-            big[arm[0] * 12 + 4] = 0.20f * side, small[arm[0] * 12 + 4] = 0.14f * side;     // shoulders
-            big[arm[1] * 12 + 5] = 0.30f, small[arm[1] * 12 + 5] = 0.27f;                   // upper arms forward
-            big[arm[2] * 12 + 5] = 0.28f, small[arm[2] * 12 + 5] = 0.25f;                   // forearms
-            const float half = side * 0.6f;  // the elbow turned in, by 1.2 rad about z
-            big[arm[1] * 12 + 2] = std::sin(half / 2), big[arm[1] * 12 + 3] = std::cos(half / 2);
-        }
-        const float yours = game::WristGap(big.data(), big.data(), up.data(), 80);
-        const auto pose = big;
-        float was = 0;
-        CHECK(yours < 0.25f && close(game::KeepHands(big.data(), small.data(), up.data(), 80, &was), yours));
-        CHECK(std::fabs(was - yours) > 0.03f && std::fabs(game::WristGap(big.data(), small.data(), up.data(), 80) - yours) < 0.002f);
-        game::Posed before, after;
-        game::PoseBones(pose.data(), small.data(), small.data(), up.data(), 80, before);
-        game::PoseBones(big.data(), small.data(), small.data(), up.data(), 80, after);
-        for (int i = 0; i < 4; ++i) CHECK(std::fabs(before.rot[9][i] - after.rot[9][i]) < 0.001f);
-        game::FitToBones(big.data(), small.data(), 80, 1.f);  // run twice on one pose: the same
-        const auto once_more = big;
-        game::KeepHands(big.data(), small.data(), up.data(), 80, &was);
-        for (std::size_t k = 0; k < big.size(); ++k) CHECK(std::fabs(big[k] - once_more[k]) < 0.001f);
-        auto wide_arms = pose;
-        for (const auto& arm : game::kArms) wide_arms[arm[1] * 12 + 2] = 0, wide_arms[arm[1] * 12 + 3] = 1, wide_arms[arm[0] * 12 + 4] *= 2;
-        const auto same = wide_arms;
-        CHECK(game::KeepHands(wide_arms.data(), small.data(), up.data(), 80, &was) == 0 && wide_arms == same);
+        for (int i = 0; i < 2; ++i)
+            for (int k = 1; k < 3; ++k) {
+                up[game::kArms[i][0]] = 2, up[game::kArms[i][k]] = std::int16_t(game::kArms[i][k - 1]);
+                up[game::kLegs[i][k]] = std::int16_t(game::kLegs[i][k - 1]);
+            }
+        const auto body = [](float legs, float arms, float shoulder, float hips) {
+            std::vector<float> j(80 * 12, 0.f);
+            for (int k = 0; k < 80; ++k) j[k * 12 + 3] = 1.f;
+            j[12 + 6] = hips, j[2 * 12 + 6] = 0.45f;
+            for (int i = 0; i < 2; ++i) {
+                const float side = i ? -1.f : 1.f;
+                const auto &arm = game::kArms[i], &leg = game::kLegs[i];
+                j[arm[0] * 12 + 4] = shoulder * side, j[arm[1] * 12 + 5] = 0.28f * arms, j[arm[2] * 12 + 5] = 0.25f * arms;
+                j[leg[0] * 12 + 4] = 0.1f * side, j[leg[0] * 12 + 6] = -0.08f;
+                j[leg[1] * 12 + 6] = -0.42f * legs, j[leg[2] * 12 + 6] = -0.42f * legs;
+            }
+            return j;
+        };
+        const auto sam_rest = body(1, 1, 0.2f, 1.f), small = body(0.9f, 0.93f, 0.15f, 0.916f), tall = body(1.06f, 1.05f, 0.22f, 1.0504f);
+        const auto turn = [](std::vector<float>& j, int k, int axis, float rad) { j[k * 12 + axis] = std::sin(rad / 2), j[k * 12 + 3] = std::cos(rad / 2); };
+        const auto far_off = [](const float* a, const float* b) { return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); };
+        for (const auto& own : {small, tall})
+            for (int step = 0; step <= 20; ++step) {
+                const float bend = step * 5 / 57.29578f;  // standing to sitting, the knees by up to 100 degrees
+                for (const float raise : {-1.4f, -0.3f, 0.2f, 1.2f}) {  // the arms hanging, in front, over the head
+                    auto moved = sam_rest;
+                    moved[12 + 4] = 0.02f, moved[12 + 6] = 0.16f + 0.84f * std::cos(bend / 2);
+                    for (int i = 0; i < 2; ++i) {
+                        turn(moved, game::kLegs[i][0], 0, bend / 2), turn(moved, game::kLegs[i][1], 0, -bend), turn(moved, game::kLegs[i][2], 0, bend / 2);
+                        turn(moved, game::kArms[i][0], 0, raise), turn(moved, game::kArms[i][1], 2, i ? -0.3f : 0.3f);
+                    }
+                    game::Posed his, it;
+                    game::PoseBones(moved.data(), moved.data(), moved.data(), up.data(), 80, his);
+                    auto pose = moved;
+                    CHECK(game::FitLimbs(pose.data(), own.data(), sam_rest.data(), up.data(), 80).done);
+                    game::FitToBones(pose.data(), own.data(), 80, 1.f);
+                    game::PoseBones(pose.data(), pose.data(), pose.data(), up.data(), 80, it);
+                    for (const float f : pose) CHECK(std::isfinite(f));
+                    for (const auto& l : game::kLegs) {
+                        CHECK(far_off(his.pos[l[2]], it.pos[l[2]]) < 0.005f);
+                        for (int k = 0; k < 4; ++k) CHECK(std::fabs(his.rot[l[2]][k] - it.rot[l[2]][k]) < 0.002f);
+                    }
+                    if (step <= 2) CHECK(std::fabs(it.pos[1][2] / his.pos[1][2] - own[12 + 6]) < 0.01f);  // as high as at rest
+                    if (step == 20) CHECK(std::fabs(it.pos[1][2] - his.pos[1][2]) < 0.03f);                             // sitting: at yours
+                    for (const auto& l : game::kArms) {
+                        const float d = far_off(his.pos[l[2]], it.pos[l[2]]);
+                        if (raise == 1.2f || (step == 20 && raise > 0)) CHECK(d < 0.005f || far_off(his.pos[l[2]], it.pos[l[0]]) > 0.5f * (own[l[1] * 12 + 5] + own[l[2] * 12 + 5]));
+                    }
+                    const auto once_more = pose;
+                    CHECK(game::FitLimbs(pose.data(), own.data(), sam_rest.data(), up.data(), 80).done && pose == once_more);
+                }
+            }
+        auto mine = sam_rest;
+        CHECK(game::FitLimbs(mine.data(), sam_rest.data(), nullptr, up.data(), 80).done && mine == sam_rest);  // your own body
+        CHECK(!game::FitLimbs(mine.data(), small.data(), nullptr, up.data(), 79).done && mine == sam_rest);    // another rig
+        auto no_legs = small;
+        for (const int k : {64, 65}) no_legs[k * 12 + 6] = 0;
+        CHECK(!game::FitLimbs(mine.data(), no_legs.data(), nullptr, up.data(), 80).done && mine == sam_rest);
+        // Hands that meet on you meet on a narrower body with shorter arms too.
+        auto rub = sam_rest;
+        for (int i = 0; i < 2; ++i) turn(rub, game::kArms[i][1], 2, i ? -0.75f : 0.75f);
+        const float yours = game::WristGap(rub.data(), rub.data(), up.data(), 80);
+        const game::Fitted did = game::FitLimbs(rub.data(), small.data(), sam_rest.data(), up.data(), 80);
+        CHECK(yours < 0.25f && close(did.apart, yours) && std::fabs(did.gap - yours) > 0.03f);
+        CHECK(std::fabs(game::WristGap(rub.data(), small.data(), up.data(), 80) - yours) < 0.003f);
     }
     // A pull that swings 2 cm three times a second (running) stays nearly still on the item, and still gets where it should.
     float pull = 0.03f, low = 1, high = 0;
@@ -3505,6 +3771,119 @@ void TestMarkers() {
     CHECK(net::EncodeMarkers(many).size() == net::kMarkersHeader + net::kMarkersMax * net::kMarkerSize);
 }
 
+// The others on the map (map_rules.hpp; the game's own values from docs/re/map-markers.md).
+std::uint64_t g_asked[3];
+void* GameFind(void* m, std::uint8_t kind, std::uint64_t id) {
+    g_asked[0] = reinterpret_cast<std::uint64_t>(m), g_asked[1] = kind, g_asked[2] = id;
+    return reinterpret_cast<void*>(1);
+}
+void* OurFind(void* m, std::uint8_t kind, std::uint64_t id) { return GameFind(m, kind, id), reinterpret_cast<void*>(2); }
+
+void TestMapRules() {
+    using namespace map_rules;
+    std::vector<std::uint8_t> pool(kSlots * kSlotSize);
+    const auto put = [&](std::size_t at, std::uint8_t set, std::uint8_t point, std::uint8_t kind, float x, float y, std::uint16_t area = 0xFFFF) {
+        std::uint8_t* m = pool.data() + at * kSlotSize;
+        const float pos[3] = {x, y, 10};
+        std::memcpy(m + 0x10, pos, 12);
+        std::memcpy(m + 0x2A, &area, 2);
+        m[0x30] = 1, m[0x60] = set, m[0x61] = point, m[0x62] = kind;
+        return m;
+    };
+    CHECK(Own(pool.data(), 100).empty());
+    put(21, 1, 1, 2, 30, 0, 100);
+    put(20, 1, 0, 1, 20, 0);
+    put(0, 0, 0, 1, 5, 5);
+    put(40, 2, 0, 1, 1, 1, 200);         // on the other continent
+    put(41, 2, 1, 1, 1, 1)[0x41] = 1;    // its height is not known yet
+    put(60, 5, 0, 1, 1, 1);
+    put(61, 3, 20, 1, 1, 1);
+    put(62, 3, 0, 1, std::numeric_limits<float>::quiet_NaN(), 1);
+    put(63, 3, 0, 1, 1, 2e5f);
+    put(64, 3, 0, 1, 1, 1)[0x30] = 0;    // cleared
+    const auto own = Own(pool.data(), 100);
+    CHECK(own.size() == 3 && own[0].set == 0 && own[1].point == 0 && own[2].point == 1 && own[2].kind == 2);
+    CHECK(Own(pool.data(), 200).size() == 3);  // the set without an area is where you are
+    std::fill(pool.begin(), pool.end(), std::uint8_t{0});
+    for (std::uint8_t s = 0; s < 4; ++s)
+        for (std::uint8_t i = 0; i < 20; ++i) put(s * 20 + i, s, i, 1, i * 5.0f, s * 9.0f);
+    put(80, 4, 0, 1, 700, 700);
+    CHECK(Own(pool.data(), 100).size() == 81 && Own(pool.data(), 100)[0].set == 4);  // 40 are sent: the single one is among them
+
+    Place at;
+    net::Pose pose;
+    See(at, pose, false);
+    CHECK(!at.known);  // loading
+    pose.flags = net::Pose::kHasEntity | net::Pose::kInCutscene, pose.pos[0] = 900;
+    See(at, pose, false);
+    CHECK(!at.known);  // first seen in a scene: nobody knows where
+    pose.flags = net::Pose::kHasEntity, pose.pos[0] = 5;
+    See(at, pose, true);
+    CHECK(!at.known);
+    See(at, pose, false);
+    CHECK(at.known && at.pos[0] == 5);
+    pose.pos[0] = 900;
+    See(at, pose, true);
+    pose.flags |= net::Pose::kInCutscene;
+    See(at, pose, false);
+    CHECK(at.known && at.pos[0] == 5);  // the last place stays
+    pose.flags = net::Pose::kElsewhere;
+    See(at, pose, false);
+    CHECK(!at.known);
+
+    for (int mode : {0, 2, 10, 16, 24, 25, 32}) CHECK(!ModeHasIcons(static_cast<std::uint8_t>(mode), ~0u));
+    for (int mode : {1, 3, 4, 6, 14, 33, 64, 72, 255}) CHECK(ModeHasIcons(static_cast<std::uint8_t>(mode), 0));
+    for (int mode : {7, 9}) CHECK(!ModeHasIcons(static_cast<std::uint8_t>(mode), 0) && ModeHasIcons(static_cast<std::uint8_t>(mode), 0x20));
+
+    const std::uint64_t id = PinId(3, 4, 10, 19);
+    CHECK(IsPin(id) && !IsPlayer(id) && PictureOf(id) == 54 && PictureOf(PinId(1, 2, 0, 7)) == 22);
+    CHECK(IsPlayer(PlayerId(2)) && !IsPin(PlayerId(2)) && !IsPin(12345) && !IsPlayer(12345));
+    CHECK(PinId(1, 0, 1, 0) != PinId(1, 0, 2, 0) && PinId(1, 0, 1, 0) != PinId(2, 0, 1, 0) && PictureOf(~0ull) < kPictures);
+    CHECK(Title("Ann", 0, 0) == "Ann - A" && Title("Ann", 4, 10) == "Ann - E10");
+
+    static void* original = reinterpret_cast<void*>(&GameFind);
+    const auto code = Gate(&original, reinterpret_cast<const void*>(&OurFind));
+    void* run = VirtualAlloc(nullptr, code.size(), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    CHECK(run != nullptr);
+    if (run) {
+        std::memcpy(run, code.data(), code.size());
+        const auto ask = [&](std::uint8_t kind, std::uint64_t who) {
+            const auto r = reinterpret_cast<std::uint64_t>(reinterpret_cast<void* (*)(void*, std::uint8_t, std::uint64_t)>(run)(reinterpret_cast<void*>(7), kind, who));
+            CHECK(g_asked[0] == 7 && g_asked[1] == kind && g_asked[2] == who);
+            return r;
+        };
+        CHECK(ask(3, id) == 2 && ask(4, id) == 1 && ask(3, 12) == 1 && ask(3, PlayerId(3)) == 1 && ask(3, id | 1ull << 63) == 1 && ask(0, 0) == 1);
+        VirtualFree(run, 0, MEM_RELEASE);
+    }
+
+    const auto point = [](std::uint8_t set, std::uint8_t n, std::uint8_t kind, float x, float y) {
+        MarkerPoint p;
+        p.set = set, p.point = n, p.kind = kind, p.pos[0] = x, p.pos[1] = y;
+        return p;
+    };
+    const std::vector<MarkerPoint> hers = {point(0, 0, 1, 1, 1), point(1, 0, 1, 10, 0), point(1, 1, 0, 20, 0), point(1, 2, 2, 30, 0)};
+    Choice c = Choose({{2, hers}}, {});
+    CHECK(c.pins.size() == 3 && c.lines.size() == 1 && c.lines[0].size() == 3);  // the bend has no icon
+    CHECK(c.pins[0].at.set == 0 && c.pins[0].number == 0 && c.pins[2].id() == PinId(2, 1, 2, 2));
+    // What an older build left among your own is not shown twice, whichever set it is in; nor what two others both have.
+    std::vector<MarkerPoint> left = {point(4, 0, 1, 1, 1.2f)};
+    CHECK(Choose({{2, hers}}, left).pins.size() == 2 && Choose({{2, hers}, {3, hers}}, {}).pins.size() == 3);
+    left[0].pos[0] = 6;
+    CHECK(Choose({{2, hers}}, left).pins.size() == 3 && Choose({}, left).pins.empty());
+
+    std::vector<Theirs> all;
+    for (int p = 1; p < 4; ++p) {
+        all.push_back({p, {}});
+        for (std::uint8_t i = 0; i < (p == 3 ? 1 : 40); ++i)
+            all.back().points.push_back(point(i / 20, i % 20, static_cast<std::uint8_t>(i % 10 + 1), p * 1000.0f + i * 10, i / 20 * 5.0f));
+    }
+    c = Choose(all, {});
+    CHECK(c.pins.size() == kMostPins && c.pins[0].player == 3 && c.pins[0].number == 0 && c.pins[1].player == 1 && c.pins[2].player == 2);
+    const double here[3] = {2000, 0, 0};
+    const auto hud = ForHud(Choose(all, {}, 1000).pins, here);
+    CHECK(hud.size() == kMostInHud && hud[0].player == 3 && hud[1].player == 2 && hud[1].at.pos[0] == 2000);
+}
+
 void TestPersistenceGuards() {
     CHECK(saves::ProfilePath("user:profile.dat"));
     CHECK(saves::ProfilePath("user:slot\\profile.dat"));
@@ -3534,7 +3913,24 @@ void TestPersistenceGuards() {
     fs::create_directory(root / "two/broken.dat");
     CHECK(!saves::CopyAccounts(root, backups / "failed"));
     CHECK(!fs::exists(backups / "failed"));
+    fs::remove(root / "two/broken.dat");
+    // The same saves are not copied again; a changed or new one is. The options file does not count.
+    CHECK(!saves::SavesUnchanged(root, backups / "complete"));
+    CHECK(saves::CopyAccounts(root, backups / "second") == 3 && saves::SavesUnchanged(root, backups / "second"));
+    std::ofstream(root / "one/profile.dat") << "options";
+    CHECK(saves::SavesUnchanged(root, backups / "second"));
+    std::ofstream(root / "two/new.dat") << "new";
+    CHECK(!saves::SavesUnchanged(root, backups / "second") && !saves::SavesUnchanged(root, backups / "none"));
     fs::remove_all(root);
+    // Ten starts in one evening push out neither the days before nor the very first.
+    std::vector<std::wstring> stamps;
+    for (int d = 1; d <= 9; ++d) stamps.push_back(L"2026-12-0" + std::to_wstring(d) + L" 20-00-00");
+    for (int m = 0; m < 10; ++m) stamps.push_back(L"2026-12-10 21-0" + std::to_wstring(m) + L"-00");
+    auto gone = saves::OldBackups(stamps);
+    std::sort(gone.begin(), gone.end());
+    CHECK(gone.size() == 7 && gone[0] == L"2026-12-02 20-00-00" && gone[1] == L"2026-12-03 20-00-00");
+    CHECK(gone[2] == L"2026-12-10 21-00-00" && gone[6] == L"2026-12-10 21-04-00");
+    CHECK(saves::OldBackups({}).empty() && saves::OldBackups({L"2026-12-10 21-00-00"}).empty());
 
     CHECK(posts::MayRemoveMirror(true, true, 1, false));
     CHECK(!posts::MayRemoveMirror(false, true, 1, false));
@@ -3587,6 +3983,7 @@ void TestPersistenceGuards() {
     CHECK(!posts::StockLink(0x0010000100000014ull));      // story cargo stays
     CHECK(!posts::StockLink(0x0010000310000004ull));      // another kind of order with a per-save number stays
     CHECK(!posts::StockLink(0x0010000700000004ull));      // not numbered by this save
+    CHECK(posts::OwnLostParcel(0x0010000710000002ull) && !posts::OwnLostParcel(0x000A00101000001Eull) && !posts::OwnLostParcel(0));
     CHECK(posts::PerSaveOrder(0x0010000710000004ull) && !posts::PerSaveOrder(0x0010000100000014ull));
     unsigned long long firstMissing = 0;
     CHECK(!posts::MissingTwice(true, 1000, firstMissing));
@@ -4201,7 +4598,7 @@ void TestConfig() {
     CHECK(t.find("; off | host | guest") != std::string::npos && t.find("role=guest") != std::string::npos);
     t = UpdateConfigText("debug_keys=1\r\nrole = host ; old\r\nrole=guest\r\n# end", u);
     CHECK(t == "debug_keys=1\r\nrole=guest\r\n# end\r\nport=5001\r\nhost_address=100.64.1.2\r\n"
-               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nsuit_colour=0\r\npower_key=F\r\n");
+               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nlisten_together=0\r\nsuit_colour=0\r\npower_key=F\r\n");
     u.suit_colour = 10;  // the Settings tab's suit colour is saved and read back; out of range warns
     CHECK(ParseConfig(UpdateConfigText(kDefaultConfigText, u), &warn).suit_colour == 10);
     warn.clear();
@@ -4636,6 +5033,9 @@ void TestBodies() {
     CHECK(!castload::CastFiles("4EE1C9B80E374DB99D3E08E0508643A9")[0].empty() && castload::CastFiles("00")[0].empty());
     // The Settings list: every look loads from its file, no look is there twice, and a character's looks stand together.
     CHECK(castload::kKept == 47 && !(castload::kKept & castload::kBoots));  // all Sam wears but his boots
+    CHECK(castload::SwitchedPieces(castload::SavedPieces(0)) == 0);
+    CHECK(castload::SwitchedPieces(castload::SavedPieces(castload::kBoots | castload::kHat)) == (castload::kBoots | castload::kHat));
+    CHECK(castload::SwitchedPieces(2) == 0 && castload::SwitchedPieces(31) == 0);  // an older build's numbers
     CHECK(castload::HairPiece("023D096EF3E347FDA46E5E1B97976235") == 1 && castload::HairPiece("F82E61C08D11404A946A9209935237D1") == 28);
     CHECK(!castload::HairPiece("4300EE03119F469EB6ADE646D2F4AF34") && !castload::HairPiece(""));
     for (std::size_t i = 0; i < std::size(castload::kLooks); ++i) {
@@ -5161,6 +5561,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSceneSteps();
     TestScore();
     TestLikes();
+    TestMusic();
     TestMissionLedger();
     TestMissionRecovery();
     TestHeldRecovery();
@@ -5183,6 +5584,7 @@ int wmain(int argc, wchar_t** argv) {
     TestQpid();
     TestPicks();
     TestBoss();
+    TestThrows();
     TestShots();
     TestPersistenceGuards();
     TestGuestCarryTransition();
@@ -5197,6 +5599,7 @@ int wmain(int argc, wchar_t** argv) {
     TestMaterials();
     TestStations();
     TestMarkers();
+    TestMapRules();
     TestWheelGuard();
     TestCoopPlaytime();
     TestPairFocus();

@@ -10,6 +10,7 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/throws.hpp"
 #include "mod/weapons.hpp"
 
 namespace ds2coop::combatprobe {
@@ -72,7 +73,7 @@ void* __fastcall Throw(void* params) {
     e.id = Read<std::uint16_t>(Read<void*>(params, 0), 0x20);
     e.pos = Read<XYZ>(params, 0x30);
     e.vector = Read<Vec>(params, 0x70);
-    e.entity = create(params);
+    e.entity = throws::OnCreate(params, create);  // also sends your throws and keeps the others' copies harmless
     Record(e);
     return e.entity;
 }

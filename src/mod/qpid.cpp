@@ -3,8 +3,11 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <map>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -34,6 +37,9 @@ T Rd(const void* p, std::size_t off) {
 }
 
 bool g_apply = true;
+std::mutex g_opened_lock;
+std::set<std::uint32_t> g_opened;  // connected when the terminal was opened
+bool g_opened_known = false;
 bool g_off = false;  // a game call faulted: off for this run
 std::map<std::uint32_t, net::QpidArea> g_host;  // guest: the host's latest, by id
 std::set<std::uint32_t> g_told;                 // guest: areas whose "not here / not found here" was logged
@@ -55,6 +61,20 @@ void* ById(void* mgr, std::uint32_t id) {
 bool Set(void* fn, std::uint32_t id, std::uint8_t value) {
     __try {
         reinterpret_cast<SetFn>(fn)(id, value);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_off = true;
+        return false;
+    }
+}
+
+// Connects an area as the game's own script does: its state, then the blueprints that come with it.
+bool ConnectArea(std::uint32_t id) {
+    if (!Set(game::Get().qpid_state_by_id, id, 2)) return false;
+    void* unlock = game::Get().qpid_unlock;
+    if (!unlock) return true;
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, std::uint32_t)>(unlock)(nullptr, id);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_off = true;
@@ -120,7 +140,7 @@ void ApplyHost(void* mgr) {
         if (h.state == 2 && state == 0) {
             if (g_told.insert(id).second) LOG("[area] %08X: connected at the host's, not found yet here: left", id);
         } else if (h.state == 2 && state == 1) {
-            const bool ok = Set(game::Get().qpid_state_by_id, id, 2);
+            const bool ok = ConnectArea(id);
             LOG("[area] %08X: connected at the host's: connected here too%s (state now %u)", id, ok ? "" : ": FAULTED, area sync off",
                 Rd<std::uint8_t>(ById(mgr, id), kState));
             ++applied;
@@ -133,7 +153,47 @@ void ApplyHost(void* mgr) {
     }
 }
 
+std::set<std::uint32_t> ConnectedNow() {
+    std::set<std::uint32_t> out;
+    if (void* mgr = !g_off && game::Get().qpid_by_id ? Manager() : nullptr)
+        for (const auto& a : ReadAreas(mgr))
+            if (a.state == 2) out.insert(a.id);
+    return out;
+}
+
 }  // namespace
+
+void TerminalOpened() {
+    auto now = ConnectedNow();
+    std::lock_guard<std::mutex> l(g_opened_lock);
+    g_opened_known = !now.empty(), g_opened = std::move(now);
+}
+
+std::vector<std::uint32_t> ConnectedSince() {
+    std::vector<std::uint32_t> out;
+    const auto now = ConnectedNow();
+    std::lock_guard<std::mutex> l(g_opened_lock);
+    if (!g_opened_known) return out;
+    std::set_difference(now.begin(), now.end(), g_opened.begin(), g_opened.end(), std::back_inserter(out));
+    return out;
+}
+
+bool AnyConnected(const std::vector<std::uint32_t>& areas) {
+    const auto now = ConnectedNow();
+    return std::any_of(areas.begin(), areas.end(), [&](std::uint32_t id) { return now.count(id) != 0; });
+}
+
+void Connect(const std::vector<std::uint32_t>& areas, int player) {
+    void* mgr = g_apply && !g_off && game::Get().qpid_by_id && game::Get().qpid_state_by_id ? Manager() : nullptr;
+    for (const std::uint32_t id : areas) {
+        void* e = mgr ? ById(mgr, id) : nullptr;
+        const int state = e ? Rd<std::uint8_t>(e, kState) : -1;
+        if (state == 2) continue;
+        const bool ok = state == 1 && ConnectArea(id);
+        LOG("[area] %08X: connected by player %d's hand-in: %s", id, player + 1,
+            ok ? "connected here too" : state == 1 ? "FAULTED, area sync off" : !g_apply ? "area_sync=0: left" : state == 0 ? "not found yet here: left" : "not in your world: left");
+    }
+}
 
 void Install(bool apply) {
     g_apply = apply;

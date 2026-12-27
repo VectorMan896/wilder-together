@@ -31,6 +31,7 @@ struct Config {
     bool porter_names = true;    // both: a piece another player put down shows their name on its label (porters.cpp)
     bool block_online = true;    // each game: the game's own online system never signs in (offline.cpp)
     bool welcome = true;         // each game: what is new in a build, once, in the game's dialog (notice.cpp)
+    bool listen_together = false;  // each game: the song another player starts plays here too, and yours there (music.cpp)
     std::uint8_t suit_colour = 0;  // each game: your suit's colour, 0 = by player number, else bodies::SuitColour + 1
     bool ingame_menu = true;     // each game: overlay_key opens the co-op menu drawn inside the game (0: the separate window)
     bool overlay_log = true;     // both: log the swapchain, window input and the game's toasts (in-game overlay stage 0)

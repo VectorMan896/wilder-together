@@ -15,6 +15,7 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/trace.hpp"
 
 namespace ds2coop::game {
 
@@ -195,8 +196,26 @@ void __fastcall LabelPassWithout(void* mgr, float dt) {
         *count = n;
     }
     if (!same || g_unlabelled_logs.fetch_add(1) < 5)
-        LOG("[baggage] label pass: %zu held piece(s) left out of its list (%d records)%s", left_out.size(), n,
+        LOG("[baggage] label pass: %zu held or hidden piece(s) left out of its list (%d records)%s", left_out.size(), n,
             same ? "" : "; WARNING: the list changed during the pass: left as the pass made it");
+}
+
+// The order's own marker (orange or red, not the cargo label): the game adds one per piece to its list each frame, at the
+// record's place. The pieces in g_unmarked are not added; the To-Do is not told anything here (docs/re/cargo-labels.md).
+using OrderMarkerFn = void(__fastcall*)(void*, const void*, const void*, const void*, std::int32_t, std::uint8_t);
+OrderMarkerFn g_order_marker = nullptr;
+SRWLOCK g_unmarked_lock = SRWLOCK_INIT;
+std::vector<std::uint64_t> g_unmarked;  // under g_unmarked_lock
+std::atomic<std::uint64_t> g_unmarked_last{0};
+
+void __fastcall OrderMarkerDetour(void* controller, const void* pos, const void* order, const void* b, std::int32_t index, std::uint8_t kind) {
+    const auto id = Field<std::uint64_t>(b, 0x18);
+    AcquireSRWLockShared(&g_unmarked_lock);
+    const bool skip = std::find(g_unmarked.begin(), g_unmarked.end(), id) != g_unmarked.end();
+    ReleaseSRWLockShared(&g_unmarked_lock);
+    if (!skip) return g_order_marker(controller, pos, order, b, index, kind);
+    if (g_unmarked_last.exchange(id) != id)
+        LOG("[baggage] the order's marker of piece %llX is not shown: another player carries it", static_cast<unsigned long long>(id));
 }
 
 void __fastcall LabelPassDetour(void* mgr, float dt) {
@@ -247,6 +266,52 @@ void __fastcall CarrierRecordsFlaggedDetour(void* carrier, void* list) {
     const std::int32_t before = list ? Field<std::int32_t>(list, 0x12000) : 0;
     g_carrier_records_flagged(carrier, list);
     DropDeflessBlocks(list, before);
+}
+
+// The cargo menu's commit of one slot 0x1196410 (real, copy): each record of the menu's copy is written back to the real one, and
+// where the real one has a +0xD0 block the copy's is read unchecked (0x119654A). DropDeflessBlocks had taken the copy's block
+// (made while the def was missing) and the real one kept its own: the host's crash at a terminal, 2026-12-27 01:25:12. For the
+// commit such a copy borrows the real one's block, so the block is written onto itself.
+using SlotSyncFn = std::uint64_t(__fastcall*)(void* real, void* copy, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+SlotSyncFn g_slot_sync = nullptr;
+std::atomic<int> g_borrow_logs{0};
+
+void* RealRecord(std::uint64_t id) {  // as the game's 0x11D6D10
+    void* mgr = nullptr;
+    ReadMemory(Get().baggage_manager, &mgr, 8);
+    char* pool = Field<char*>(mgr, 0x38);
+    const std::uint64_t index = (id >> 41) & 0x7FFF;
+    if (!pool || id == ~0ull || index >= static_cast<std::uint64_t>(std::max(0, Field<std::int32_t>(mgr, 0x30)))) return nullptr;
+    char* b = pool + index * 0x160;
+    const auto state = Field<std::uint8_t>(b, 0x83);
+    return state != 0 && state != 3 && Field<std::uint64_t>(b, 0x18) == id ? b : nullptr;
+}
+
+std::uint64_t __fastcall SlotSyncDetour(void* real, void* copy, std::uint64_t c, std::uint64_t d, std::uint64_t e, std::uint64_t f) {
+    std::vector<void*> borrowed;
+    const auto stacks = Field<std::int32_t>(copy, 0x10);
+    void* const* stack = Field<void* const*>(copy, 0x18);
+    for (std::int32_t i = 0; stack && i < stacks && i < 0x400; ++i) {
+        const auto n = Field<std::int32_t>(stack[i], 0x108);
+        void* const* records = Field<void* const*>(stack[i], 0x110);
+        for (std::int32_t k = 0; records && k < n && k < 0x2400; ++k) {
+            void* b = records[k];
+            if (!b || Field<void*>(b, 0xD0)) continue;
+            const auto id = Field<std::uint64_t>(b, 0x18);
+            void* block = Field<void*>(RealRecord(id), 0xD0);
+            if (!block) continue;
+            *reinterpret_cast<void**>(static_cast<char*>(b) + 0xD0) = block;
+            borrowed.push_back(b);
+            if (g_borrow_logs.fetch_add(1) < 20)
+                LOG("[baggage] the cargo menu's copy %p of piece %llX had lost its block: the piece keeps its own", b,
+                    static_cast<unsigned long long>(id));
+        }
+    }
+    const int number = trace::NoteSlotSync(real, copy);
+    const std::uint64_t r = g_slot_sync(real, copy, c, d, e, f);
+    trace::NoteSlotSyncDone(number);
+    for (void* b : borrowed) *reinterpret_cast<void**>(static_cast<char*>(b) + 0xD0) = nullptr;  // not the copy's to free
+    return r;
 }
 
 // The world's spatial index insert 0x11CD730 (mgr+0x242D0). When a carrier goes away its slot drop 0x11873B0 puts each
@@ -390,6 +455,9 @@ bool InstallBaggageGuard() {
     if (!(Get().baggage_label_pass &&
           hooks::Create("baggage_label_pass", Get().baggage_label_pass, &LabelPassDetour, &g_label_pass)))
         LOG("[baggage] the cargo labels' pass could not be guarded: a record with a block but no def can crash it");
+    if (!(Get().order_piece_marker &&
+          hooks::Create("order_piece_marker", Get().order_piece_marker, &OrderMarkerDetour, &g_order_marker)))
+        LOG("[baggage] the orders' piece markers could not be hooked: one follows the player who carries your order's cargo");
     if (!(Get().carrier_records &&
           hooks::Create("carrier_records", Get().carrier_records, &CarrierRecordsDetour, &g_carrier_records)))
         LOG("[baggage] the carrier record lists could not be guarded: a record with a block but no def can crash the "
@@ -397,6 +465,8 @@ bool InstallBaggageGuard() {
     if (!(Get().carrier_records_flagged && hooks::Create("carrier_records_flagged", Get().carrier_records_flagged,
                                                          &CarrierRecordsFlaggedDetour, &g_carrier_records_flagged)))
         LOG("[baggage] the flagged carrier record lists could not be guarded");
+    if (!(Get().slot_sync && hooks::Create("slot_sync", Get().slot_sync, &SlotSyncDetour, &g_slot_sync)))
+        LOG("[baggage] the cargo menu's commit could not be guarded: a copy without its block can crash it");
     return ok;
 }
 
@@ -519,6 +589,12 @@ void SetUnlabelled(std::vector<const void*> records) {
     AcquireSRWLockExclusive(&g_unlabelled_lock);
     g_unlabelled.swap(records);
     ReleaseSRWLockExclusive(&g_unlabelled_lock);
+}
+
+void SetUnmarked(std::vector<std::uint64_t> ids) {
+    AcquireSRWLockExclusive(&g_unmarked_lock);
+    g_unmarked.swap(ids);
+    ReleaseSRWLockExclusive(&g_unmarked_lock);
 }
 
 unsigned LabelListsHolding(const void* mgr, const void* b) {

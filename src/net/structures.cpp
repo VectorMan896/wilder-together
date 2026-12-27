@@ -303,6 +303,7 @@ std::vector<WorldEvent> ToEvents(const Structure& s) {
     info.flag = 3;
     const std::string name = SanitizeName(s.owner);  // at most kNameMax bytes
     info.guid[11] = static_cast<std::uint8_t>(name.size());
+    if (s.area != kAreaUnknown) std::memcpy(info.guid.data() + 12, &s.area, 2);
     std::uint8_t b[kInfoName] = {};
     std::memcpy(b, name.data(), name.size());
     std::memcpy(info.state.data(), b, 24);
@@ -368,6 +369,8 @@ std::optional<Structure> StructureInbox::Add(const WorldEvent& e, bool* removed,
     s.points_flag = e.guid[3];
     const WorldEvent& info = *it->info;
     s.wear = info.rot[0];
+    std::memcpy(&s.area, info.guid.data() + 12, 2);
+    if (!s.area) s.area = kAreaUnknown;
     if (!(info.rot[4] >= 0 && info.rot[4] < 1048576.f && info.rot[5] >= 0 && info.rot[5] < 1024.f)) {
         parts_.erase(it);
         return *bad = true, std::nullopt;
@@ -411,7 +414,7 @@ bool FromEvent(const WorldEvent& e, Structure* out, bool* removed) {
     return true;
 }
 
-// "<kind> <level> <id> <x> <y> <z> <9 rotation> <48 hex state>[:<points flag>;x,y,z,type;...] <owner name, to the end>"
+// "<kind> <level> <id> <x> <y> <z> <9 rotation> <48 hex state>[@<area>][:<points flag>;x,y,z,type;...] <owner name, to the end>"
 std::string StructureLine(const Structure& s, const std::string& owner) {
     char b[64];
     std::snprintf(b, sizeof(b), "%u %u %08X", s.kind, s.level, s.id);
@@ -420,6 +423,7 @@ std::string StructureLine(const Structure& s, const std::string& owner) {
     for (float v : s.rot) std::snprintf(b, sizeof(b), " %.9g", v), line += b;
     line += ' ';
     for (std::uint8_t v : s.state) std::snprintf(b, sizeof(b), "%02X", v), line += b;
+    if (s.area != kAreaUnknown) line += '@' + std::to_string(s.area);
     if (!s.points.empty()) {
         line += ':' + std::to_string(s.points_flag);
         for (const RopePoint& p : s.points)
@@ -452,6 +456,10 @@ bool ParseStructureLine(const std::string& line, Structure* out, std::string* ow
             p.type = static_cast<std::uint16_t>(type);
             s.points.push_back(p);
         }
+    }
+    if (const std::size_t at = hex.find('@'); at != std::string::npos) {
+        s.area = static_cast<std::uint16_t>(std::atoi(hex.c_str() + at + 1));
+        hex.resize(at);
     }
     if (!in || kind > 255 || level > 255 || hex.size() != s.state.size() * 2) return false;
     for (std::size_t i = 0; i < s.state.size(); ++i) {

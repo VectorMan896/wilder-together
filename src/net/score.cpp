@@ -22,14 +22,15 @@ std::vector<std::uint8_t> EncodeScore(const Score& s) {
     std::memcpy(&m[52], &s.facility, 4);
     std::memcpy(&m[56], &s.points, 4);
     std::memcpy(&m[60], &s.delivered, 2);
-    m[62] = s.carrier;
+    m[62] = s.carrier, m[63] = static_cast<std::uint8_t>(std::min(s.ranks.size(), kMaxRanks));
+    for (std::size_t i = 0; i < m[63]; ++i) std::memcpy(&m[80 + i * 2], s.ranks[i].data(), 2);
     std::memcpy(&m[64], s.numbers.data(), 16);
     if (!rows.empty()) std::memcpy(&m[kScoreHeader], rows.data(), rows.size() * sizeof(ScoreRow));
     return m;
 }
 
 bool DecodeScore(std::span<const std::uint8_t> in, Score* out) {
-    if (in.size() < kScoreHeader || in[0] != kMsgScore || in[1] > kMaxScoreRows ||
+    if (in.size() < kScoreHeader || in[0] != kMsgScore || in[1] > kMaxScoreRows || in[63] > kMaxRanks ||
         in.size() != kScoreHeader + in[1] * sizeof(ScoreRow))
         return false;
     Score s;
@@ -46,6 +47,11 @@ bool DecodeScore(std::span<const std::uint8_t> in, Score* out) {
     if (!std::isfinite(s.points) || s.points < 0 || s.points > 1e6f || s.grade > 15 || s.damage > 100 || s.carrier > 3) return false;
     for (const std::uint32_t l : s.likes)
         if (l > kMaxScoreLikes) return false;
+    s.ranks.resize(in[63]);
+    for (std::size_t i = 0; i < s.ranks.size(); ++i) {
+        std::memcpy(s.ranks[i].data(), &in[80 + i * 2], 2);
+        if (s.ranks[i][1] > 4) return false;
+    }
     s.rows.resize(in[1]);
     if (in[1]) std::memcpy(s.rows.data(), &in[kScoreHeader], in[1] * sizeof(ScoreRow));
     for (const ScoreRow& r : s.rows)
@@ -57,7 +63,7 @@ bool DecodeScore(std::span<const std::uint8_t> in, Score* out) {
 Score RaiseScore(Score* mine, const Score& theirs, bool* page) {
     const auto total = [](const Score& s) { return std::accumulate(s.likes.begin(), s.likes.end(), std::uint64_t{0}); };
     *page = !theirs.rows.empty() && total(theirs) > total(*mine);
-    if (*page) mine->grade = theirs.grade, mine->damage = theirs.damage, mine->numbers = theirs.numbers, mine->rows = theirs.rows;
+    if (*page) mine->grade = theirs.grade, mine->damage = theirs.damage, mine->numbers = theirs.numbers, mine->rows = theirs.rows, mine->ranks = theirs.ranks;
     Score missing;
     for (std::size_t c = 0; c < mine->likes.size(); ++c) {
         const std::uint32_t best = std::max(mine->likes[c], theirs.likes[c]);

@@ -15,6 +15,7 @@
 #include "mod/log.hpp"
 #include "mod/nametag.hpp"
 #include "mod/orderlog.hpp"
+#include "mod/sceneplay.hpp"
 #include "mod/session.hpp"
 
 namespace ds2coop::party {
@@ -112,10 +113,11 @@ std::string SequenceName(char* sequence) {
 
 // Which network and node a cutscene comes from: what playing a terminal's scene for the others would need (#99). A node
 // (resource +0x30, count +0x28) names its sequence at +0x20; the sequence's +0xC2 is 1 for a cutscene.
-void NoteCutscene(char* network, char* sequence) {
+// True for one this player has already watched with the others: skipped.
+bool NoteCutscene(char* network, char* sequence) {
     auto* ref = Read<void*>(sequence, 0x68);
     auto* resource = Read<char*>(Read<void*>(ref, 0), 0x20);
-    if (!resource || Read<std::uint8_t>(resource, 0xC2) != 1) return;
+    if (!resource || Read<std::uint8_t>(resource, 0xC2) != 1) return false;
     auto* from = Read<char*>(network, 0x58);
     auto* nodes = Read<char*>(from, 0x30);
     const int count = Read<int>(from, 0x28);
@@ -124,10 +126,12 @@ void NoteCutscene(char* network, char* sequence) {
         if (Read<char*>(Read<char*>(nodes, i * 8), 0x20) == resource) index = i;
     const auto key = Read<SceneKey>(from, 0x10);
     orderlog::NoteCutscene(key, index, network);
+    const bool again = sceneplay::TakeWatched(key, index);
     static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) >= 300) return;
-    LOG("[scene] cutscene %s starts: network %02X%02X%02X%02X, node %d of %d", SequenceName(sequence).c_str(), key[0], key[1],
-        key[2], key[3], index, count);
+    if (logged.fetch_add(1) < 300)
+        LOG("[scene] cutscene %s starts: network %02X%02X%02X%02X, node %d of %d", SequenceName(sequence).c_str(), key[0], key[1],
+            key[2], key[3], index, count);
+    return again;
 }
 
 // Whether the network's next node ([+0x78][0]; the current one is +0x100, one being started +0x108) plays a cutscene. A node instance has its resource
@@ -154,7 +158,12 @@ void __fastcall NetworkUpdateDetour(char* network) {
     auto* const before = *reinterpret_cast<char**>(network + 0x148);
     network_original(network);
     auto* const after = *reinterpret_cast<char**>(network + 0x148);
-    if (after && after != before) NoteCutscene(network, after - 0x20);
+    if (after && after != before && NoteCutscene(network, after - 0x20)) {
+        // The mark the game sets itself (0x48A9E5): the scene's skip point ends it on its first frame, and its network goes on.
+        if (char* scene = Outermost(after - 0x20)) scene[0x59B] = 1;
+        LOG("[scene] %s was already watched with the others: skipped here", SequenceName(after - 0x20).c_str());
+        return;
+    }
     if (!keep.load(std::memory_order_relaxed)) return;
     if (!after || (after == before && node == *reinterpret_cast<void**>(network + 0x108))) return;
     char* scene = Outermost(after - 0x20);
@@ -223,7 +232,8 @@ bool __fastcall Check(void* instance) {
 
 // On Skip the scene's pause menu fades the screen out, asks for the skip when that is done, and leaves the screen
 // black until the scene jumps. A vote holds the skip back, so the voter sat in the dark. While a vote can run the menu
-// gets kind 0: it asks at once, with no fade. Kinds 4 and 5 are the skippable sequences, the only ones Check holds.
+// gets kind 0: it asks at once, with no fade. Kinds 4 and 5 are the skippable sequences; 1 and 2 fade too, and 5 to 7 s
+// of black came with votes in those (2026-12-26 23:12:19) [I].
 using MenuUpdate = void*(__fastcall*)(void*, void*, void*, void*);
 MenuUpdate menu_original;
 void* __fastcall MenuUpdateDetour(void* menu, void* b, void* c, void* d) {
@@ -236,12 +246,12 @@ void* __fastcall MenuUpdateDetour(void* menu, void* b, void* c, void* d) {
     auto* record = voting && session::PartnerConnected()
                        ? reinterpret_cast<char*(__fastcall*)()>(a.scene_pause_record)() : nullptr;
     const char kind = record ? record[0x28] : 0;
-    if (kind != 4 && kind != 5) return menu_original(menu, b, c, d);
+    if (kind != 1 && kind != 2 && kind != 4 && kind != 5) return menu_original(menu, b, c, d);
     auto* request = static_cast<volatile char*>(a.skip_request);
     record[0x28] = 0;
     void* result = menu_original(menu, b, c, d);
     if (!*request) record[0x28] = kind;  // Skip was not chosen in this frame
-    else LOG("[vote] Skip chosen: no fade while the others decide");
+    else LOG("[vote] Skip chosen: no fade while the others decide (menu kind %d)", kind);
     return result;
 }
 
@@ -353,7 +363,10 @@ void Tick(void* entity, const game::GameState& w, const net::Pose& pose, Ms now)
             local = {};
         } else {
             // The scene does not run while its pause menu is open: it has not ended, and the vote stands.
-            if (local.seen && (w.lo & (1ull << 30 | 1ull << 2))) local.seen = now;  // SystemPause, PauseMenu
+            // Nor while another window is in front: the vote was lost, and the skip's black stayed (2026-12-26 23:37:23, 17 s).
+            DWORD front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &front);
+            if (local.seen && ((w.lo & (1ull << 30 | 1ull << 2)) || front != GetCurrentProcessId())) local.seen = now;  // SystemPause, PauseMenu
             if (local.seen && now > local.seen + 750) local = {};
             local.enabled = now;
         }

@@ -17,7 +17,7 @@ Play
 
 Good to know
   - Without a join_code, anyone who can reach the host's port can join: host only for people you trust.
-  - A guest's saves are backed up first: Documents\DEATH STRANDING 2 - ON THE BEACH\ds2coop-backups (the last 5).
+  - Your saves, host or guest, are copied first: Documents\DEATH STRANDING 2 - ON THE BEACH\ds2coop-backups (the newest 5, the last of each of 7 days, and the first).
   - Each run writes a log into ds2coop-logs. The mod sends it nowhere; the launcher's "Send logs" does, when you press it.
   - ds2coop-linktest.exe checks the connection between two PCs without the game.
 

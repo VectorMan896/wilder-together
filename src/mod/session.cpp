@@ -131,6 +131,8 @@ struct Mailbox {
     bool meshes_new = false;
     net::Likes likes;
     bool have_likes = false;
+    net::Music music;
+    bool have_music = false;
     net::Markers markers;
     bool markers_new = false;
     net::OrderCargo order_cargo;
@@ -182,6 +184,13 @@ struct ShotOut {
 std::vector<ShotOut> g_shots_out;                // your bullets still to be (re)sent (under g_pose_mutex)
 std::uint16_t g_shot_id = 0;
 std::vector<PartnerShot> g_partner_shots;        // received, not taken yet (under g_pose_mutex)
+struct ThrowOut {
+    net::Throw t;
+    unsigned left;
+};
+std::vector<ThrowOut> g_throws_out;              // your throws still to be (re)sent (under g_pose_mutex)
+std::uint16_t g_throw_id = 0;
+std::vector<PartnerThrow> g_partner_throws;      // received, not taken yet (under g_pose_mutex)
 // Posts (issue #29), all under g_pose_mutex: the host's outbox per guest slot; the guest's received posts and key list;
 // the guest's ops still to (re)send; the host's received ops per guest slot.
 std::vector<std::vector<std::uint8_t>> g_posts_out[kPlayers];
@@ -219,6 +228,8 @@ net::Boss g_boss_in;
 bool g_boss_in_new = false, g_have_boss_in = false;
 net::Likes g_local_likes;                            // your totals for the others' boards (under g_pose_mutex)
 bool g_have_local_likes = false;
+net::Music g_local_music;                            // yours, for Listen together (the same)
+bool g_have_local_music = false;
 std::vector<std::uint8_t> g_new_likes;               // who you gave a like, not handed to the network thread yet (the same)
 std::vector<PartnerLike> g_my_likes;                 // given to you, not taken yet (the same)
 std::vector<net::Repair> g_new_repairs;              // not handed to the network thread yet (under g_pose_mutex)
@@ -340,6 +351,7 @@ private:
         net::PickupDedup likes;    // likes given (the same rule)
         net::PulseDedup pulses;
         net::PulseDedup shots;  // shot ids (u16, the same window rule)
+        net::PulseDedup throws;  // throw message ids (the same rule)
         net::PulseDedup post_ops;
         net::PulseDedup events;  // world event ids  // a guest's post op ids (u16, the same window rule)
         std::uint64_t pulses_received = 0, pulse_dupes = 0;
@@ -421,6 +433,9 @@ private:
     std::uint32_t like_event_ = 0;
     std::uint32_t likes_seq_ = 0;
     net::Likes likes_sent_;
+    net::Music music_sent_;
+    std::uint32_t music_seq_ = 0;
+    std::uint64_t music_sent_ms_ = 0;
     std::uint64_t likes_sent_ms_ = 0;
     std::uint64_t weather_sent_ms_ = 0;
     std::uint64_t qpid_sent_ms_ = 0, picks_sent_ms_ = 0;
@@ -547,10 +562,10 @@ void Net::OnConnected(const net::LinkEvent& e, std::uint64_t now) {
         LOG("[session] connected to the host (%s), build %s; this game is guest %d (player %d)",
             link_.peer_address().c_str(), e.reason.c_str(), me, me + 1);
         feed::Post("Wilder Together: connected to the host");
-        if (e.reason != g_build) {
+        if (e.reason != lc_.build_id) {
             LOG("[session] note: the host's build differs from this one (%s here); the protocol version is the same (%u)",
-                g_build, net::kProtocolVersion);
-            feed::Post("Wilder Together: the host has another build (%s, here %s)", e.reason.c_str(), g_build);
+                lc_.build_id.c_str(), net::kProtocolVersion);
+            feed::Post("Wilder Together: the host has another build (%s, here %s)", e.reason.c_str(), lc_.build_id.c_str());
         }
         // Saved, after a backup; with the shared floor, the save view leaves the host's pieces out of the save
         // (issue #2: with the defaults, saves used to stay blocked until the game was closed).
@@ -581,11 +596,12 @@ void Net::OnConnected(const net::LinkEvent& e, std::uint64_t now) {
         orderlog::ResendActive();  // the orders the host already has in progress, for a late joiner
         LOG("[session] guest %d connected (%s), build %s; %d guest(s) now", peer, link_.peer_address(peer).c_str(),
             e.reason.c_str(), link_.connected_count());
+        saves::BackupThenSave(true);
         joined_ms_[peer] = now;  // said once their name is in
-        if (e.reason != g_build) {
+        if (e.reason != lc_.build_id) {
             LOG("[session] note: guest %d's build differs from this one (%s here); the protocol version is the same (%u)",
-                peer, g_build, net::kProtocolVersion);
-            feed::Post("Wilder Together: guest %d has another build (%s, here %s)", peer, e.reason.c_str(), g_build);
+                peer, lc_.build_id.c_str(), net::kProtocolVersion);
+            feed::Post("Wilder Together: guest %d has another build (%s, here %s)", peer, e.reason.c_str(), lc_.build_id.c_str());
         }
         SetPresent(peer, false, "reconnected");
         SetPresent(peer, true, "connected");
@@ -872,6 +888,14 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             for (const net::Shot& s : shots)
                 if (r.shots.First(s.id) && g_partner_shots.size() < 256) g_partner_shots.push_back({origin, s});
         }
+    } else if (type == net::kMsgThrow) {
+        net::Throw t;
+        if (!net::DecodeThrow(data, &t)) {
+            Bad("throw", data.size(), origin);
+        } else if (r.throws.First(t.id)) {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (g_partner_throws.size() < 128) g_partner_throws.push_back({origin, t});
+        }
     } else if (type == net::kMsgEvents) {
         std::vector<net::WorldEvent> ev;
         if (!net::DecodeEvents(data, &ev)) {
@@ -967,6 +991,14 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
         } else {
             std::lock_guard<std::mutex> lock(g_pose_mutex);
             if (!m.have_likes || net::PoseNewer(l.seq, m.likes.seq)) m.likes = l, m.have_likes = true;
+        }
+    } else if (type == net::kMsgMusic) {
+        net::Music mu;
+        if (!net::DecodeMusic(data, &mu)) {
+            Bad("music", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> lock(g_pose_mutex);
+            if (!m.have_music || net::PoseNewer(mu.seq, m.music.seq)) m.music = std::move(mu), m.have_music = true;
         }
     } else if (type == net::kMsgLike) {
         std::uint8_t target = 0;
@@ -1074,6 +1106,11 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
                     p.player, Who(origin).c_str());
             }
             p.player = static_cast<std::uint8_t>(origin);
+            {  // on another continent: no body, name, floor or marker of theirs here
+                std::lock_guard<std::mutex> l(g_pose_mutex);
+                if ((p.flags & net::Pose::kHasEntity) && net::OtherMap(p.area, g_local_pose.area))
+                    p.flags = static_cast<std::uint8_t>((p.flags & ~net::Pose::kHasEntity) | net::Pose::kElsewhere);
+            }
             if (r.have_pose && (p.flags & net::Pose::kHasEntity) != (r.pose_flags & net::Pose::kHasEntity))
                 roster_dirty_ = host();  // the roster says who has a character
             r.have_pose = true;
@@ -1394,6 +1431,16 @@ void Net::SendLocal(std::uint64_t now) {
         }
         if (!ev.empty()) link_.Send(net::EncodeEvents(ev));
     }
+    {  // throws (public issue 30): each sent net::kThrowSends times, to every peer (the host relays)
+        std::vector<net::Throw> out;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            for (ThrowOut& o : g_throws_out)
+                if (out.size() < 8) out.push_back(o.t), --o.left;
+            std::erase_if(g_throws_out, [](const ThrowOut& o) { return o.left == 0; });
+        }
+        for (const net::Throw& t : out) link_.Send(net::EncodeThrow(t));
+    }
     {  // posts (issue #29): the host's per guest, the guest's ops
         std::vector<std::vector<std::uint8_t>> out[kPlayers];
         std::vector<net::PostOp> ops;
@@ -1525,6 +1572,10 @@ void Net::SendLocal(std::uint64_t now) {
         if (g_have_local_likes && now - likes_sent_ms_ >= (g_local_likes.SameAs(likes_sent_) ? net::kLikesRepeatMs : net::kLikesMinMs)) {
             likes_sent_ = g_local_likes, likes_sent_.seq = ++likes_seq_, likes_sent_ms_ = now;
             link_.Send(net::EncodeLikes(likes_sent_));
+        }
+        if (g_have_local_music && now - music_sent_ms_ >= (g_local_music.SameAs(music_sent_) ? net::kMusicRepeatMs : net::kMusicMinMs)) {
+            music_sent_ = g_local_music, music_sent_.seq = ++music_seq_, music_sent_ms_ = now;
+            link_.Send(net::EncodeMusic(music_sent_));
         }
     }
     for (OrderOut& o : likes_out_)
@@ -1745,6 +1796,7 @@ void Net::RunLink() {
                 pl.present = pl.you || present_[p];
                 if (!present_[p] || pl.you) continue;
                 pl.has_char = (recv_[p].pose_flags & net::Pose::kHasEntity) != 0;
+                pl.elsewhere = (recv_[p].pose_flags & net::Pose::kElsewhere) != 0;
                 pl.direct = host() || p == 0;
                 if (pl.direct) {
                     pl.address = host() ? link_.peer_address(p) : link_.peer_address();
@@ -2009,6 +2061,7 @@ bool Start(const Config& in, const std::wstring& mod_dir) {
         g_new_scores.clear(), g_partner_scores.clear();
         g_new_repairs.clear(), g_my_repairs.clear();
         g_new_likes.clear(), g_my_likes.clear(), g_have_local_likes = false;
+        g_have_local_music = false;
         g_local_rises.fill(0);
     }
     g_floor_guests = 0;
@@ -2284,6 +2337,22 @@ void TakePartnerShots(std::vector<PartnerShot>* out) {
     g_partner_shots.clear();
 }
 
+void QueueThrow(const net::Throw& t) {
+    if (!g_connected.load()) return;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (!g_throw_id) g_throw_id = static_cast<std::uint16_t>(GetTickCount64() * 2654435761u ^ GetCurrentProcessId()) | 1;
+    if (g_throws_out.size() >= 64) g_throws_out.erase(g_throws_out.begin());
+    net::Throw x = t;
+    x.id = g_throw_id++;
+    g_throws_out.push_back({x, net::kThrowSends});
+}
+
+void TakePartnerThrows(std::vector<PartnerThrow>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    out->insert(out->end(), g_partner_throws.begin(), g_partner_throws.end());
+    g_partner_throws.clear();
+}
+
 void QueueEvent(const net::WorldEvent& e, unsigned sends) {
     if (!g_connected.load()) return;
     std::lock_guard<std::mutex> l(g_pose_mutex);
@@ -2413,6 +2482,18 @@ bool ReadLikes(int player, net::Likes* out) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
     if (g_mail[player].have_likes) *out = g_mail[player].likes;
     return g_mail[player].have_likes;
+}
+
+void PublishMusic(const net::Music& music) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_music = music, g_have_local_music = true;
+}
+
+bool ReadMusic(int player, net::Music* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (g_mail[player].have_music) *out = g_mail[player].music;
+    return g_mail[player].have_music;
 }
 
 void QueueLike(int target) {

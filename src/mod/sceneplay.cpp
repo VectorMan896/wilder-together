@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -14,6 +15,7 @@
 #include "mod/facts.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
+#include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/sceneplay_rules.hpp"
 #include "mod/session.hpp"
@@ -43,7 +45,23 @@ const void* g_node = nullptr;  // joining a cutscene: the node g_scene starts at
 JoinWatch g_join;  // of g_scene, when it was joined
 std::vector<std::pair<Scene, const void*>> g_callers;  // joining: the networks that wait for g_scene, each with its node
 std::vector<net::SceneFact> g_facts;  // joining: what the other player's scenes had set
+int g_joined_node = -1;  // the node g_scene was joined at
+bool g_area = false;  // joining: the other player's hand-in connected an area
+std::atomic<bool> g_level_up{false};  // from the start of such scenes to their end
+std::map<Key, int> g_watched;  // cutscenes joined to their end: g_lock
 bool g_broken = false;  // a start or stop faulted: no more this run
+
+// "Did this terminal connect an area?": the terminal's scenes ask it and go on to the connection scenes (docs/re/area-sync.md).
+// The answer is a flag of the open terminal, set by the hand-in's script: a player who joins has neither.
+using LevelUpFn = std::uint8_t(__fastcall*)();
+LevelUpFn g_level_up_event = nullptr;
+std::uint8_t __fastcall LevelUpDetour() {
+    const std::uint8_t own = g_level_up_event();
+    if (!g_level_up) return own;
+    static std::atomic<int> s_logged{0};
+    if (s_logged.fetch_add(1) < 60) LOG("[scene] a joined scene asks whether an area was connected: yes (this game's own answer: %u)", own);
+    return 1;
+}
 
 // The nodes for the next start of these instances (StartNode). The game starts them from its own queue, a frame or so
 // later, in the order asked for.
@@ -183,7 +201,7 @@ void Start(unsigned long long now) {
         return Say("scene " + Hex(g_scene.key) + ": the start failed in the game. Close it without saving");
     }
     g_watch.Asked(now);
-    if (g_node) g_join.Asked(now);
+    if (g_node) g_join.Asked(now), g_level_up = g_area;
     g_started.insert(g_scene.key);
     Say("scene " + Hex(g_scene.key) + ": asked for");
 }
@@ -199,7 +217,7 @@ void Play(const Key& key, const std::vector<Scene>& all, void* entity, unsigned 
     else if (!no && !s) no = "it is no longer loaded";
     if (no) return Say(name + ": not started, " + no);
     if (g_watch.Busy()) LOG("[play] scene %s is no longer followed", Hex(g_scene.key).c_str());  // many never end
-    g_watch = {}, g_join = {}, g_scene = *s, g_node = nullptr, g_callers.clear(), g_facts.clear();
+    g_watch = {}, g_join = {}, g_scene = *s, g_node = nullptr, g_callers.clear(), g_facts.clear(), g_level_up = false;
     LOG("[play] %s: %.0f m away, %s", name.c_str(), s->distance, s->running ? "runs already" : "not running");
     if (!s->running) return Start(now);
     if (!Call(game::Get().scene_stop, s->instance)) {
@@ -273,11 +291,12 @@ void Join(const Key& key, int node, const net::SceneSteps& steps, const std::vec
         feed::Post("This cutscene cannot play in your game");
         return Say(name + ": not joined, " + no);
     }
-    g_watch = {}, g_join = {}, g_scene = *s, g_node = at, g_callers.clear(), g_facts.clear();
+    g_watch = {}, g_join = {}, g_scene = *s, g_node = at, g_joined_node = node, g_callers.clear(), g_facts.clear();
     LOG("[play] %s: joining, %.0f m away, %s; the game's own check of the node allows it", name.c_str(), s->distance,
         s->running ? "runs already" : "not running");
     FindCallers(steps, all);
     if (!g_callers.empty()) g_facts = steps.facts;
+    g_level_up = false, g_area = !steps.areas.empty();
     bool stopping = false;
     const auto stop = [&](const Scene& o) {
         if (!o.running) return true;
@@ -375,7 +394,13 @@ void FollowJoin(const std::vector<Scene>& all, unsigned long long now) {
             feed::Post("The cutscene did not start in your game");
             break;
         case JoinWatch::Event::stuck: what = "STUCK: the game is in its cutscene state for 15 s with no cutscene playing"; break;
-        case JoinWatch::Event::over: what = g_join.Played() ? "over" : "over, it never played"; break;
+        case JoinWatch::Event::over:
+            what = g_join.Played() ? "over" : "over, it never played";
+            if (g_join.Played()) {
+                std::lock_guard<std::mutex> l(g_lock);
+                g_watched[g_scene.key] = g_joined_node;
+            }
+            break;
     }
     LOG("[scene] joined %s: %s, %.1f s after the start; its network %s, game state %016llX", Hex(g_scene.key).c_str(), what,
         g_join.Ms(now) / 1000.0, !here ? "is gone" : s->running ? "runs" : "does not run", static_cast<unsigned long long>(gs.lo));
@@ -383,10 +408,24 @@ void FollowJoin(const std::vector<Scene>& all, unsigned long long now) {
 
 }  // namespace
 
+void Install() {
+    void* fn = game::Get().qpid_level_up_event;
+    if (!fn || !hooks::Create("qpid_level_up_event", reinterpret_cast<LevelUpFn>(fn), &LevelUpDetour, &g_level_up_event))
+        LOG("[scene] who joins a delivery that connects an area does not see its connection: no hook");
+}
+
 std::string Hex(const Key& key) {
     char hex[33] = {};
     for (int i = 0; i < 16; ++i) std::snprintf(hex + i * 2, 3, "%02X", key[i]);
     return hex;
+}
+
+bool TakeWatched(const Key& key, int node) {
+    std::lock_guard<std::mutex> l(g_lock);
+    const auto it = g_watched.find(key);
+    if (it == g_watched.end() || it->second != node) return false;
+    g_watched.erase(it);
+    return true;
 }
 
 std::vector<Scene> List() {
@@ -501,7 +540,10 @@ void Tick(void* entity, unsigned long long now) {
     if (ask == Ask::stop) Stop(key, all);
     if (g_restart) Restart(all, now);
     if (g_watch.Busy()) Follow(all, now);
-    if (g_join.Busy()) FollowJoin(all, now);
+    if (g_join.Busy()) {
+        FollowJoin(all, now);
+        if (!g_join.Busy()) g_level_up = false;
+    }
     g_playing = g_watch.Running();
     if (!list) return;
     s_list_ms = now;

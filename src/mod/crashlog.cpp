@@ -100,6 +100,8 @@ void WriteDump(EXCEPTION_POINTERS* ep, const wchar_t* kind = L"crash") {
     LOG("[crash] %s %ls", ok ? "dump written:" : "dump FAILED:", path);
 }
 
+void Report(EXCEPTION_POINTERS* ep, const char* what);
+
 LONG CALLBACK Handler(EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* er = ep->ExceptionRecord;
     if (!Fatal(er->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
@@ -110,18 +112,22 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* ep) {
                            reinterpret_cast<LPCWSTR>(ip), &m) &&
         m == g_self)
         return EXCEPTION_CONTINUE_SEARCH;
-    const int n = g_logged.fetch_add(1);
-    if (n >= 20) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_logged.fetch_add(1) < 20) Report(ep, "the game may still catch it");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void Report(EXCEPTION_POINTERS* ep, const char* what) {
+    const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    const auto ip = reinterpret_cast<std::uintptr_t>(er->ExceptionAddress);
     char at[128];
     Where(ip, at, sizeof(at));
     const CONTEXT* c = ep->ContextRecord;
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
-        LOG("[crash] exception %08lX (access violation %s %p) at %s on thread %lu (the game may still catch it)",
+        LOG("[crash] exception %08lX (access violation %s %p) at %s on thread %lu (%s)",
             er->ExceptionCode, er->ExceptionInformation[0] == 1 ? "writing" : er->ExceptionInformation[0] == 8 ? "executing" : "reading",
-            reinterpret_cast<void*>(er->ExceptionInformation[1]), at, GetCurrentThreadId());
+            reinterpret_cast<void*>(er->ExceptionInformation[1]), at, GetCurrentThreadId(), what);
     else
-        LOG("[crash] exception %08lX at %s on thread %lu (the game may still catch it)", er->ExceptionCode, at,
-            GetCurrentThreadId());
+        LOG("[crash] exception %08lX at %s on thread %lu (%s)", er->ExceptionCode, at, GetCurrentThreadId(), what);
     LOG("[crash]   rax %llX rbx %llX rcx %llX rdx %llX rsi %llX rdi %llX rbp %llX rsp %llX", c->Rax, c->Rbx, c->Rcx,
         c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp);
     LOG("[crash]   r8 %llX r9 %llX r10 %llX r11 %llX r12 %llX r13 %llX r14 %llX r15 %llX", c->R8, c->R9, c->R10,
@@ -129,7 +135,15 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* ep) {
     LogStack(c->Rsp, "[crash]  ");
     log::Flush();
     if (!g_dumped.exchange(true)) WriteDump(ep);
-    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// A fault nobody caught, the mod's own too: the game's filter ends the process, and what faults while it shuts down
+// (NVIDIA's frame generation, 2026-12-27) looked like the cause.
+LPTOP_LEVEL_EXCEPTION_FILTER g_game_filter = nullptr;
+LONG WINAPI Unhandled(EXCEPTION_POINTERS* ep) {
+    static std::atomic<bool> s_once{false};
+    if (!s_once.exchange(true)) Report(ep, "NOBODY caught it: this ends the game");
+    return g_game_filter ? g_game_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
 // A thread that stopped: where it is. While it is suspended only lock-free work is done (its context, then a raw copy
@@ -217,6 +231,13 @@ void Install(const std::wstring& dir) {
 }
 
 void NoteFrame() {
+    // Here, not at the start: the game sets its own filter while it starts.
+    static const bool s_filter = [] {
+        g_game_filter = SetUnhandledExceptionFilter(Unhandled);
+        LOG("[crash] faults nobody catches are logged too, the mod's own as well");
+        return true;
+    }();
+    static_cast<void>(s_filter);
     g_frame_ms.store(GetTickCount64(), std::memory_order_relaxed);
     g_frame_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
 }

@@ -32,6 +32,7 @@
 #include "imgui_impl_dx12.h"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/music.hpp"
 #include "mod/likes.hpp"
 #include "mod/nametag.hpp"
 #include "mod/truckseats.hpp"
@@ -533,6 +534,13 @@ void SettingsTab(const overlay::View& v, float wrap) {
         ImGui::PopTextWrapPos();
     }
 
+    ImGui::SeparatorText("Music");
+    bool listen = v.listen;
+    if (ImGui::Checkbox("Listen together", &listen)) overlay::Request(overlay::Action::listen, false, {}, {}, listen);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    ImGui::TextDisabled("The song another player starts plays for you too, and yours for them, if they have this on. Start a song yourself to choose the next one. The volume stays your own.");
+    ImGui::PopTextWrapPos();
+
     ImGui::SeparatorText("What is new");
     bool welcome = v.welcome;
     if (ImGui::Checkbox("Show what is new after an update", &welcome))
@@ -544,11 +552,59 @@ void SettingsTab(const overlay::View& v, float wrap) {
 
 // Debug and testing: saved spots, cutscene characters, powers, god mode. Taken out (the owner, 2026-12-25): the MULE test, playing a
 // scene, what the bodies show, the game's own character switch.
+// Listen together, step 1 (docs/re/music-player.md): the game's music player driven from here, alone.
+void MusicTest(float wrap) {
+    ImGui::SeparatorText("Music (test)");
+    static int s_at = 0;
+    const auto songs = music::Songs();
+    if (songs.empty()) return ImGui::TextDisabled("No songs found yet.");
+    s_at = std::clamp(s_at, 0, static_cast<int>(songs.size()) - 1);
+    const auto label = [](const music::Song& s) { return s.title.empty() ? "song " + std::to_string(s.number) : s.artist.empty() ? s.title : s.title + " - " + s.artist; };
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
+    if (ImGui::BeginCombo("Song", label(songs[s_at]).c_str())) {
+        for (int i = 0; i < static_cast<int>(songs.size()); ++i) {
+            ImGui::PushID(i);
+            if (ImGui::Selectable(label(songs[i]).c_str(), i == s_at)) s_at = i;
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::Button("Play")) music::Request(music::Ask::play, songs[s_at].number);
+    ImGui::SameLine();
+    if (ImGui::Button("Pause")) music::Request(music::Ask::pause);
+    ImGui::SameLine();
+    if (ImGui::Button("Resume")) music::Request(music::Ask::resume);
+    ImGui::SameLine();
+    if (ImGui::Button("Stop")) music::Request(music::Ask::stop);
+    const music::Now now = music::Playing();
+    for (const auto& s : songs) {
+        if (s.number != now.number) continue;
+        ImGui::SameLine();
+        if (ImGui::Button("Go to the middle")) music::Request(music::Ask::seek, s.seconds / 2);
+        static const char* const kStates[] = {"", "Playing", "Paused", "Silenced by the game"};
+        ImGui::Text("%s: %s, %d:%02d of %d:%02d", kStates[static_cast<int>(now.state)], label(s).c_str(), now.seconds / 60, now.seconds % 60, s.seconds / 60, s.seconds % 60);
+    }
+    if (const std::string note = music::Note(); !note.empty()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+        ImGui::TextDisabled("%s", note.c_str());
+        ImGui::PopTextWrapPos();
+    }
+}
+
 void DebugTab(const overlay::View& v, float wrap) {
     if (castload::Wearing()) {  // tools to fit a character: not in the players' edition (the owner, 2026-12-26)
         ImGui::SeparatorText("Character you wear");
         game::GearTuning t = game::GetGearTuning();
         bool changed = false, save = false;
+        static constexpr struct { const char* name; castload::Piece bit; } kPieces[] = {
+            {"Glasses", castload::kGlasses}, {"Hat", castload::kHat}, {"Gloves", castload::kGloves},
+            {"Exoskeleton", castload::kExoskeleton}, {"Rain hood", castload::kHood}, {"Boots", castload::kBoots}};
+        ImGui::TextUnformatted("Sam's gear on it, for the others too. Kept for each look");
+        for (const auto& p : kPieces) {
+            bool on = ((castload::kKept ^ t.switched) & p.bit) != 0;
+            if (&p != kPieces) ImGui::SameLine();
+            if (ImGui::Checkbox(p.name, &on)) t.switched ^= p.bit, changed = save = true;
+        }
         for (int k = 0; k < 2; ++k) {
             ImGui::PushID(k);
             float up = t.head_up[k] * 100.f, back = t.head_back[k] * 100.f;
@@ -590,6 +646,7 @@ void DebugTab(const overlay::View& v, float wrap) {
         if (save) castload::RequestSaveGear();
     }
     (void)v;
+    MusicTest(wrap);
     truckseats::Options();
     ImGui::SeparatorText("Places");
     {
@@ -609,7 +666,7 @@ void DebugTab(const overlay::View& v, float wrap) {
             double xyz[3] = {};
             if (std::sscanf(spots[i].c_str(), "%lf %lf %lf", &xyz[0], &xyz[1], &xyz[2]) != 3) continue;
             ImGui::PushID(static_cast<int>(i));
-            if (ImGui::SmallButton("Go")) teleport::RequestGoTo(xyz[0], xyz[1], xyz[2]);
+            if (ImGui::SmallButton("Go")) teleport::RequestGoTo(xyz[0], xyz[1], xyz[2], teleport::SpotArea(spots[i]));
             ImGui::SameLine();
             ImGui::BeginDisabled(!s_name[0]);
             if (ImGui::SmallButton("Rename")) teleport::RenameSpot(spots[i], s_name), s_name[0] = 0, reread = true;

@@ -41,16 +41,20 @@
 #include "mod/gunbox.hpp"
 #include "mod/handprobe.hpp"
 #include "mod/scenelog.hpp"
+#include "mod/sceneplay.hpp"
 #include "mod/worldlog.hpp"
 #include "mod/shotprobe.hpp"
 #include "mod/shots.hpp"
+#include "mod/throws.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/markers.hpp"
 #include "mod/party.hpp"
 #include "mod/combatprobe.hpp"
 #include "mod/mirror.hpp"
 #include "mod/motion.hpp"
+#include "mod/music.hpp"
 #include "mod/handinprobe.hpp"
 #include "mod/orderlog.hpp"
 #include "mod/score.hpp"
@@ -216,6 +220,7 @@ DWORD WINAPI Init(LPVOID) {
             LOG("[mod] no scan aim: the partner's scans go where your camera looks");
         if (cfg.debug_keys) ds2coop::probe::InstallLoadWatch();
         ds2coop::trace::Install(cfg.trace);
+        ds2coop::sceneplay::Install();                  // the connection scenes for who joins a hand-in
         ds2coop::facts::Install();                      // what a scene graph sets, for the others at a hand-in (#99)
         ds2coop::labelprobe::Install(cfg.label_probe);  // log only: who shows player names (porter names research)
         ds2coop::porters::Install(cfg.porter_names);    // another player's name on the cargo they put down
@@ -227,6 +232,7 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::worldlog::Install();                   // log the game's feed lines, map markers, cargo wear (log only)
         ds2coop::scanglow::Install();                   // the scan glow on teammates (#39)
         ds2coop::scanprobe::Install();                  // log what a scan finds (#39, log only)
+        ds2coop::markers::Install();                    // the other players, their markers and routes on the map
         ds2coop::signprobe::Install();                  // log placed signs as they are made and removed (#69, log only)
         ds2coop::featureprobe::Install();               // game states, sandstorms, decoys (#44-#50, log only)
         ds2coop::constructprobe::Install();             // placed structures, shared by the host (#30, #15)
@@ -237,12 +243,14 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::handprobe::Install();                  // log what puts a tool in your hand (#24, log only)
         ds2coop::gunbox::Install();                     // the case a gun is drawn out of, on the copies (#8)
         ds2coop::shots::EnableAudio(cfg.partner_shot_audio);
-        ds2coop::combatprobe::Install();
+        ds2coop::throws::Install();                     // the others' grenades and rockets, without harm (public #30)
+        ds2coop::combatprobe::Install();                // also the throwable maker's hook, which throws.cpp uses
         ds2coop::shotprobe::Install();                  // log fire requests (#7, log only)
         ds2coop::testlist::Install();  // the F12 Tests tab: watches the log from here on
         ds2coop::ingame::Install(cfg.ingame_menu);  // the co-op menu drawn inside the game (stage 2)
         ds2coop::gfxlog::Install(cfg.overlay_log);  // focus and mouse handling also run without the overlay
         ds2coop::party::Install();
+        ds2coop::music::SetTogether(cfg.listen_together);
         ds2coop::abilities::Install(cfg.power_key);  // the worn character's power on a key
         ds2coop::likes::Install(cfg.like_key);  // the likes board and the key that gives one
         ds2coop::voice::Install();      // Sam says nothing while you wear another character

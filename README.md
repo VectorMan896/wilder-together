@@ -16,7 +16,7 @@ and nothing of the game's files is in here.
 - **See each other:** body, animations, suit, gear, backpack and cargo, with name tags and an outline in each player's colour.
 - **One world, the host's:** cargo on the floor, orders, structures, roads, signs, MULEs, weather and time of day. How far each of these is differs: the open issues say what is missing.
 - **Play as another character** (Fragile, Tomorrow, Rainy, Higgs and more), some with a power on a key you choose.
-- **Your saves:** a guest's saves are backed up before a session writes to them (`Documents\DEATH STRANDING 2 - ON THE BEACH\ds2coop-backups`, the last 5 kept).
+- **Your saves:** your saves, host or guest, are copied before a session writes to them (`Documents\DEATH STRANDING 2 - ON THE BEACH\ds2coop-backups`: the newest 5, the last of each of 7 days, and the first are kept).
 
 Still separate in each world: BTs, mechs, animals, sandstorms, floods and fires, mines, and most boss fights.
 

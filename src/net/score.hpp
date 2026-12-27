@@ -2,10 +2,11 @@
 // A finished order's score (docs/link-protocol.md type 35, docs/re/party-vote.md, #99): what it gave the player who
 // finished it, so that everyone who played it gets the best one. Sent by every player for each order its game finishes,
 // relayed by the host. Little endian:
-//   [0] 35  [1] rows (0..28)  [2] grade u8  [3] damage u8 (both as in the game's record; only with rows)
+//   [0] 35  [1] rows (0..27)  [2] grade u8  [3] damage u8 (both as in the game's record; only with rows)
 //   [4..7] event u32  [8..15] order handle u64  [16..31] the order's uuid (zero: made in that save only)
 //   [32..51] likes u32 x5 (before the difficulty)  [52..55] facility id u32 (0: none)  [56..59] its points f32
-//   [60..61] pieces delivered u16  [62] carrier u8 (lost cargo: the guest who carried it, 1..3; 0: the sender)  [63] zero
+//   [60..61] pieces delivered u16  [62] carrier u8 (lost cargo: the guest who carried it, 1..3; 0: the sender)
+//   [63] ranks (0..6)  [80..91] a line of the page each: its kind u8, its rank u8 (0..4)
 //   [64..79] the record's bytes +0x30..+0x3F (time, two numbers)
 //   then 36 bytes per row, as in the game: likes i32, category i32, count i32, flags u32 (bit 0: it counts),
 //   number i32, the rule's uuid
@@ -17,7 +18,7 @@
 namespace ds2coop::net {
 
 inline constexpr std::uint8_t kMsgScore = 35;
-inline constexpr std::size_t kScoreHeader = 80, kMaxScoreRows = 28;
+inline constexpr std::size_t kScoreHeader = 92, kMaxRanks = 6, kMaxScoreRows = 27;
 inline constexpr std::uint32_t kMaxScoreLikes = 1000000;  // per category; far above any order's
 
 // Lost cargo (a handle's type, bits 32..37): an extra of the player who brought it, never shared.
@@ -42,6 +43,7 @@ struct Score {
     std::uint8_t carrier = 0;  // the guest whose lost cargo the sender's game handed in; 0: the sender's own
     std::uint8_t grade = 0, damage = 0;
     std::array<std::uint8_t, 16> numbers{};
+    std::vector<std::array<std::uint8_t, 2>> ranks;  // of the page's lines (cargo delivered, damage, time...): kind, rank
     std::vector<ScoreRow> rows;
 };
 

@@ -44,6 +44,9 @@ bool CreateRaw(const char* name, void* target, void* detour, void** original) {
     return true;
 }
 }
+namespace ds2coop::throws {  // the probe's throw detour hands the making to throws.cpp
+void* OnCreate(void* params, void* (*original)(void*)) { return original(params); }
+}
 namespace ds2coop::log {
 void Write(const char* fmt, ...) {
     char buf[1024]{};

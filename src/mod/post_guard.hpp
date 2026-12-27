@@ -19,6 +19,7 @@ inline bool MatchStock(std::uint32_t name, float amount, const net::PostPiece& h
 // A lost parcel's order link, made by this save: type 7 (bits 32..37) and a per-save number (bit 28). The same number is
 // another order in another save (docs/re/posts-sync.md).
 inline bool PerSaveOrder(std::uint64_t link) { return (link & 0x10000000u) != 0; }
+// Lost cargo is an order of its own in each save (type 7), so the same parcel of two worlds has two numbers.
 inline bool OwnLostParcel(std::uint64_t link) { return ((link >> 32) & 0x3F) == 7 && PerSaveOrder(link); }
 // Camp stock that a shared MULE box may lose: in no order, or a lost parcel nobody has carried.
 inline bool StockLink(std::uint64_t link) { return !link || OwnLostParcel(link); }

@@ -18,12 +18,14 @@ namespace {
 // DSPlayerMeshPaintComponent (docs/re/suit-dirt.md): +0x30 its resource (+0x2C4 f32 the maximum power, +0x1C8 the
 // sphere configs, 0x20 each: +0 u8 enabled), the records at +0x4740 + (type * 24 + sphere) * 0x50 (+0xC f32 power),
 // +0x2B0 the DSPlayerParamComponent, +0x2A8 / +0x2B8 the paint target (entity+0xD8, DynamicMeshPaintComponent),
-// +0x156 target ready, +0x154 the lists of model parts are out of date, +0x2A5 brushes pending, +0x3730 + sphere * 0xB0 +
+// +0x156 target ready, +0x155 the head is there (without it its spheres 2 and 6 wait for ever, 0xEBD56A), +0x15D the suit
+// (EDSPlayerModelType, 9 none: which parts besides the suit's body are painted, 0xEBB3B0), +0x154 the lists of model parts are out of date, +0x2A5 brushes pending, +0x3730 + sphere * 0xB0 +
 // mode a sphere's pending flags.
 // The body's own update (which paints from the world and flushes) is muted: brushes and flushes are made here.
 constexpr std::size_t kRes = 0x30, kMaxPower = 0x2C4, kSphereCfg = 0x1C8, kSphereCfgSize = 0x20;
 constexpr std::size_t kRecords = 0x4740, kRecordSize = 0x50, kPower = 0xC;
 constexpr std::size_t kParamComp = 0x2B0, kTargetHolder = 0x2A8, kTarget = 0x2B8;
+constexpr std::size_t kHeadReady = 0x155, kSuitKind = 0x15D;
 constexpr std::size_t kReady = 0x156, kPartsOld = 0x154, kPending = 0x2A5, kSphereFlags = 0x3730, kSphereStride = 0xB0;
 constexpr std::size_t kTypes = net::kDirtTypes, kSpheres = net::kDirtSpheres;
 constexpr int kMaxBrushes = 96;  // per apply: the rest waits for the next one
@@ -199,14 +201,20 @@ void ApplyDirt(void* body, const net::Dirt& dirt, unsigned long long now) {
             if (!St().not_ready_logged) St().not_ready_logged = true, LOG("[dirt] the body's paint target is not ready yet");
             return;
         }
+        // Both come with messages that are muted on a copy (0xEB1FB1, 0xEB20C4): its boots and gloves stayed clean, and its head.
+        // The flush still looks for the head's own paint, and passes over a head that has none.
+        const auto suit = Read<std::uint8_t>(Read<void*>(body, 0x5700), 0x6C);
+        if (suit <= 8 && static_cast<std::uint8_t>(comp[kSuitKind]) != suit) comp[kSuitKind] = static_cast<char>(suit), comp[kPartsOld] = 1, St().parts_logged = false;
+        comp[kHeadReady] = 1;
         // The muted update also lists the model's parts (0xEA7C1A). Without the lists a flush raises the records and paints
         // nothing: every copy so far stayed clean. The game clears the flag once it has found them.
         if (comp[kPartsOld]) {
             reinterpret_cast<void(__fastcall*)(void*)>(Get().paint_parts)(comp);
             if (!St().parts_logged || !comp[kPartsOld]) {
                 St().parts_logged = true;
-                LOG("[dirt] body %d, parts to paint: %d, %d, %d, %d (suit kind %d)%s", CurrentBodySlot(), Read<int>(comp, 0x6D8),
-                    Read<int>(comp, 0xADC), Read<int>(comp, 0xEE0), Read<int>(comp, 0x16E8), Read<std::uint8_t>(comp, 0x15D),
+                LOG("[dirt] body %d, parts to paint: %d, %d, %d, %d, more %d, %d, %d (suit kind %d)%s", CurrentBodySlot(), Read<int>(comp, 0x6D8),
+                    Read<int>(comp, 0xADC), Read<int>(comp, 0xEE0), Read<int>(comp, 0x16E8), Read<int>(comp, 0x26F8), Read<int>(comp, 0x2AFC),
+                    Read<int>(comp, 0x2F00), Read<std::uint8_t>(comp, kSuitKind),
                     comp[kPartsOld] ? ": not all found, not painted yet" : "");
             }
             if (comp[kPartsOld]) return;

@@ -20,7 +20,9 @@
 #include "mod/dirt.hpp"
 #include "mod/cargo.hpp"
 #include "mod/floor.hpp"
+#include "mod/feed.hpp"
 #include "mod/game.hpp"
+#include "mod/teleport.hpp"
 #include "mod/gearlights.hpp"
 #include "mod/log.hpp"
 #include "mod/mute.hpp"
@@ -885,9 +887,10 @@ struct Partner {
     int player = -1;              // the session's player number (0 the host, 1..3 guests), -1 none
     bool was_connected = false;
     bool has_char = false;        // from their newest pose
+    bool elsewhere = false;       // they are on another continent (net::Pose::kElsewhere): no body, but `last` says where
     net::Pose last;               // their newest pose (where a new body starts)
     bool cutscene = false;        // their game is playing a cutscene (their newest pose says)
-    bool held = false;            // F9 while connected
+    bool held = false;            // F9 while connected, until F8, a load or a new connection
     game::BootsState boots;
     bool have_boots = false;
     bool have_gear = false;       // any gear message: their hood and Odradek drive the body, not yours
@@ -973,10 +976,11 @@ const char* PartnerName(int slot);
 bool GoToPartner(void* local_entity, int slot, bool connected, bool quiet = false) {
     const Partner& pt = g_partners[bodies::ValidSlot(slot) ? slot : 1];  // a guest's slot 1: the host
     const char* why = !bodies::ValidSlot(slot) || !connected ? "no partner is connected"
-                      : !pt.has_char                          ? "the partner has no character (loading)"
+                      : !pt.has_char && !pt.elsewhere         ? "the partner has no character (loading)"
                       : !local_entity || !g_ready || g_loading ? "this game is loading"
                       : g_cutscene                            ? "this game is in a cutscene"
                       : pt.cutscene                           ? "the partner is in a cutscene"
+                      : quiet && pt.elsewhere                 ? "the host is on the other continent (the Go to button takes you)"
                                                               : nullptr;
     if (why) {
         if (!quiet || why != g_join_last_why)
@@ -991,12 +995,13 @@ bool GoToPartner(void* local_entity, int slot, bool connected, bool quiet = fals
     at.pos[0] = p.pos[0] + 1.5 * p.rot[0], at.pos[1] = p.pos[1] + 1.5 * p.rot[1], at.pos[2] = p.pos[2] + 0.2;
     game::WorldTransform was{};
     game::GetWorldTransform(local_entity, &was);
-    const bool ok = game::PlaceEntity(local_entity, at);
+    const char* failed = teleport::Go(local_entity, at, p.area);
     LOG("[puppet] go to the partner (%s): from %.1f %.1f %.1f to %.1f %.1f %.1f (%.0f m): %s", PartnerName(slot),
         was.pos[0], was.pos[1], was.pos[2], at.pos[0], at.pos[1], at.pos[2],
         std::sqrt((at.pos[0] - was.pos[0]) * (at.pos[0] - was.pos[0]) + (at.pos[1] - was.pos[1]) * (at.pos[1] - was.pos[1])),
-        ok ? "ok" : "FAILED");
-    return ok;
+        failed ? failed : pt.elsewhere ? "the game loads their continent" : "ok");
+    if (failed && pt.elsewhere) feed::Post("%s", failed);
+    return !failed;
 }
 
 // "the partner" (slot 1 with one other player, as the two-player log said), else "player N's (slot S)".
@@ -1053,16 +1058,23 @@ void AutoBody(int slot, ULONGLONG now, void* local_entity, const PartnerIn& pin)
     }
     if (partner) {
         pt.has_char = (partner->flags & net::Pose::kHasEntity) != 0;
-        if (pt.has_char) pt.last = *partner;
+        if (pt.elsewhere != ((partner->flags & net::Pose::kElsewhere) != 0)) {
+            pt.elsewhere = !pt.elsewhere;
+            LOG("[area] %s is %s (%u)", PartnerName(slot), pt.elsewhere ? "on another continent: no body here" : "on your continent again", partner->area);
+        }
+        if (pt.has_char || pt.elsewhere) pt.last = *partner;
     }
-    if (!g_ready) return;  // this game is loading: made or removed once it is ready
+    if (!g_ready) {  // this game is loading: made or removed once it is ready
+        pt.held = false;  // and back after F9 (2026-12-27: taken off after a trip to the other continent, never seen again)
+        return;
+    }
     const bool want = connected && pt.has_char && !pt.held;
     if (want == (b.body != nullptr) || now < pt.auto_next_ms) return;
     if (!want && !connected && !b.auto_made) return;  // an F8 body with no partner: left to F9
     if (!want && b.stand_in) return;                   // a stand-in in a slot whose partner is loading: left to F9
     if (!want) {
         LOG("[puppet] auto: removing %s body (%s)", slot == 1 ? "the partner's" : PartnerName(slot),
-            !connected ? "the partner left" : pt.held ? "F9" : "the partner is loading");
+            !connected ? "the partner left" : pt.held ? "F9" : pt.elsewhere ? "the partner is on another continent" : "the partner is loading");
         Remove(b);
         if (b.body) pt.auto_next_ms = now + kAutoRetryMs;  // not removed: try again later
         return;
@@ -1094,9 +1106,9 @@ void HandleGoTo(ULONGLONG now, void* local_entity, const PartnerIn (&partners)[b
             player[s] = s && partners[s].connected ? partners[s].player : -1;
             if (!s || player[s] < 0) continue;
             const Partner& pt = g_partners[s];
-            ready[s] = pt.has_char && !pt.cutscene;
+            ready[s] = (pt.has_char || pt.elsewhere) && !pt.cutscene;
             const double dx = pt.last.pos[0] - me.pos[0], dy = pt.last.pos[1] - me.pos[1], dz = pt.last.pos[2] - me.pos[2];
-            dist2[s] = have_me ? dx * dx + dy * dy + dz * dz : 0.0;
+            dist2[s] = !have_me ? 0.0 : dx * dx + dy * dy + dz * dz + (pt.elsewhere ? 1e12 : 0.0);  // same map first
             if (len < 150)
                 len += std::snprintf(list + len, sizeof(list) - static_cast<std::size_t>(len), "%s%s %s%.0f m",
                                      len ? "; " : "", PartnerName(s), ready[s] ? "" : "(not ready) ", std::sqrt(dist2[s]));
@@ -1588,6 +1600,7 @@ std::vector<MeshView> MeshViews(void* root, const std::vector<void*>& parts) {
 
 void SampleMeshes(void* me, const std::vector<void*>& parts, net::MeshSet& out) {
     out.clear();
+    if (game::FirstPersonView(me)) return;  // your own screen leaves your head or body out then: the others keep what they last had
     for (auto& v : MeshViews(me, parts)) {
         if (!v.controllers) continue;
         bool any = false;
@@ -1633,7 +1646,7 @@ void ApplyPartnerMeshes(Body& b, const net::MeshSet& meshes, ULONGLONG now) {
 }
 
 void SyncMeshSwitches(Body& b, void* me, ULONGLONG now) {
-    if (!me || !game::Get().art_controller_visible || now - b.mesh_sync_ms < 200) return;
+    if (!me || !game::Get().art_controller_visible || now - b.mesh_sync_ms < 200 || game::FirstPersonView(me)) return;
     b.mesh_sync_ms = now;
     std::vector<void*> mine{me}, theirs{b.body};
     CollectChildren(me, 0, mine);
@@ -2219,6 +2232,7 @@ void Tick(ULONGLONG now, void* local_entity, const PartnerIn (&partners)[bodies:
             } else {
                 // or the auto rule would make it again at once
                 if (!g_bodies[slot].stand_in) g_partners[slot].held = partners[slot].connected;
+                if (g_partners[slot].held) feed::Post("%s is taken out of your world (F9). F8 or a load brings them back", PartnerName(slot));
                 LOG("[puppet] F9: removing body %d (the newest)", slot);
                 Remove(g_bodies[slot]);
                 LogBodies("after F9");

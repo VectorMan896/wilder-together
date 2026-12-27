@@ -2,6 +2,7 @@
 #include "net/mules.hpp"
 #include "net/party.hpp"
 #include "net/shots.hpp"
+#include "net/throws.hpp"
 #include "net/markers.hpp"
 #include "net/ordercargo.hpp"
 #include "net/events.hpp"
@@ -18,6 +19,7 @@
 #include "net/pose.hpp"
 #include "net/pulses.hpp"
 #include "net/likes.hpp"
+#include "net/music.hpp"
 #include "net/repair.hpp"
 #include "net/scenesteps.hpp"
 #include "net/score.hpp"
@@ -77,6 +79,7 @@ bool Relayed(std::uint8_t type) {
         case kMsgPickups:
         case kMsgPulses:
         case kMsgShots:
+        case kMsgThrow:
         case kMsgEvents:
         case kMsgParty:
         case kMsgMules:
@@ -90,6 +93,7 @@ bool Relayed(std::uint8_t type) {
         case kMsgRepair:
         case kMsgLikes:
         case kMsgLike:
+        case kMsgMusic:
         case kMsgMeshes:
         case kMsgWorn:
             return true;

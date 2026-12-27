@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -26,6 +27,40 @@ inline bool BackupStamp(std::wstring_view name) {
 inline std::wstring Lower(std::wstring s) {
     for (auto& c : s) c = static_cast<wchar_t>(std::towlower(c));
     return s;
+}
+
+// Whether `backup` holds every save under `root` as it is now (size and time; copies keep the time). profile.dat is written at
+// every start and does not count. Throws like CopyAccounts.
+inline bool SavesUnchanged(const fs::path& root, const fs::path& backup) {
+    bool any = false;
+    for (const auto& account : fs::directory_iterator(root)) {
+        if (Lower(account.path().filename().wstring()) == L"ds2coop-backups" || !account.is_directory()) continue;
+        for (const auto& file : fs::directory_iterator(account)) {
+            const auto name = Lower(file.path().filename().wstring());
+            if (Lower(file.path().extension().wstring()) != L".dat" || name == L"profile.dat") continue;
+            const auto copy = backup / account.path().filename() / file.path().filename();
+            if (!fs::is_regular_file(copy) || fs::file_size(copy) != file.file_size() ||
+                fs::last_write_time(copy) != file.last_write_time())
+                return false;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// Which backups go (folder names, BackupStamp). The newest 5 stay, the last of each of the newest 7 days, and the oldest of all:
+// an evening of restarts must not push out the saves from before it.
+inline std::vector<std::wstring> OldBackups(std::vector<std::wstring> names) {
+    std::sort(names.begin(), names.end());
+    std::vector<std::wstring> gone;
+    std::wstring day;
+    std::size_t days = 0;
+    for (std::size_t i = names.size(); i-- > 1;) {  // the newest first; never the oldest
+        const bool last_of_day = names[i].substr(0, 10) != day;
+        if (last_of_day) day = names[i].substr(0, 10), ++days;
+        if (names.size() - i > 5 && !(last_of_day && days <= 7)) gone.push_back(names[i]);
+    }
+    return gone;
 }
 
 // The caller handles filesystem errors as a failed backup. Only complete snapshots

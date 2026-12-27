@@ -40,6 +40,9 @@ unsigned LabelListsHolding(const void* mgr, const void* b);
 // label pass takes its first candidates from the manager's list +0x70/+0x78 and labels each one whose entity has the
 // label component, hidden or not: these are left out of that list for the pass and put back after it. Any thread.
 void SetUnlabelled(std::vector<const void*> records);
+// The ids of the pieces another player carries: their order's marker is not shown, or it follows that player all the
+// time (the owner, 2026-12-27). Any thread.
+void SetUnmarked(std::vector<std::uint64_t> ids);
 // Logs every registered node, its ids, parent and children; nodes in `ours` are marked. Reads only.
 void LogBaggage(const char* when, const std::vector<void*>& ours);
 // Logs what the body's nodes hold, slot by slot (item at slot+8, weight at +0x28), next to the local player's node

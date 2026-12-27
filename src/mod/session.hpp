@@ -20,6 +20,7 @@
 #include "net/picks.hpp"
 #include "net/qpid.hpp"
 #include "net/shots.hpp"
+#include "net/throws.hpp"
 #include "net/posts.hpp"
 #include "net/events.hpp"
 #include "net/enemies.hpp"
@@ -30,6 +31,7 @@
 #include "net/pickups.hpp"
 #include "net/pulses.hpp"
 #include "net/likes.hpp"
+#include "net/music.hpp"
 #include "net/repair.hpp"
 #include "net/link.hpp"
 #include "net/pose.hpp"
@@ -72,6 +74,7 @@ struct Status {
         bool present = false;   // connected now (or, for `you`, this game)
         bool you = false;       // this game
         bool has_char = false;  // their newest pose has a character (not loading); unknown for you
+        bool elsewhere = false; // they are on another continent
         bool direct = false;    // a link of this game's own (the host's guests; a guest's host): address and rtt are
                                 // measured here; else (another guest, seen on a guest) the host's roster's rtt
         std::string address;    // "ip:port" of a direct link, else ""
@@ -261,6 +264,9 @@ void TakeRepairs(std::vector<net::Repair>* out);
 // apart, and every net::kLikesRepeatMs); player `player`'s newest, false while none came.
 void PublishLikes(const net::Likes& likes);
 bool ReadLikes(int player, net::Likes* out);
+// Listen together (net/music.hpp), the same way: your music as it is, and another player's newest.
+void PublishMusic(const net::Music& music);
+bool ReadMusic(int player, net::Music* out);
 // Any thread: one like for player `target`; and the likes given to you since the last call, each once.
 void QueueLike(int target);
 struct PartnerLike {
@@ -278,6 +284,16 @@ struct PartnerShot {
     net::Shot shot;
 };
 void TakePartnerShots(std::vector<PartnerShot>* out);
+
+// Throws (net/throws.hpp, public issue 30). Game thread: one of your launches or ends (id set by the session), sent to
+// every other player net::kThrowSends times while connected.
+void QueueThrow(const net::Throw& t);
+struct PartnerThrow {
+    int player = -1;
+    net::Throw t;
+};
+// Any thread: the other players' throws received since the last call, each once.
+void TakePartnerThrows(std::vector<PartnerThrow>* out);
 
 // World events (net/events.hpp): earthquakes, structures. Any thread: one of this game's (id set by the session), to
 // every other player, `sends` times (the vehicle updates: once).

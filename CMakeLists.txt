@@ -171,6 +171,7 @@ add_library(ds2coop_mod SHARED
   src/mod/scanprobe.cpp
   src/mod/scanglow.cpp
   src/mod/shots.cpp
+  src/mod/throws.cpp
   src/mod/posts.cpp
   src/mod/worldlog.cpp
   src/mod/markers.cpp
@@ -197,6 +198,7 @@ add_library(ds2coop_mod SHARED
   src/mod/inspector.cpp
   src/mod/testlist.cpp
   src/mod/steam.cpp
+  src/mod/music.cpp
   src/mod/session.cpp)
 target_include_directories(ds2coop_mod PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(ds2coop_mod PRIVATE "DS2COOP_PROXY_INC=\"mod/proxy/${DS2COOP_PROXY}.inc\"")

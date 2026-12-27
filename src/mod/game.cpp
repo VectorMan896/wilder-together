@@ -65,6 +65,25 @@ const Row kRows[] = {
     {{"entity_hp", "48 85 C9 74 07 48 8B 01 48 FF 60 58 C5 F8 57 C0 C3 CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC 48 85 C9 74 07 48 8B 01 48 FF 60 50 C5 F8 57 C0 C3", 32}, &g_addr.entity_hp},
     // combat-probes.md: throw_create (0x1FE3DD0)
     {{"probe_throw_create", "40 56 48 83 EC 60 48 8B 15 ?? ?? ?? ?? 48 8B F1 8B 82 B0 4A 00 00"}, &g_addr.probe_throw_create},
+    // Throws (docs/re/throws.md): what makes, ends and harms a thrown or launched object. Addresses as Stranded Together 2
+    // v0.3.0 names them (GPL-3.0, credited in THIRD-PARTY-NOTICES.txt); the patterns are ours, each unique in our exe.
+    // The world global, read by the throwable maker's own room check (mov rdx, [rip+x] at +6).
+    {{"throw_world", "40 56 48 83 EC 60 48 8B 15 ?? ?? ?? ?? 48 8B F1 8B 82 B0 4A 00 00", 9, scan::Read::rel32}, &g_addr.throw_world},
+    {{"throw_missile_create", "48 89 5C 24 10 56 48 83 EC 20 48 8B F1 E8 ?? ?? ?? ??"}, &g_addr.throw_missile_create},
+    {{"throw_params_init", "48 83 EC 28 33 D2 48 89 11 48 89 51 08 48 89 51 10 48 89 51 18 48 89 51 20 48 89 51 28 C5 F9 57 C0"}, &g_addr.throw_params_init},
+    {{"throw_params_fill", "48 89 5C 24 18 48 89 74 24 20 41 56 48 89 6C 24 10"}, &g_addr.throw_params_fill},
+    {{"weapon_param_by_id", "4C 8B 1D ?? ?? ?? ?? 45 33 C9 49 63 43 30"}, &g_addr.weapon_param_by_id},
+    {{"ammo_param_by_id", "4C 8B 1D ?? ?? ?? ?? 45 33 C9 49 63 43 40"}, &g_addr.ammo_param_by_id},
+    {{"projectile_param_by_id", "4C 8B 1D ?? ?? ?? ?? 45 33 C9 49 63 43 50"}, &g_addr.projectile_param_by_id},
+    {{"projectile_resource", "48 83 EC 28 48 8D 91 98 01 00 00 48 8B 42 08"}, &g_addr.projectile_resource},
+    {{"throw_explode", "40 53 48 83 EC 20 48 8B 81 F8 04 00 00"}, &g_addr.throw_explode},
+    {{"throw_reset", "40 53 48 83 EC 20 80 B9 1F 0B 00 00 00 48 8B D9 74 45"}, &g_addr.throw_reset},
+    {{"explosive_area_attack", "48 8B C4 55 53 57 48 8D A8 F8 FE FF FF 48 81 EC F0 01 00 00 48 89 70 08"}, &g_addr.explosive_area_attack},
+    {{"range_area_add", "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 50 48 8D B1 10 02 00 00"}, &g_addr.range_area_add},
+    {{"smoke_area_add", "48 89 5C 24 18 48 89 6C 24 20 56 48 83 EC 50 80 7A 51 00"}, &g_addr.smoke_area_add},
+    {{"area_make_attacker", "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC 90 00 00 00 48 8B 05 ?? ?? ?? ??"}, &g_addr.area_make_attacker},
+    {{"world_damage", "48 85 D2 0F 84 ?? ?? ?? ?? 48 8B C4 55 56 41 55"}, &g_addr.world_damage},
+    {{"entity_from_guid", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 1D ?? ?? ?? ?? 48 8B F2 48 8D BB A8 03 00 00"}, &g_addr.entity_from_guid},
     // combat-probes.md: blast_blood (0x1FBEB10)
     {{"probe_blast_blood", "48 8B C4 55 53 56 57 48 8D 68 B8 48 81 EC 28 01 00 00 4C 89 60 10"}, &g_addr.probe_blast_blood},
     // combat-probes.md: blast_smoke (0x2020270)
@@ -252,6 +271,11 @@ const Row kRows[] = {
       scan::Read::rel32}, &g_addr.qpid_global},
     {{"qpid_bandwidth_by_id", "8B C1 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 0E 48 8B 09 44 0F B6 C2 8B D0 E9 ?? ?? ?? ?? C3 CC CC CC 48 83 EC 28"},
      &g_addr.qpid_bandwidth_by_id},
+    // What the game's own script does besides when it connects an area (docs/re/area-sync.md, "What the game's own script does").
+    {{"qpid_unlock", "4C 8B DC 55 57 49 8D 6B A1 48 81 EC D8 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 27 49 89 73 10 4C 8D 0D ?? ?? ?? ?? 4D 89 63 18 33 FF"},
+     &g_addr.qpid_unlock},
+    {{"qpid_level_up_event", "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 28 48 8B 40 38 48 8B 58 18 48 85 DB 74 1B 48 8B 03 48 8B CB FF 50 10 84 C0 74 0E 48 8B 43 60 0F B6 40 28"},
+     &g_addr.qpid_level_up_event},
     {{"qpid_by_id", "48 89 5C 24 08 89 54 24 10 57 48 83 EC 20 48 8B D9"}, &g_addr.qpid_by_id},
     {{"construction_take_down", "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 F0 48 81 EC 10 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 08"},
      &g_addr.construction_take_down},
@@ -357,6 +381,14 @@ const Row kRows[] = {
      &g_addr.time_of_day_glide},
     {{"time_of_day_set", "48 83 EC 58 48 8B 0D ?? ?? ?? ?? C5 F8 28 D0 48 85 C9 74 ?? 48 8B 49 58 C5 F8 29 74 24 40 C5 FA 10 59 20"},
      &g_addr.time_of_day_set},
+    // The music player (docs/re/music-player.md, src/mod/music.cpp). 1.0.48.0 has no match for music_resume: no music there.
+    {{"music_current", "48 83 EC 28 44 0F B6 C9 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 ?? 44 0F B6 81 10 19 00 00"}, &g_addr.music_current},
+    {{"music_global", "48 83 EC 28 44 0F B6 C9 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 ?? 44 0F B6 81 10 19 00 00", 11, scan::Read::rel32}, &g_addr.music_global},
+    {{"music_play", "40 57 48 83 EC 20 80 7A 35 00 48 8B F9"}, &g_addr.music_play},
+    {{"music_pause", "48 89 5C 24 10 57 48 83 EC 20 48 8B F9 48 8B 89 18 19 00 00"}, &g_addr.music_pause},
+    {{"music_resume", "40 57 48 83 EC 20 0F B6 81 10 19 00 00 48 8B F9 3C 03"}, &g_addr.music_resume},
+    {{"music_stop", "48 89 5C 24 08 57 48 83 EC 20 8B FA 48 8B D9 85 D2 79 07"}, &g_addr.music_stop},
+    {{"music_seconds", "48 83 EC 28 48 83 B9 18 19 00 00 00"}, &g_addr.music_seconds},
     {{"menu_can_apply_move", "48 89 5C 24 10 48 89 74 24 18 57 B8 40 40 02 00"}, &g_addr.menu_can_apply_move},
     {{"pickup_action", "40 53 56 57 41 56 B8 08 82 04 00 E8"}, &g_addr.pickup_action},
     {{"baggage_move_into", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B F1 41 0F B6 F8"}, &g_addr.baggage_move_into},
@@ -546,6 +578,11 @@ const Row kRows[] = {
     // Script export IsFalling 0x80DD10 (1.10.89.0).
     {{"human_is_falling", "48 83 EC 28 48 85 C9 75 07 32 C0 48 83 C4 28 C3 48 81 C1 A0 00 00 00 48 8D 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 E1 48 8B 88 B8 01 00 00 48 8B 01 48 83 C4 28 48 FF A0 B8 01 00 00"},
      &g_addr.human_is_falling},
+    {{"change_area", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 4C 8B 15 ?? ?? ?? ?? 49 8B F1 48 8B 1D ?? ?? ?? ?? 41 0F B6 E8 0F B7 FA 4D 85 D2 74 11 41 80 BA A8 00 00 00 00"},
+     &g_addr.change_area},
+    {{"area_manager_global", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 4C 8B 15 ?? ?? ?? ?? 49 8B F1 48 8B 1D ?? ?? ?? ?? 41 0F B6 E8 0F B7 FA 4D 85 D2 74 11 41 80 BA A8 00 00 00 00",
+      23, scan::Read::rel32},
+     &g_addr.area_manager_global},
     {{"entity_remove", "48 83 EC 38 48 85 C9 74 68 84 D2 74 3A 48 8B 81 98 00 00 00 48 C1 E8 1C"}, &g_addr.entity_remove},
     // GetGameStateLow 0xB44DD0: mov rax,[rip+global]; test rax,rax; jz; mov rax,[rax+0x160]; ret
     {{"game_state_global", "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 08 48 8B 80 60 01 00 00 C3", 3, scan::Read::rel32},
@@ -595,6 +632,8 @@ const Row kRows[] = {
      &g_addr.carrier_records_flagged},
     {{"baggage_label_pass", "41 56 B8 10 42 14 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 40 41 14 00"},
      &g_addr.baggage_label_pass},
+    {{"order_piece_marker", "48 89 5C 24 08 48 89 6C 24 10 56 57 41 56 48 81 EC 80 00 00 00 48 8D 05 ?? ?? ?? ?? C7 44 24 68 FF FF FF FF 48 89 44 24 48 48 8B E9"},
+     &g_addr.order_piece_marker},
     {{"baggage_lookup_c8", "48 89 5C 24 08 48 8B 41 38 4C 8B C9 48 8B 1D"}, &g_addr.baggage_lookup_c8},
     {{"baggage_volume", "0F B6 C1 83 F8 08 77 43 48 8D 15 ?? ?? ?? ?? 8B 8C 82 ?? ?? ?? ??"}, &g_addr.baggage_volume},
     {{"baggage_attach", "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 41 0F B6 D0"}, &g_addr.baggage_attach},
@@ -697,12 +736,17 @@ const Row kRows[] = {
      &g_addr.info_log_add},
     {{"info_log_show", "48 89 6C 24 08 48 89 74 24 18 57 48 83 EC 50 48 8B 05 ?? ?? ?? ?? 48 8B E9 C7 44 24 68 00 00 00 00 48 8B 70 10 48 8D BE D8 0F 00 00"},
      &g_addr.info_log_show},
-    // DSMarkerManager's add-a-player-map-marker 0xC07D10 (mgr, const float4* pos, u8 route type, int set, int point,
-    // int kind (-1: the next), u8, u8) -> bool; the map's X placement calls it (0x17D4218). docs/re/map-markers.md.
-    {{"user_marker_add", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 41 57 48 8B B1"},
-     &g_addr.user_marker_add},
-    // Its remove 0xC07F40 (mgr, DSUserMarker*, bool feed line "Marker X removed") -> bool.
-    {{"user_marker_remove", "4C 8B DC 49 89 5B 20 57 48 81 EC A0 00"}, &g_addr.user_marker_remove},
+    // The other players on the map (markers.cpp, docs/re/map-markers.md "Icons without a marker"); each unique in 1.0.48.0 and 1.10.89.0.
+    {{"map_icons_collect", "48 89 5C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 B8 40 77 00 00"}, &g_addr.map_icons_collect},
+    {{"map_icon_add", "40 55 53 56 41 56 48 8D AC 24 78 FF FF FF 48 81 EC 88 01 00 00"}, &g_addr.map_icon_add},
+    {{"map_icon_title", "4C 8B DC 55 56 57 49 8D AB 38 FF FF FF 48 81 EC B0 01 00 00"}, &g_addr.map_icon_title},
+    // Never with a plain C++ detour: its callers keep values in r11 across the call (map_rules.hpp, Gate).
+    {{"marker_find", "0F B6 C2 4C 63 8C 81 24 75 00 00 45 85 C9"}, &g_addr.marker_find},
+    {{"ui_mode_has", "48 8B 05 ?? ?? ?? ?? 48 85 C0 75 01 C3 48 8B 80 80 00 00 00 0F B6 C9 48 8B 40 10 48 0F A3 C8"}, &g_addr.ui_mode_has},
+    {{"map_data_get", "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 48 8D 54 24 30 C6 44 24 30 02 48 8B 18 48 8D 8B ?? ?? 00 00 E8 ?? ?? ?? ?? 83 F8 FF 74 17"},
+     &g_addr.map_data_get},
+    {{"map_lines_update", "4C 8B DC 49 89 4B 08 53 57 41 54 41 55 41 57 48 81 EC 00 01 00 00"}, &g_addr.map_lines_update},
+    {{"map_line_draw", "83 FA 60 0F 8D ?? ?? ?? ?? 4C 8B DC"}, &g_addr.map_line_draw},
     {{"toast_add", "48 89 5C 24 08 44 88 4C 24 20 44 89 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 4C 8B A4 24 B8 00 00 00"},
      &g_addr.toast_add},
     // NpcCP_SetForceAlertCP (docs/re/enemy-sync-spec.md 3.4): finds the camp by its GGUUID in both managers, sets it
@@ -1192,6 +1236,55 @@ bool PlaceEntity(void* entity, const WorldTransform& at) {
     return true;
 }
 
+std::uint16_t CurrentArea() {
+    char* mgr = nullptr;
+    std::uint8_t ready = 0;
+    std::uint16_t area = 0xFFFF;
+    if (!g_addr.area_manager_global || !ReadPointer(g_addr.area_manager_global, reinterpret_cast<void**>(&mgr)) || !mgr ||
+        !ReadMemory(mgr + 0xA8, &ready, 1) || !ready || !ReadMemory(mgr + 0x50, &area, 2))
+        return 0xFFFF;
+    return area;
+}
+
+// How the baggage manager carries cargo over a map change: its settings, one per reason and target map (+0x20 u8, +0x22 u16, 0xFFFF
+// any). It reads the one it finds without a check (0x11E7A16), so there must be one.
+bool CargoRuleFor(std::uint8_t reason, std::uint16_t area) {
+    char *bag = nullptr, *res = nullptr, *list = nullptr;
+    std::int32_t n = 0;
+    if (!g_addr.baggage_manager || !ReadPointer(g_addr.baggage_manager, reinterpret_cast<void**>(&bag)) || !bag ||
+        !ReadPointer(bag + 0x10, reinterpret_cast<void**>(&res)) || !res || !ReadMemory(res + 0x370, &n, 4) ||
+        !ReadPointer(res + 0x378, reinterpret_cast<void**>(&list)) || !list || n <= 0 || n > 256)
+        return false;
+    bool found = false;
+    for (std::int32_t i = 0; i < n; ++i) {
+        char* rule = nullptr;
+        std::uint8_t b[0x30];
+        if (!ReadPointer(list + i * 8, reinterpret_cast<void**>(&rule)) || !rule || !ReadMemory(rule + 0x20, b, sizeof(b))) return false;
+        std::uint16_t to;
+        std::memcpy(&to, b + 2, 2);
+        char hex[sizeof(b) * 2 + 1];
+        for (std::size_t k = 0; k < sizeof(b); ++k) std::snprintf(hex + k * 2, 3, "%02X", b[k]);
+        LOG("[area] cargo rule %d of %d: reason %u to map %u: %s", i + 1, n, b[0], to, hex);
+        found |= b[0] == reason && (to == area || to == 0xFFFF);
+    }
+    return found;
+}
+
+const char* ChangeArea(std::uint16_t area, const WorldTransform& at) {
+    constexpr std::uint8_t kPlateGate = 3;  // EDSAreaChangeReason
+    if (g_faulted || !g_addr.change_area || CurrentArea() == 0xFFFF) return "the game's way to the other continent was not found";
+    if (!CargoRuleFor(kPlateGate, area)) return "the game has no rule for your cargo on that way";
+    using Fn = bool(__fastcall*)(void*, std::uint16_t, std::uint8_t, const WorldTransform*, std::uint32_t, std::uint8_t);
+    __try {
+        return reinterpret_cast<Fn>(g_addr.change_area)(nullptr, area, kPlateGate, &at, 0xFFFFFFFF, 0)
+                   ? nullptr
+                   : "the game refused (an order's scene or a load is on)";
+    } __except (LogFault(GetExceptionInformation(), "change_area", EXCEPTION_CONTINUE_SEARCH)) {
+    }
+    Fault("change_area");
+    return "the game faulted";
+}
+
 bool Falling(void* human) {
     if (g_faulted || !g_addr.human_is_falling || !human) return false;
     __try {
@@ -1549,7 +1642,8 @@ struct Follower {
     std::atomic<float> hips{1};  // HipScale
     std::atomic<float> body{1};  // WidthScale
     std::int16_t parents[kLegJoints]{};  // of its rig, once `hands` is set
-    std::atomic<float> hands[2]{};  // the wrists' distance on the player and, copied as it was, on this one (KeepHands)
+    std::atomic<float> hands[2]{};  // the wrists' distance on the player and, copied as it was, on this one (FitLimbs)
+    std::atomic<float> moved[2]{};  // the farthest a foot and a hand were moved since the last log line (FitLimbs)
     std::atomic<float> lowered{0}, lowered_to{0};  // metres its player's pose was lowered, and the number that gave
     std::atomic<std::uint64_t> fitted{0};  // poses of the player wearing it given its bones
     char rest[kPoseJoints * 0x30];
@@ -1641,6 +1735,14 @@ bool ReadParents(const void* slot, std::int16_t (&out)[kLegJoints]) {
     return true;
 }
 
+// The skeleton's rest pose: [slot+0x20] +0x20 i32 joints, +0x28 their 0x30-byte transforms (Stranded Together 2). Null: not a person's.
+const float* RestPose(const void* slot) {
+    const char* skel = *reinterpret_cast<char* const*>(static_cast<const char*>(slot) + 0x20);
+    if (!skel || *reinterpret_cast<const std::int32_t*>(skel + 0x20) != kLegJoints) return nullptr;
+    const auto* rest = *reinterpret_cast<const float* const*>(skel + 0x28);
+    return rest && rest[12 + 6] > 0.5f && rest[12 + 6] < 1.5f ? rest : nullptr;
+}
+
 void __fastcall PoseToSlotDetour(void* pose, void* slot) {
     g_pose_to_slot(pose, slot);
     if (g_pose_off.load(std::memory_order_relaxed)) return;
@@ -1654,16 +1756,20 @@ void __fastcall PoseToSlotDetour(void* pose, void* slot) {
             if (!begin || f.joints < 2 || end - begin != std::ptrdiff_t(f.joints) * 0x30) return;
             const auto* own = reinterpret_cast<const float*>(f.rest);
             auto* joints = reinterpret_cast<float*>(begin);
-            const float hips = HipScale(own, joints, f.joints);
+            float hips = HipScale(own, joints, f.joints);
+            f.hips.store(hips, std::memory_order_relaxed);
             // A pose already put on its bones (the hook can run twice on one) reads 1: kept from the first.
             std::int16_t parents[kLegJoints];
             if (f.joints == kLegJoints && ReadParents(slot, parents))
                 if (const float body = WidthScale(own, joints, parents, f.joints); std::fabs(body - 1.f) > 0.002f)
                     f.body.store(body, std::memory_order_relaxed);
             if (f.joints == kLegJoints && ReadParents(slot, parents)) {
-                float was = 0;
-                if (const float d = KeepHands(joints, own, parents, f.joints, &was); d > 0)
-                    std::memcpy(f.parents, parents, sizeof(parents)), f.hands[1].store(was), f.hands[0].store(d);
+                const Fitted did = FitLimbs(joints, own, RestPose(slot), parents, f.joints);
+                if (did.done) hips = 1;  // placed already
+                if (did.apart > 0)
+                    std::memcpy(f.parents, parents, sizeof(parents)), f.hands[1].store(did.gap), f.hands[0].store(did.apart);
+                if (did.feet > f.moved[0].load(std::memory_order_relaxed)) f.moved[0].store(did.feet, std::memory_order_relaxed);
+                if (did.hands > f.moved[1].load(std::memory_order_relaxed)) f.moved[1].store(did.hands, std::memory_order_relaxed);
             }
             FitToBones(joints, own, f.joints, hips);
             // Going under the ground: what the player carries sinks with the character (the body stays, so nobody falls).
@@ -1671,7 +1777,6 @@ void __fastcall PoseToSlotDetour(void* pose, void* slot) {
             float* const low = down > 0 ? Lower(joints, own, 0) : nullptr;
             if (low && *low != f.lowered_to.load(std::memory_order_relaxed)) f.lowered_to.store(*Lower(joints, own, down));
             f.lowered.store(low ? down : 0);
-            f.hips.store(hips, std::memory_order_relaxed);
             f.fitted.fetch_add(1, std::memory_order_relaxed);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             g_pose_off.store(true);
@@ -2130,7 +2235,7 @@ void LogLegs(const char* what, void* model) {
 
 void LogFollowerPose(int index, bool worn) {
     if (index < 0 || index >= 8) return;
-    const Follower& f = g_followers[index];
+    Follower& f = g_followers[index];
     if (!f.entity || !f.joints) return;
     alignas(16) char data[kPoseJoints * 0x30];
     int n = ReadModelJoints(FindComponent(f.entity, "SkinnedModel"), data);
@@ -2143,6 +2248,8 @@ void LogFollowerPose(int index, bool worn) {
     LOG("[cast] %s %p readback joints %d fingerprint %.4f, hip height x%.3f, slot hits %llu, your own poses put on its bones %llu",
         worn ? "worn" : "preview", f.entity, n, digest, f.hips.load(),
         static_cast<unsigned long long>(PoseFollowHits(index)), static_cast<unsigned long long>(f.fitted.load()));
+    if (const float feet = f.moved[0].exchange(0), hands = f.moved[1].exchange(0); feet > 0 || hands > 0)
+        LOG("[cast]   arms and legs fitted: a foot moved up to %.0f cm, a hand up to %.0f cm", feet * 100, hands * 100);
     void* source_model = nullptr;
     LogLegs("its legs", FindComponent(f.entity, "SkinnedModel"));
     if (f.source && ReadMemory(static_cast<char*>(f.source) + 0xC8, &source_model, sizeof(source_model))) LogLegs("its player's", source_model);
@@ -3083,6 +3190,19 @@ bool AttachToHelper(void* part, const void* helper, void* parent, const void* he
 bool EntityHiddenOverride(const void* entity) {
     std::uint64_t flags = 0;
     return entity && ReadMemory(static_cast<const char*>(entity) + 0x98, &flags, sizeof(flags)) && (flags & 4) != 0;
+}
+
+// The player's first-person camera (0xE36B90 in 1.10.89) sets bit 11 of two masks of ModelControl: +0x2138, "the whole model is only a
+// shadow", in a scope, and +0x630, "this part is hidden" (part 17, the head), once the view has reached the eyes, as with X. Both
+// are cleared as it leaves. The second offset of each is the mask as last put on the meshes.
+bool FirstPersonView(const void* player) {
+    void* control = nullptr;
+    if (!player || !ReadPointer(static_cast<const char*>(player) + 0x5720, &control) || !control) return false;
+    for (const int at : {0x2138, 0x2140, 0x630, 0xAC8}) {
+        std::uint64_t mask = 0;
+        if (ReadMemory(static_cast<const char*>(control) + at, &mask, sizeof(mask)) && (mask & 0x800)) return true;
+    }
+    return false;
 }
 
 bool SetEntityCollision(void* entity, bool on) {

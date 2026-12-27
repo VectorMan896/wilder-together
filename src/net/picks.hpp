@@ -56,6 +56,9 @@ public:
         });
     }
     void Clear() { now_.clear(), told_.clear(); }
+    bool Has(std::uint64_t link) const {
+        return std::any_of(now_.begin(), now_.end(), [&](const Pick& p) { return p.link == link; });
+    }
     bool All(std::uint64_t order) const {
         return std::any_of(now_.begin(), now_.end(), [&](const Pick& p) { return p.all && (p.link & kOrderOfLink) == order; });
     }

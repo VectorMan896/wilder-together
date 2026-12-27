@@ -1,290 +1,411 @@
+// Adapted from Stranded Together 2 v0.3.0 (native/mod/features/map.cpp), Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0: see
+// THIRD-PARTY-NOTICES.txt. From there: icons without a marker behind them, where the picture and the title of one are answered, and the
+// free line slots for routes. Changed 2026-12-27: our session, marker message, address search and log; one continent only.
 #include "mod/markers.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "mod/bodies_logic.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
+#include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/map_rules.hpp"
+#include "mod/puppet.hpp"
 #include "mod/session.hpp"
 #include "net/markers.hpp"
 
 namespace ds2coop::markers {
 namespace {
+using namespace map_rules;
 
-// The pool (docs/re/map-markers.md): manager +0x7620 -> 100 DSUserMarkers of 0x70 bytes, slot = set * 20 + n.
-// +0x10 f32 x y z (z again at +0x1C), +0x20 u64 serial, +0x30 bit 0 in use, +0x60 set, +0x61 point, +0x62 kind.
-constexpr std::size_t kSize = 0x70, kPoolPtr = 0x7620;
-constexpr int kSlots = 100;
-using Bytes = std::array<std::uint8_t, kSize>;
-using Pool = std::array<Bytes, kSlots>;
+template <class T>
+T& At(void* p, std::size_t offset) { return *reinterpret_cast<T*>(static_cast<char*>(p) + offset); }
 
-bool Used(const Bytes& b) { return (b[0x30] & 1) != 0; }
-std::uint64_t Serial(const Bytes& b) {
-    std::uint64_t v;
-    std::memcpy(&v, b.data() + 0x20, 8);
-    return v;
-}
-void PosOf(const Bytes& b, float out[3]) { std::memcpy(out, b.data() + 0x10, 12); }
-bool Near(const float a[3], const float b[3]) {
-    return std::fabs(a[0] - b[0]) < 0.05f && std::fabs(a[1] - b[1]) < 0.05f && std::fabs(a[2] - b[2]) < 0.05f;
-}
+using CollectFn = void(__fastcall*)(char* widget);
+using AddFn = bool(__fastcall*)(char* widget, std::uint16_t icon, const float* pos, void* marker, std::uint64_t zero, std::uint64_t id,
+                                std::uint8_t kind, std::uint8_t priority, std::uint16_t as);
+using TitleFn = void(__fastcall*)(char* info, void** title, void** second, void** a, void** b, std::uint8_t c);
+struct alignas(16) Piece { float from[4], to[4], look[4]; };
+struct Pieces { std::int32_t count, capacity; const Piece* data; };
+using LinesFn = void(__fastcall*)(char* lines, float dt);
+using DrawFn = void(__fastcall*)(char* lines, std::int32_t slot, const Pieces* pieces);
+CollectFn g_collect = nullptr;
+TitleFn g_title = nullptr;
+LinesFn g_lines_update = nullptr;
+DrawFn g_line_draw = nullptr;
+void* g_find = nullptr;  // Gate reads it
 
+constexpr std::uint16_t kPorterIcon = 0xF9, kMarkerIcon = 0x110;  // a person; the player's own marker
+constexpr std::uint16_t kSelfIcon = 1;    // "as": the size of your own icon, which the zoom does not take away
+constexpr std::uint8_t kAlways = 9;       // from this priority on the map's filters and zoom do not count
+constexpr std::int32_t kLineSlots = 96;
+constexpr std::size_t kPoolPtr = 0x7620, kHiddenKinds = 0x763C, kOwnKind = 3;
+
+// Made by the game's thread, read by the HUD's jobs.
+struct Icon { std::uint64_t id; float pos[4]; void* title; };
 struct Shown {
-    int player = 0;
-    std::uint8_t their_set = 0;
-    std::vector<net::MarkerPoint> pts;  // as received, by point
-    int my_set = -1;                    // -1: not placed (no free set)
-    std::vector<std::uint64_t> serials;
-    bool user_cleared = false;
+    std::vector<Icon> map, hud;
+    std::vector<std::vector<Piece>> lines;
 };
-std::vector<Shown> g_shown;
-std::vector<net::MarkerPoint> g_want[4];
-std::vector<std::array<float, 3>> g_foreign;  // every partner point placed here this game run (also after a load)
-std::vector<std::array<float, 4>> g_announced;  // (player, marked spot): told in the feed once per game run
-char* g_pool_seen = nullptr;
-unsigned long long g_tick_ms = 0;
-std::size_t g_own_count = ~std::size_t{0};
-int g_lines = 0;
-bool g_off_logged = false, g_fault = false;
-
-bool Foreign(const float p[3]) {
-    for (const auto& f : g_foreign)
-        if (Near(p, f.data())) return true;
-    return false;
+struct Picture {
+    std::uint16_t here = net::kAreaUnknown;
+    std::vector<Icon> players;
+    std::shared_ptr<const Shown> shown;
+};
+std::mutex g_mutex;
+std::shared_ptr<const Picture> g_picture;
+std::atomic<unsigned long long> g_beat{0};
+std::shared_ptr<const Picture> Now() {
+    if (GetTickCount64() - g_beat >= 2000) return nullptr;  // the game's thread is loading or gone: its last picture must not stay
+    std::lock_guard lock(g_mutex);
+    return g_picture;
 }
 
-bool ReadPool(char** mgr, char** pool, Pool* out) {
-    *mgr = nullptr, *pool = nullptr;
-    if (!game::Get().marker_manager || !game::ReadMemory(game::Get().marker_manager, mgr, 8) || !*mgr) return false;
-    if (!game::ReadMemory(*mgr + kPoolPtr, pool, 8) || !*pool) return false;
-    const char* cls = game::ClassName(*pool);
-    if (!cls || std::strcmp(cls, ".?AVDSUserMarker@@") != 0) return false;
-    return game::ReadMemory(*pool, out->data(), sizeof(Pool));
-}
-
-using AddFn = bool(__fastcall*)(void*, const float*, std::uint8_t, int, int, int, std::uint8_t, std::uint8_t);
-using RemoveFn = bool(__fastcall*)(void*, void*, bool);
-
-int CallAdd(char* mgr, const float pos4[4], int set, int point) {
+struct Part {
+    const char* name;
+    std::atomic<bool> on{false};
+};
+Part g_icons{"players and markers"}, g_lines{"routes"};
+template <class F>
+bool Guarded(F&& f) {
     __try {
-        return reinterpret_cast<AddFn>(game::Get().user_marker_add)(mgr, pos4, 0, set, point, -1, 0, 0) ? 1 : 0;
+        f();
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
+        return false;
     }
 }
-int CallRemove(char* mgr, void* slot) {
-    __try {
-        return reinterpret_cast<RemoveFn>(game::Get().user_marker_remove)(mgr, slot, false) ? 1 : 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
+template <class F>
+void Run(Part& part, const char* what, F&& f) {
+    if (Guarded(f) || !part.on.exchange(false)) return;
+    LOG("[markers] FAULT in %s: the others' %s are off for this game run", what, part.name);
+    feed::Post("Co-op: the others' %s on the map are off (a fault)", part.name);
+}
+
+// What the last collecting did, for the log.
+struct Did { std::atomic<unsigned> players{0}, pins{0}, refused{0}, mode{0}, times{0}; } g_on_map, g_in_hud;
+std::atomic<unsigned> g_routes{0}, g_first_slot{0}, g_titles{0}, g_pictures{0};
+
+char* Manager() {
+    char* m = nullptr;
+    return game::ReadMemory(game::Get().marker_manager, &m, 8) ? m : nullptr;
+}
+bool UiMode(std::uint8_t bit) { return reinterpret_cast<bool(__fastcall*)(std::uint8_t)>(game::Get().ui_mode_has)(bit); }
+// When the game leaves out your own markers, theirs go as well.
+bool Hidden() {
+    char* state = *static_cast<char**>(game::Get().game_state_global);
+    char* m = Manager();
+    return !state || !m || (At<std::uint32_t>(state, 0x168) & 0x100020) || UiMode(0x16) || (At<std::uint8_t>(m, kHiddenKinds + kOwnKind) & 1);
+}
+void Add(char* widget, const std::vector<Icon>& icons, std::uint16_t type, std::uint8_t priority, std::uint16_t as, unsigned* added, unsigned* refused) {
+    for (const Icon& i : icons) {
+        alignas(16) float pos[4];
+        std::memcpy(pos, i.pos, sizeof(pos));
+        ++*(reinterpret_cast<AddFn>(game::Get().map_icon_add)(widget, type, pos, nullptr, 0, i.id, 0, priority, as) ? added : refused);
     }
 }
 
-void Fault(const char* what) {
-    g_fault = true;
-    LOG("[markers] FAULT in the game's marker %s: partner markers off for this game run", what);
-    feed::Post("Co-op: partner map markers turned off (a fault)");
-}
-
-bool Owned(const Bytes& b) {  // a slot of the local player's own (not a partner's shown here)
-    if (!Used(b)) return false;
-    const std::uint64_t s = Serial(b);
-    for (const Shown& sh : g_shown)
-        if (std::find(sh.serials.begin(), sh.serials.end(), s) != sh.serials.end()) return false;
-    float p[3];
-    PosOf(b, p);
-    return !Foreign(p);
-}
-
-void SendOwn(const Pool& pool) {
-    net::Markers m;
-    for (const Bytes& b : pool) {
-        if (!Owned(b) || b[0x60] >= net::kMarkerSets || b[0x61] >= net::kMarkerPoints) continue;
-        net::MarkerPoint p;
-        p.set = b[0x60], p.point = b[0x61], p.kind = b[0x62];
-        PosOf(b, p.pos);
-        m.points.push_back(p);
-    }
-    std::sort(m.points.begin(), m.points.end(), [](const auto& a, const auto& b) {
-        return a.set != b.set ? a.set < b.set : a.point < b.point;
-    });
-    if (m.points.size() != g_own_count && g_lines++ < 300)
-        LOG("[markers] your map markers: %zu point(s)%s", m.points.size(),
-            m.points.size() > net::kMarkersMax ? " (only the first 40 are sent)" : "");
-    g_own_count = m.points.size();
-    if (session::MyPlayer() >= 0) session::PublishLocalMarkers(m);
-}
-
-bool SameSet(const Pool& pool, int set, const std::vector<net::MarkerPoint>& pts, std::vector<std::uint64_t>* serials) {
-    std::vector<const Bytes*> in;
-    for (const Bytes& b : pool)
-        if (Used(b) && b[0x60] == set) in.push_back(&b);
-    if (in.size() != pts.size() || in.empty()) return false;
-    serials->clear();
-    for (const net::MarkerPoint& p : pts) {
-        bool found = false;
-        for (const Bytes* b : in) {
-            float q[3];
-            PosOf(*b, q);
-            if (Near(q, p.pos)) {
-                serials->push_back(Serial(*b));
-                found = true;
-                break;
-            }
+// The game collects all icons anew every time, for the HUD and for the map (HUD jobs).
+void __fastcall CollectDetour(char* widget) {
+    g_collect(widget);
+    if (!g_icons.on) return;
+    const auto p = Now();
+    if (!p) return;
+    Run(g_icons, "the map's icons", [&] {
+        const std::uint32_t bits = At<std::uint32_t>(widget, 0x10);
+        const std::uint8_t chosen = bits >> 9 & 1 ? 10 : 0;  // as your own have it: in some views the cursor passes the others by
+        const bool map = bits >> 7 & 1;
+        unsigned players = 0, pins = 0, refused = 0;
+        std::uint8_t mode = 0;
+        if (map) {
+            char* data = At<char*>(widget, 8);
+            char* region = At<char*>(data, 0x448);
+            mode = At<std::uint8_t>(data, 0x20);
+            if ((region ? At<std::uint16_t>(region, 0x20) : p->here) != p->here || !ModeHasIcons(mode, At<std::uint32_t>(data, 0x30))) return;
+            if (!(bits >> 10 & 1))  // that bit: a view without yourself
+                Add(widget, p->players, kPorterIcon, std::max(chosen, kAlways), kSelfIcon, &players, &refused);
+            if (p->shown && !Hidden()) Add(widget, p->shown->map, kMarkerIcon, chosen, 0, &pins, &refused);
+        } else if (p->shown && !Hidden() && !UiMode(0x2C)) {
+            Add(widget, p->shown->hud, kMarkerIcon, chosen, 0, &pins, &refused);
         }
-        if (!found) return false;
+        Did& d = map ? g_on_map : g_in_hud;
+        d.players = players, d.pins = pins, d.refused = refused, d.mode = mode, ++d.times;
+    });
+}
+
+// The one place all titles come from: map card, compass, HUD.
+void __fastcall TitleDetour(char* info, void** title, void** second, void** a, void** b, std::uint8_t c) {
+    const auto icon = At<std::uint16_t>(info, 4);
+    const auto id = At<std::uint64_t>(info, 8);
+    g_title(info, title, second, a, b, c);
+    if (!g_icons.on || !((icon == kPorterIcon && IsPlayer(id)) || (icon == kMarkerIcon && IsPin(id)))) return;
+    const auto p = Now();
+    if (!p) return;
+    void* text = nullptr;
+    const auto find = [&](const std::vector<Icon>& list) {
+        for (const Icon& i : list)
+            if (i.id == id) text = i.title;
+    };
+    find(p->players);
+    if (p->shown) find(p->shown->map), find(p->shown->hud);
+    if (!text) return;
+    Run(g_icons, "an icon's title", [&] {
+        reinterpret_cast<void*(__fastcall*)(void**, void* const*)>(game::Get().string_assign)(title, &text);
+        ++g_titles;
+    });
+}
+
+// The game asks for a marker's set, point and number to choose the picture of its icon. Only for ids of ours: see Gate.
+const std::uint8_t* __fastcall Answer(void*, std::uint8_t, std::uint64_t id) {
+    static const auto stand_ins = [] {
+        std::array<std::array<std::uint8_t, kSlotSize>, kPictures> p{};
+        for (unsigned i = 0; i < kPictures; ++i) {
+            p[i][0x60] = static_cast<std::uint8_t>(i / (kLastNumber + 1));
+            p[i][0x61] = 1;  // with 0 the number of points in your own set would count
+            p[i][0x62] = static_cast<std::uint8_t>(i % (kLastNumber + 1));
+        }
+        return p;
+    }();
+    ++g_pictures;
+    return stand_ins[PictureOf(id)].data();
+}
+bool HookFind(void* target) {
+    const auto code = Gate(&g_find, reinterpret_cast<const void*>(&Answer));
+    void* at = VirtualAlloc(nullptr, code.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!at) return false;
+    std::memcpy(at, code.data(), code.size());
+    DWORD before;
+    return VirtualProtect(at, code.size(), PAGE_EXECUTE_READ, &before) && FlushInstructionCache(GetCurrentProcess(), at, code.size()) &&
+           hooks::CreateRaw("marker_find", target, at, &g_find);
+}
+
+// One slot takes a whole route. The game hides all slots behind its own last one, and a line that is drawn shows its slot again.
+thread_local std::int32_t t_free = -1;  // the first slot the update that is running has not used; -1: none runs
+void __fastcall DrawDetour(char* lines, std::int32_t slot, const Pieces* pieces) {
+    if (t_free >= 0) t_free = std::max(t_free, slot + 1);
+    g_line_draw(lines, slot, pieces);
+}
+void __fastcall LinesDetour(char* lines, float dt) {
+    t_free = 0;
+    g_lines_update(lines, dt);
+    std::int32_t slot = std::exchange(t_free, -1);
+    if (!g_lines.on) return;
+    const auto p = Now();
+    if (!p || !p->shown || p->shown->lines.empty()) return;
+    Run(g_lines, "the map's routes", [&] {
+        char* data = reinterpret_cast<char*(__fastcall*)()>(game::Get().map_data_get)();
+        if (!data) return;
+        const auto mode = At<std::uint8_t>(data, 0x20);
+        const auto flags = At<std::uint32_t>(data, 0x24);
+        if (!(flags & 8) || !ModeHasIcons(mode, At<std::uint32_t>(data, 0x30))) return;
+        if (At<std::uint16_t>(data, mode == 4 && flags & 0x10 ? 0x4B2 : 0x462) != p->here || Hidden()) return;
+        g_first_slot = static_cast<unsigned>(slot);
+        unsigned drawn = 0;
+        for (const auto& pieces : p->shown->lines) {
+            if (slot >= kLineSlots) break;
+            const Pieces all{static_cast<std::int32_t>(pieces.size()), static_cast<std::int32_t>(pieces.size()), pieces.data()};
+            g_line_draw(lines, slot++, &all);
+            ++drawn;
+        }
+        g_routes = drawn;
+    });
+}
+
+// ---- the game's thread
+Place g_places[session::kMaxPlayers];
+std::vector<MarkerPoint> g_theirs[session::kMaxPlayers], g_own;
+bool g_there[session::kMaxPlayers] = {};
+std::shared_ptr<const Shown> g_shown;
+bool g_changed = false, g_was_in = false;
+unsigned long long g_next = 0, g_next_log = 0;
+int g_log_lines = 0;
+bool MayLog() { return g_log_lines < 300 && ++g_log_lines; }
+
+// The game's strings are counted, and the map may hold one for long: each text is made once and stays.
+void* TitleOf(const std::string& text) {
+    if (!g_icons.on) return nullptr;
+    static std::map<std::string, void*> made;
+    void*& s = made[text];
+    if (!s)
+        Run(g_icons, "making a title", [&] {
+            reinterpret_cast<void*(__fastcall*)(void**, const char*, int)>(game::Get().string_from_chars)(&s, text.c_str(), static_cast<int>(text.size()));
+        });
+    return s;
+}
+
+bool ReadOwn(std::uint16_t here) {
+    static std::uint8_t pool[kSlots * kSlotSize];
+    char *m = Manager(), *at = nullptr;
+    if (!m || !game::ReadMemory(m + kPoolPtr, &at, 8) || !at) return false;
+    const char* cls = game::ClassName(at);
+    if (!cls || std::strcmp(cls, ".?AVDSUserMarker@@") != 0 || !game::ReadMemory(at, pool, sizeof(pool))) return false;
+    auto own = Own(pool, here);
+    if (own != g_own) {
+        g_changed = true;
+        if (own.size() != g_own.size() && MayLog())
+            LOG("[markers] your map markers here: %zu point(s)%s", own.size(), own.size() > net::kMarkersMax ? " (only 40 are sent)" : "");
+        g_own = std::move(own);
     }
     return true;
 }
 
-void Remove(char* mgr, char* pool_ptr, const Pool& pool, const Shown& s, const char* why) {
-    int removed = 0;
-    for (int i = 0; i < kSlots; ++i) {
-        if (!Used(pool[i]) || std::find(s.serials.begin(), s.serials.end(), Serial(pool[i])) == s.serials.end()) continue;
-        const int r = CallRemove(mgr, pool_ptr + i * kSize);
-        if (r < 0) return Fault("remove");
-        removed += r;
-    }
-    if (g_lines++ < 300)
-        LOG("[markers] %s's set %u taken off your map (%s): %d point(s) removed from your set %d",
-            session::DisplayName(s.player).c_str(), s.their_set, why, removed, s.my_set);
+void Send(std::vector<MarkerPoint> points) {
+    net::Markers m;
+    m.points = std::move(points);
+    if (session::MyPlayer() >= 0) session::PublishLocalMarkers(m);
 }
 
-void Place(char* mgr, const Pool& pool, Shown& s, bool announce) {
-    for (int k = 0; k < net::kMarkerSets; ++k)  // already on the map (restored by a load): adopted
-        if (SameSet(pool, k, s.pts, &s.serials)) {
-            s.my_set = k;
-            if (g_lines++ < 300)
-                LOG("[markers] %s's set %u is already on your map (your set %d): kept", session::DisplayName(s.player).c_str(),
-                    s.their_set, k);
-            return;
+// Told in the feed once per spot and game run.
+void Announce(int player, const std::vector<MarkerPoint>& points) {
+    static std::vector<std::array<float, 3>> told;
+    for (const auto& set : Sets(points)) {
+        if (set.empty()) continue;
+        const std::array<float, 3> key{static_cast<float>(player), set.back().pos[0], set.back().pos[1]};
+        if (std::find(told.begin(), told.end(), key) != told.end() || told.size() >= 256) continue;
+        told.push_back(key);
+        feed::Post("%s placed a map marker", session::DisplayName(player).c_str());
+    }
+}
+
+void Choose(const double me[3]) {
+    std::vector<Theirs> all;
+    std::string names[session::kMaxPlayers];
+    for (int i = 0; i < session::kMaxPlayers; ++i)
+        if (g_there[i] && !g_theirs[i].empty()) all.push_back({i, g_theirs[i]}), names[i] = session::DisplayName(i);
+    const auto icons = [&](const std::vector<Pin>& pins) {
+        std::vector<Icon> out;
+        for (const Pin& p : pins) {
+            void* title = TitleOf(Title(names[p.player], p.at.set, p.number));
+            if (title) out.push_back({p.id(), {p.at.pos[0], p.at.pos[1], p.at.pos[2], p.at.pos[2]}, title});
         }
-    int free_set = -1;
-    for (int k = net::kMarkerSets - 1; k >= 0 && free_set < 0; --k) {
-        bool used = false;
-        for (const Bytes& b : pool) used |= Used(b) && b[0x60] == k;
-        if (!used) free_set = k;
+        return out;
+    };
+    auto shown = std::make_shared<Shown>();
+    const Choice c = map_rules::Choose(all, g_own);
+    shown->map = icons(c.pins);
+    shown->hud = icons(ForHud(map_rules::Choose(all, g_own, ~std::size_t{0}).pins, me));
+    for (const auto& line : c.lines) {
+        auto& pieces = shown->lines.emplace_back();
+        for (std::size_t i = 0; i + 1 < line.size(); ++i) {
+            const float *a = line[i].pos, *b = line[i + 1].pos;
+            pieces.push_back({{a[0], a[1], a[2], a[2]}, {b[0], b[1], b[2], b[2]}, {1, 1, 1, 1}});
+        }
     }
-    if (free_set < 0) {
-        if (s.my_set != -2 && g_lines++ < 300)
-            LOG("[markers] %s's set %u not shown: all 5 of your marker sets are in use", session::DisplayName(s.player).c_str(),
-                s.their_set);
-        s.my_set = -2;  // retried each tick, logged once
-        return;
+    static std::array<std::size_t, 4> last{};
+    const std::array<std::size_t, 4> now{all.size(), shown->map.size(), shown->hud.size(), shown->lines.size()};
+    if (now != last && MayLog())
+        LOG("[markers] of the others now: markers of %zu player(s), %zu icon(s) for the map, %zu for the HUD, %zu route(s)", now[0], now[1], now[2], now[3]);
+    last = now;
+    g_shown = std::move(shown);
+}
+
+// Every 2 s, what the game's own collecting took since; a line when it is another result.
+void LogDid(unsigned long long now) {
+    if (now < g_next_log) return;
+    g_next_log = now + 2000;
+    static std::array<unsigned, 5> map_was{};
+    static std::array<unsigned, 2> hud_was{};
+    if (g_on_map.times.exchange(0)) {
+        const std::array<unsigned, 5> is{g_on_map.players, g_on_map.pins, g_on_map.refused, g_routes.exchange(0), g_on_map.mode};
+        if (is != map_was && MayLog())
+            LOG("[markers] on the map: %u player(s) and %u marker(s) added, %u refused, %u route(s) drawn from slot %u (map mode %u); so far %u title(s), %u picture(s)",
+                is[0], is[1], is[2], is[3], g_first_slot.load(), is[4], g_titles.load(), g_pictures.load());
+        map_was = is;
     }
-    int added = 0;
-    for (std::size_t i = 0; i < s.pts.size() && i < net::kMarkerPoints; ++i) {
-        const float pos4[4] = {s.pts[i].pos[0], s.pts[i].pos[1], s.pts[i].pos[2], s.pts[i].pos[2]};
-        const int r = CallAdd(mgr, pos4, free_set, static_cast<int>(i));
-        if (r < 0) return Fault("add");
-        added += r;
-        if (g_foreign.size() < 512) g_foreign.push_back({s.pts[i].pos[0], s.pts[i].pos[1], s.pts[i].pos[2]});
+    if (g_in_hud.times.exchange(0)) {
+        const std::array<unsigned, 2> is{g_in_hud.pins, g_in_hud.refused};
+        if (is != hud_was && MayLog()) LOG("[markers] in the HUD: %u marker(s) added, %u refused", is[0], is[1]);
+        hud_was = is;
     }
-    s.my_set = free_set;
-    Pool now{};
-    char *m2 = nullptr, *p2 = nullptr;
-    s.serials.clear();
-    if (ReadPool(&m2, &p2, &now))
-        for (const Bytes& b : now)
-            if (Used(b) && b[0x60] == free_set) s.serials.push_back(Serial(b));
-    if (g_lines++ < 300)
-        LOG("[markers] %s's set %u shown on your map as your set %d: %d of %zu point(s) added (last at %.1f %.1f %.1f)",
-            session::DisplayName(s.player).c_str(), s.their_set, free_set, added, s.pts.size(), s.pts.back().pos[0],
-            s.pts.back().pos[1], s.pts.back().pos[2]);
-    const std::array<float, 4> key{static_cast<float>(s.player), s.pts.back().pos[0], s.pts.back().pos[1], s.pts.back().pos[2]};
-    if (std::find(g_announced.begin(), g_announced.end(), key) != g_announced.end()) announce = false;
-    else if (g_announced.size() < 256) g_announced.push_back(key);
-    if (announce && added) feed::Post("%s placed a map marker", session::DisplayName(s.player).c_str());
 }
 
 }  // namespace
 
-void Tick(unsigned long long now) {
-    const game::Addresses& g = game::Get();
-    if (g_fault) return;
-    if (!g.user_marker_add || !g.user_marker_remove || !g.marker_manager) {
-        if (!g_off_logged) LOG("[markers] off: the game's marker add or remove was not found");
-        g_off_logged = true;
+void Install() {
+    const auto& a = game::Get();
+    const bool common = a.marker_manager && a.game_state_global && a.ui_mode_has;
+    if (common && a.map_icons_collect && a.map_icon_add && a.map_icon_title && a.marker_find && a.string_from_chars && a.string_assign)
+        g_icons.on = HookFind(a.marker_find) && hooks::Create("map_icon_title", a.map_icon_title, &TitleDetour, &g_title) &&
+                     hooks::Create("map_icons_collect", a.map_icons_collect, &CollectDetour, &g_collect);
+    // First what counts the game's slots: without it ours would overwrite them.
+    if (common && a.map_data_get && a.map_line_draw && a.map_lines_update)
+        g_lines.on = hooks::Create("map_line_draw", a.map_line_draw, &DrawDetour, &g_line_draw) &&
+                     hooks::Create("map_lines_update", a.map_lines_update, &LinesDetour, &g_lines_update);
+    for (const Part* p : {&g_icons, &g_lines}) LOG("[markers] the others' %s on the map: %s", p->name, p->on ? "on" : "OFF (an address or a hook is missing)");
+}
+
+void Tick(unsigned long long now, bool in_world) {
+    const int me = session::MyPlayer();
+    if (!in_world || me < 0) {  // a load: the others take yours away until you are back
+        if (std::exchange(g_was_in, false)) {
+            Send({});
+            g_own.clear();
+            g_shown = nullptr;
+            for (int i = 0; i < session::kMaxPlayers; ++i) g_places[i] = {}, g_there[i] = false, g_theirs[i].clear();
+            std::lock_guard lock(g_mutex);
+            g_picture = nullptr;
+        }
         return;
     }
-    if (now - g_tick_ms < 500) return;
-    g_tick_ms = now;
-    char *mgr = nullptr, *pool_ptr = nullptr;
-    Pool pool{};
-    if (!ReadPool(&mgr, &pool_ptr, &pool)) return;
-    if (pool_ptr != g_pool_seen) {  // a load remade the pool: what was shown is gone or restored (adopted below)
-        if (g_pool_seen && !g_shown.empty() && g_lines++ < 300)
-            LOG("[markers] the marker pool was remade (a load): partner markers placed again or kept");
-        g_shown.clear();
-        g_pool_seen = pool_ptr;
-    }
-    // 1. The partners' lists (all cleared when they leave or the session ends).
-    const int me = session::MyPlayer();
-    for (int p = 0; p < 4; ++p) {
-        net::Markers m;
-        if (me >= 0 && p != me && session::TakePartnerMarkers(p, &m)) g_want[p] = std::move(m.points);
-        if (me < 0 || p == me || !session::PlayerConnected(p)) g_want[p].clear();
-    }
-    std::map<std::pair<int, int>, std::vector<net::MarkerPoint>> want;
-    for (int p = 0; p < 4; ++p)
-        for (const net::MarkerPoint& pt : g_want[p]) want[{p, pt.set}].push_back(pt);
-    for (auto& [k, v] : want)
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.point < b.point; });
-    // 2. What is shown and no longer wanted (or changed) comes off; a set you cleared yourself stays off.
-    for (auto it = g_shown.begin(); it != g_shown.end();) {
-        const auto w = want.find({it->player, it->their_set});
-        const bool same = w != want.end() && w->second == it->pts;
-        if (it->my_set >= 0 && !it->user_cleared) {
-            bool any = false;
-            for (const Bytes& b : pool)
-                any |= Used(b) && std::find(it->serials.begin(), it->serials.end(), Serial(b)) != it->serials.end();
-            if (!any) {
-                it->user_cleared = true;
-                if (g_lines++ < 300)
-                    LOG("[markers] %s's set %u was cleared from your map: kept off until they change it",
-                        session::DisplayName(it->player).c_str(), it->their_set);
-            }
+    if (!std::exchange(g_was_in, true)) g_next = 0;
+    auto p = std::make_shared<Picture>();
+    p->here = game::CurrentArea();
+    for (int i = 0; i < session::kMaxPlayers; ++i) {
+        if (i == me) continue;
+        const auto peer = session::ReadParty(i);
+        const bool connected = session::PlayerConnected(i);
+        const bool there = connected && peer.pose_ms && now < peer.pose_ms + 5000 && (peer.pose.flags & net::Pose::kHasEntity);
+        if (std::exchange(g_there[i], there) != there) {
+            g_changed = true;
+            if (MayLog()) LOG("[markers] %s is %s your map", session::DisplayName(i).c_str(), there ? "on" : "off");
         }
-        if (same) {
-            ++it;
+        if (net::Markers m; session::TakePartnerMarkers(i, &m) && m.points != g_theirs[i]) g_theirs[i] = std::move(m.points), g_changed = true;
+        if (!connected && !g_theirs[i].empty()) g_theirs[i].clear(), g_changed = true;
+        if (!there) {
+            g_places[i] = {};
             continue;
         }
-        if (it->my_set >= 0 && !it->user_cleared) Remove(mgr, pool_ptr, pool, *it, w == want.end() ? "cleared or left" : "changed");
-        if (g_fault) return;
-        it = g_shown.erase(it);
+        See(g_places[i], peer.pose, puppet::InRoom(bodies::SlotOfPlayer(i + 1, me + 1)));
+        if (!g_places[i].known || !g_icons.on) continue;
+        const double* at = g_places[i].pos;
+        const float x = static_cast<float>(at[0]), y = static_cast<float>(at[1]), z = static_cast<float>(at[2]);
+        if (void* title = TitleOf(session::DisplayName(i))) p->players.push_back({PlayerId(i), {x, y, z, z}, title});
     }
-    // 3. New or changed partner sets go on (the pool read again: step 2 may have freed sets).
-    if (!ReadPool(&mgr, &pool_ptr, &pool)) return;
-    bool placed = false;
-    for (const auto& [k, pts] : want) {
-        auto it = std::find_if(g_shown.begin(), g_shown.end(),
-                               [&](const Shown& s) { return s.player == k.first && s.their_set == k.second; });
-        if (it == g_shown.end()) {
-            Shown s;
-            s.player = k.first, s.their_set = static_cast<std::uint8_t>(k.second), s.pts = pts;
-            g_shown.push_back(std::move(s));
-            it = std::prev(g_shown.end());
-            Place(mgr, pool, *it, true);
-            placed = true;
-        } else if (it->my_set == -2) {
-            Place(mgr, pool, *it, true);
-            placed = true;
-        }
-        if (g_fault) return;
-        if (placed && !ReadPool(&mgr, &pool_ptr, &pool)) return;
-        placed = false;
+    if (now >= g_next) {
+        g_next = now + 500;
+        if (ReadOwn(p->here)) Send(g_own);
     }
-    // 4. Yours to the others (partner markers shown here are left out).
-    SendOwn(pool);
+    static unsigned long long s_chosen = 0;
+    if (g_changed || now - s_chosen >= 500) {  // the nearest ones change as you walk, a name can come late
+        if (g_changed)
+            for (int i = 0; i < session::kMaxPlayers; ++i)
+                if (g_there[i]) Announce(i, g_theirs[i]);
+        g_changed = false, s_chosen = now;
+        game::WorldTransform at{};
+        game::GetWorldTransform(game::LocalPlayerEntity(), &at);
+        Choose(at.pos);
+    }
+    p->shown = g_shown;
+    std::shared_ptr<const Picture> old = std::move(p);  // the last reader frees it, outside the lock
+    {
+        std::lock_guard lock(g_mutex);
+        g_picture.swap(old);
+    }
+    g_beat = GetTickCount64();
+    LogDid(now);
 }
 
 }  // namespace ds2coop::markers

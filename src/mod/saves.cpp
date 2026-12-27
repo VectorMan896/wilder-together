@@ -15,6 +15,7 @@
 #include <system_error>
 #include <vector>
 
+#include "mod/feed.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -34,8 +35,9 @@ std::atomic<bool> g_blocked{false};
 std::atomic<long> g_skipped{0};
 constexpr std::uint8_t kSaveOk = 2;
 
-// The backup at the guest's first connection: saves wait for it (the save worker thread waits, the game goes on).
+// The backup at the first connection, a guest's or the host's: saves wait for it (the save worker thread waits, the game goes on).
 std::atomic<bool> g_backup_started{false};
+std::atomic<bool> g_backup_host{false};  // the host's: its saves are written also when the backup fails, or its night would be lost
 std::atomic<HANDLE> g_backup_done{nullptr};  // manual-reset event, set when the backup ended (or was never needed)
 std::atomic<bool> g_partner_body{false};
 std::atomic<int> g_my_player{-1}, g_others{0}, g_bodies{0};  // NoteSession
@@ -64,12 +66,14 @@ bool IsProfile(void* job) {
 bool Skip(void* job, const char* what) {
     if (g_backup_started.load(std::memory_order_acquire)) {
         const HANDLE done = g_backup_done.load(std::memory_order_acquire);
-        if (!done) return !IsProfile(job);  // starting, or event creation failed
-        if (WaitForSingleObject(done, 0) != WAIT_OBJECT_0) {
-            // The backup is copying the save files: this save waits for it, at most 2 minutes. Not done by then: this
+        const bool host = g_backup_host.load(std::memory_order_acquire);
+        if (!done && !host) return !IsProfile(job);  // starting, or event creation failed
+        if (done && WaitForSingleObject(done, 0) != WAIT_OBJECT_0) {
+            // The backup is copying the save files: this save waits for it, at most 2 minutes (the host 20 s,
+            // then it is written). Not done by then: this
             // save is skipped (the save on disk is kept), never written over an unbacked-up save (review 2026-12-13).
             LOG("[save] a save waits for the backup to finish");
-            if (WaitForSingleObject(done, 120000) != WAIT_OBJECT_0) {
+            if (WaitForSingleObject(done, host ? 20000 : 120000) != WAIT_OBJECT_0 && !host) {
                 LOG("[save] the backup is still not done after 2 minutes: this save skipped (the save on disk is kept)");
                 return !IsProfile(job);
             }
@@ -121,20 +125,22 @@ bool MakeBackup() {
     swprintf_s(stamp, L"%04u-%02u-%02u %02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     const fs::path backups = root / L"ds2coop-backups";
     const fs::path dest = backups / stamp;
+    std::vector<std::wstring> names;
+    for (const auto& d : fs::directory_iterator(backups, ec))
+        if (const std::wstring n = d.path().filename().wstring(); d.is_directory(ec) && BackupStamp(n)) names.push_back(n);
+    if (!names.empty())
+        if (const std::wstring last = *std::max_element(names.begin(), names.end()); SavesUnchanged(root, backups / last)) {
+            LOG("[save] backup: no save has changed since %ls, that copy stands", last.c_str());
+            return true;
+        }
     const unsigned files = CopyAccounts(root, dest);
     if (!files) return false;
     LOG("[save] backup: %u file(s) copied to %ls", files, dest.c_str());
-    // Only folders named like this code names them ("YYYY-MM-DD HH-MM-SS") are removed, oldest first.
-    std::vector<fs::path> old;
-    for (const auto& d : fs::directory_iterator(backups, ec)) {
-        const std::wstring n = d.path().filename().wstring();
-        if (d.path() != dest && d.is_directory(ec) && BackupStamp(n))
-            old.push_back(d.path());
-    }
-    std::sort(old.begin(), old.end());
-    for (std::size_t i = 0; i + 4 < old.size(); ++i) {
-        fs::remove_all(old[i], ec);
-        if (!ec) LOG("[save] backup: the old backup %ls removed (5 kept)", old[i].filename().c_str());
+    // Only folders named like this code names them ("YYYY-MM-DD HH-MM-SS") are removed.
+    names.push_back(stamp);
+    for (const std::wstring& n : OldBackups(names)) {
+        fs::remove_all(backups / n, ec);
+        if (!ec) LOG("[save] backup: the old backup %ls removed", n.c_str());
     }
     return true;
 }
@@ -146,7 +152,10 @@ DWORD WINAPI BackupThread(void*) {
     } catch (const std::exception& e) {
         LOG("[save] backup failed: %s", e.what());
     }
-    if (!complete) {
+    if (!complete && g_backup_host.load()) {
+        LOG("[save] backup FAILED: the host's saves are written all the same");
+        feed::Post("Your saves could not be copied before this session");
+    } else if (!complete) {
         g_blocked.store(true);
         LOG("[save] backup incomplete: saves blocked for this run");
     }
@@ -175,21 +184,23 @@ void BlockUntilExit() {
     LOG("[save] guest session: the game's saves are not written until it is closed (profile.dat still is)");
 }
 
-void BackupThenSave() {
+void BackupThenSave(bool host) {
+    if (g_blocked.load()) return;  // nothing is written (a second copy of the game)
+    if (host && !g_backup_started.load()) g_backup_host.store(true, std::memory_order_release);
     if (g_backup_started.exchange(true)) return;  // once per game run
     const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!done) {
-        g_blocked.store(true);
-        LOG("[save] backup event creation failed: saves blocked for this run");
+        if (!host) g_blocked.store(true);
+        LOG("[save] backup event creation failed: %s", host ? "no backup" : "saves blocked for this run");
         return;
     }
     g_backup_done.store(done, std::memory_order_release);
-    LOG("[save] guest session: your game saves as usual; your saves are backed up first");
+    LOG("[save] %s session: your game saves as usual; your saves are backed up first", host ? "host" : "guest");
     if (HANDLE th = CreateThread(nullptr, 0, &BackupThread, nullptr, 0, nullptr)) {
         CloseHandle(th);
     } else {
-        LOG("[save] backup: could not start (error %lu): saves are not written this session instead", GetLastError());
-        g_blocked.store(true);
+        LOG("[save] backup: could not start (error %lu)%s", GetLastError(), host ? "" : ": saves are not written this session instead");
+        if (!host) g_blocked.store(true);
         SetEvent(done);
     }
 }

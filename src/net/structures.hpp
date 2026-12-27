@@ -10,6 +10,7 @@
 //   length of its owner's name, the name's bytes in state (24) and rot[1..3] (3 in each, as a whole number)
 //   one that takes materials (HasMaterials) also has an event with flag 4 and guid[8] = 0: state = the 6 amounts put into
 //   it so far, i32. With guid[8] = 1 it stands alone: what a guest just put in, for the host to add to its total
+//   the map (continent) it stands on: in the flag 3 event, guid[12..13], 0 not known
 //   the likes it has: in the flag 3 event, rot[4] the low 20 bits and rot[5] the rest. An event with flag 3 and guid[8] = 1
 //   stands alone: state[0..3] the likes it just got in a guest's game, i32, for the host to add to its total
 #include <array>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "net/events.hpp"
+#include "net/pose.hpp"
 
 namespace ds2coop::net {
 
@@ -39,6 +41,7 @@ using Materials = std::array<std::int32_t, 6>;  // amounts by the game's materia
 struct Structure {
     std::uint8_t kind = 0, level = 1;
     std::uint32_t id = 0;  // in the game of the player who placed it
+    std::uint16_t area = kAreaUnknown;  // the map it stands on: both have places at the same coordinates
     double pos[3] = {};
     float rot[9] = {};
     std::array<std::uint8_t, 24> state{};

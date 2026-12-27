@@ -21,7 +21,8 @@ void BlockUntilExit();
 // Any thread: the guest's first connection with guest_saves=1: back up the save files (a thread; saves wait for it),
 // then saves are written as usual. Once per game run. Each later save is logged, with whether the partner's copy was
 // in the world when it was written.
-void BackupThenSave();
+// The host's too, at its first guest (the owner, 2026-12-27): there a failed backup never stops a save.
+void BackupThenSave(bool host = false);
 // Game thread, every frame: whether the partner's copy exists in this world (for the save log).
 void NotePartnerBody(bool present);
 // Game thread, every frame: this game's player number (0 the host, 1..3 a guest, -1 no session), how many other

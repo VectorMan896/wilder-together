@@ -50,7 +50,7 @@ const char kDefaultConfigText[] =
     "power_key=F\n"
     "\n"
     "; guest only: 1 = your game saves as usual while connected (your saves are first backed up into\n"
-    "; Documents\\DEATH STRANDING 2 - ON THE BEACH\\ds2coop-backups, the last 5 kept);\n"
+    "; Documents\\DEATH STRANDING 2 - ON THE BEACH\\ds2coop-backups);\n"
     "; 0 = it saves nothing from your first connection until you close the game\n"
     "guest_saves=1\n"
     "\n"
@@ -123,6 +123,9 @@ const char kDefaultConfigText[] =
     "; each game: 1 = after an update, what is new and the known issues show once in the game's own dialog; 0 = never\n"
     "welcome=1\n"
     "\n"
+    "; each game: 1 = listen together: a song one player starts plays for the others who have this on too\n"
+    "listen_together=0\n"
+    "\n"
     "; each game: your suit's light colour, as the others see it too: 0 = by player number (host blue, guests purple\n"
     "; and amber), 1 blue, 2 purple, 3 amber, 4 teal, 5 green, 6 red, 7 pink, 8 yellow, 9 lime, 10 white.\n"
     "; The Settings tab of the menu changes it\n"
@@ -178,6 +181,10 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             else c.port = static_cast<std::uint16_t>(p);
         } else if (k == "host_address") {
             c.host_address = v;
+        } else if (k == "listen_together") {
+            if (v == "0") c.listen_together = false;
+            else if (v == "1") c.listen_together = true;
+            else warn("listen_together: '" + v + "' is not 0 or 1");
         } else if (k == "steam") {
             if (v == "0") c.steam = false;
             else if (v == "1") c.steam = true;
@@ -372,6 +379,7 @@ std::string UpdateConfigText(const std::string& text, const Config& c) {
         {"role", role}, {"port", std::to_string(c.port)}, {"host_address", c.host_address}, {"join_code", c.join_code},
         {"steam", c.steam ? "1" : "0"}, {"steam_code", c.steam_code},
         {"friendly_fire", c.friendly_fire ? "1" : "0"}, {"welcome", c.welcome ? "1" : "0"},
+        {"listen_together", c.listen_together ? "1" : "0"},
         {"suit_colour", std::to_string(c.suit_colour)}, {"power_key", c.power_key}};
     bool done[std::size(keys)] = {};
     const std::string nl = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";

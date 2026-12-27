@@ -221,6 +221,7 @@ void ShareYours(void* obj, std::uint8_t kind) {
     m.s.kind = kind;
     m.s.level = Rd<std::uint8_t>(obj, 0x70);
     m.s.id = m.local = Rd<std::uint32_t>(obj, 0x6C);
+    m.s.area = Rd<std::uint16_t>(obj, 0x72);  // where it is made (0x12CD1F0)
     game::WorldTransform xf{};
     if (!game::ReadMemory(static_cast<const char*>(obj) + 0x18, &xf, sizeof(xf))) return;
     std::memcpy(m.s.pos, xf.pos, sizeof(m.s.pos));
@@ -1078,6 +1079,7 @@ void Apply(int player, const net::WorldEvent& e, bool add) {
     if (host && !removed && it != g_theirs.end()) net::RaiseMaterials(&it->s.materials, t.s.materials), it->s.likes = std::max(it->s.likes, t.s.likes);
     if (!removed && it != g_theirs.end() && it->from_file) {  // its player's world has it: so does this one
         it->from_file = it->absent = false;
+        it->s.area = t.s.area;  // a line of an older build has none
     }
     if (!removed && it != g_theirs.end() && it->rest_ms && net::NeedsRemake(it->s, t.s)) {
         it->s = t.s;  // it fell here by itself: looked at once it has had the time
@@ -1117,6 +1119,7 @@ void Apply(int player, const net::WorldEvent& e, bool add) {
 namespace {
 
 bool Near(const net::Structure& s, const double* me) {
+    if (net::OtherMap(s.area, game::CurrentArea())) return false;
     const double d[3] = {s.pos[0] - me[0], s.pos[1] - me[1], s.pos[2] - me[2]};
     return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < kNear * kNear;
 }
@@ -1340,6 +1343,7 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
             return true;
         });
         const std::size_t before = g_theirs.size();
+        int elsewhere = 0;
         std::erase_if(g_theirs, [&](Shared& t) {
             const Live* live = FindLive(world, t);
             if (t.absent) {
@@ -1349,6 +1353,11 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
                     net::StructureName(t.s.kind), t.s.pos[0], t.s.pos[1]);
             }
             if (live && live->net_owned) t.local = live->s.id;
+            // On the other continent: made once you are there (2026-12-27: the host's in Australia were made in the guest's Mexico).
+            if (!live && net::OtherMap(t.s.area, game::CurrentArea())) {
+                ++elsewhere;
+                return false;
+            }
             if (t.taken) return false;  // the host's list says when it is gone
             if (live && live->net_owned && live->standing &&
                 porters::SetOwner(reinterpret_cast<int*>(static_cast<char*>(live->point) + kPointOwner), t.owner))
@@ -1362,7 +1371,9 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
             if (t.rest_ms && now > t.rest_ms && net::Settled(t.s) && live && live->standing) {
                 t.rest_ms = 0;
                 t.remake = net::Outdated(live->s, t.s), t.asked = 0;
-                LOG("[construct] ladder %08X fell %s", live->s.id, t.remake ? "another way than its owner's: made again" : "as its owner's did");
+                LOG("[construct] ladder %08X fell %s; here at %.2f %.2f %.2f, theirs %.2f %.2f %.2f", live->s.id,
+                    t.remake ? "another way than its owner's: made again" : "as its owner's did", live->s.pos[0], live->s.pos[1],
+                    live->s.pos[2], t.s.pos[0], t.s.pos[1], t.s.pos[2]);
             }
             if (t.remake && live && live->net_owned) {
                 if (live->standing && t.asked != live->s.id) remove.push_back(t.asked = live->s.id);
@@ -1382,6 +1393,9 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
             LOG("[construct] %s's %s is gone here: off the host's list", t.owner.c_str(), net::StructureName(t.s.kind));
             return true;
         });
+        static int s_elsewhere = 0;
+        if (elsewhere != s_elsewhere)
+            LOG("[construct] %d of the others' structure(s) are on the other continent: not made here", s_elsewhere = elsewhere);
         if (Hosting() && g_theirs.size() != before) WriteFileLocked();
         g_checked = true;
         std::erase_if(g_removing, [&](const Shared& t) {

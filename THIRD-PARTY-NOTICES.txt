@@ -123,3 +123,20 @@ Used for joining over Steam since 2026-12-26: src/mod/steam.cpp is adapted from 
 functions used, the callback objects, sending and receiving), and a join address of code and Steam id, with an invitation string, follows
 native/net/join_code. Changed for this mod: one line kept for the game's whole run beside the UDP socket, a key of its own, callbacks
 registered on the game's thread, and no join code in the friends list.
+
+Used for characters since 2026-12-27 (read at v0.2.1): fitting a player's pose to arms and legs of other lengths (FitLimbs and ReachWith in
+src/mod/posescale.hpp, from pose::Fit in native/mod/features/players_pose.cpp), where the skeleton's rest pose is kept, and the names and
+files of 18 characters (src/mod/castindex.hpp, from players_bodies.cpp). Changed for this mod: other data layout, hands that go with the
+body while standing, hands that meet, and limits for poses it does not know.
+
+Used for the other players on the map since 2026-12-27 (read at v0.3.0): src/mod/markers.cpp and src/mod/map_rules.hpp are adapted from
+native/mod/features/map.cpp and map_rules.hpp (icons without a marker behind them, their ids, titles and pictures, the small entry to the
+game's marker lookup, routes in free line slots, which are shown when there are too many), and the functions used from its research notes.
+Changed for this mod: its own session, message, address search and log; players and markers on your own continent only; no markers that
+came with a copied world; a marker that is on your map in any set is not shown twice.
+
+Used for the others' grenades and rockets since 2026-12-27 (read at v0.3.0): src/mod/throws.cpp and src/net/throws.hpp follow
+native/mod/features/throws.cpp, throw_rules.hpp and docs/re/throws.md: the game functions and their addresses, the throwable's parameter
+offsets, how a copy is made from weapon and ammo ids, the checks before it, the hooks that keep a copy harmless and what each does, and
+which projectiles and weapons are shared. Changed for this mod: its own byte patterns, message (type 41), session and log; only a
+player's own throws (no enemies' throws, no steering of rockets in flight); damage dropped only for a copy and its clouds.

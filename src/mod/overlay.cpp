@@ -13,6 +13,7 @@
 #include "mod/bodies_logic.hpp"
 #include "mod/ingame.hpp"
 #include "mod/log.hpp"
+#include "mod/music.hpp"
 #include "mod/notice.hpp"
 #include "mod/outfit.hpp"
 #include "mod/puppet.hpp"
@@ -209,6 +210,7 @@ void RefreshStatus() {
     v.friendly = session::FriendlyFire();
     v.god = game::GodMode();
     v.welcome = g_cfg.welcome;
+    v.listen = g_cfg.listen_together;
     v.suit_colour = g_cfg.suit_colour;
     v.steam = g_cfg.steam;
     v.steam_problem = steam::Problem();
@@ -235,7 +237,7 @@ void RefreshStatus() {
         }
         if (pl.direct) list += L"  " + Wide(pl.address);
         list += L"  " + std::to_wstring(pl.rtt_ms) + (pl.direct ? L" ms" : L" ms to the host");
-        list += pl.has_char ? L"  in the world" : L"  loading / no character";
+        list += pl.elsewhere ? L"  on the other continent" : pl.has_char ? L"  in the world" : L"  loading / no character";
     }
     if (list.empty()) list = L"Players: none yet.";
     else list = L"Players:\n" + list;
@@ -344,6 +346,12 @@ void RunRequest(const Req& r) {
             g_cfg.welcome = r.on;
             notice::SetWelcome(r.on);
             LOG("[overlay] the welcome message: %s%s", r.on ? "on" : "off", SaveConfig(g_cfg) ? "" : " (ds2coop.ini could not be saved)");
+            RefreshStatus();
+            break;
+        case Action::listen:
+            g_cfg.listen_together = r.on;
+            music::SetTogether(r.on);
+            LOG("[overlay] listen together: %s%s", r.on ? "on" : "off", SaveConfig(g_cfg) ? "" : " (ds2coop.ini could not be saved)");
             RefreshStatus();
             break;
         case Action::next_target: NextTarget(); break;

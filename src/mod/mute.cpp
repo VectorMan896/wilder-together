@@ -470,6 +470,30 @@ std::atomic<int> g_god_count[kGodNames];
 std::atomic<bool> g_god_on{false};
 std::atomic<unsigned> g_god_dropped{0};
 
+// #47, log only: what hurt you (chiral creatures and the rest): the message and which of the life component's numbers it changed.
+void LogHurt(const char* what, void* receiver, void* msg, void* handler) {
+    constexpr std::size_t kFrom = 0x40, kWords = 0x60;
+    float before[kWords] = {}, after[kWords] = {};
+    std::uint32_t m[24] = {};
+    const bool have = game::ReadMemory(static_cast<char*>(receiver) + kFrom, before, sizeof(before));
+    game::ReadMemory(msg, m, sizeof(m));
+    reinterpret_cast<void(__fastcall*)(void*, void*)>(handler)(receiver, msg);
+    static std::atomic<unsigned long long> s_ms{0};
+    static std::atomic<int> s_lines{0};
+    const auto now = GetTickCount64();
+    if (now - s_ms.load() < 500 || s_lines.load() >= 300) return;
+    s_ms = now, ++s_lines;
+    char text[640] = "";
+    int len = 0;
+    if (have && game::ReadMemory(static_cast<char*>(receiver) + kFrom, after, sizeof(after)))
+        for (std::size_t i = 0; i < kWords && len < 200; ++i)
+            if (before[i] != after[i] && std::isfinite(before[i]) && std::isfinite(after[i]) && std::fabs(after[i]) > 1e-6f && std::fabs(after[i]) < 1e7f)
+                len += std::snprintf(text + len, sizeof(text) - len, " +%zX %.2f -> %.2f", kFrom + i * 4, before[i], after[i]);
+    len += std::snprintf(text + len, sizeof(text) - len, "; message");
+    for (const std::uint32_t w : m) len += std::snprintf(text + len, sizeof(text) - len, " %08X", w);
+    LOG("[hurt] %s on you: life%s", what, text);
+}
+
 template <int N>
 void __fastcall GodHandler(void* receiver, void* msg) {
     const auto r = reinterpret_cast<std::uintptr_t>(receiver);
@@ -479,7 +503,7 @@ void __fastcall GodHandler(void* receiver, void* msg) {
             g_god_dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        reinterpret_cast<void(__fastcall*)(void*, void*)>(g_god[N][i].handler)(receiver, msg);
+        LogHurt(kGodMessages[N], receiver, msg, g_god[N][i].handler);
         return;
     }
 }
@@ -710,6 +734,12 @@ int __cdecl PlaceDetour(std::uint64_t object, const void* transform, int flags) 
 using PostFn = unsigned(__cdecl*)(unsigned event, std::uint64_t object, unsigned flags, void* callback, void* cookie, unsigned externals,
                                   void* external, unsigned playing);
 PostFn g_post = nullptr;
+struct Posted {
+    unsigned playing = 0, event = 0;
+    std::uint64_t object = 0;
+};
+Posted g_posted[2048];  // the numbers count up: a sound stays here for the next 2047
+std::mutex g_posted_lock;
 unsigned __cdecl PostDetour(unsigned event, std::uint64_t object, unsigned flags, void* callback, void* cookie, unsigned externals,
                             void* external, unsigned playing) {
     if (const void* me = g_silent[0].load(std::memory_order_relaxed)) {
@@ -723,7 +753,12 @@ unsigned __cdecl PostDetour(unsigned event, std::uint64_t object, unsigned flags
         }
         if (here) return 0;  // not playing
     }
-    return g_post(event, object, flags, callback, cookie, externals, external, playing);
+    const unsigned made = g_post(event, object, flags, callback, cookie, externals, external, playing);
+    if (made) {
+        std::lock_guard<std::mutex> l(g_posted_lock);
+        g_posted[made % std::size(g_posted)] = {made, event, object};
+    }
+    return made;
 }
 }  // namespace
 void InstallSoundWatch() {
@@ -733,6 +768,13 @@ void InstallSoundWatch() {
     const bool ok = post && place && hooks::Create("sound_place", reinterpret_cast<PlaceFn>(place), &PlaceDetour, &g_place) &&
                     hooks::Create("sound_post", reinterpret_cast<PostFn>(post), &PostDetour, &g_post);
     LOG("[sound] other sounds at your place under the ground: %s", ok ? "silenced" : "NOT silenced");
+}
+bool PostedAs(unsigned playing, unsigned* event, std::uint64_t* object) {
+    std::lock_guard<std::mutex> l(g_posted_lock);
+    const Posted& p = g_posted[playing % std::size(g_posted)];
+    if (!playing || p.playing != playing) return false;
+    *event = p.event, *object = p.object;
+    return true;
 }
 void SilenceSounds(int slot, const void* entity) {
     if (!bodies::ValidSlot(slot) && slot != 0) return;

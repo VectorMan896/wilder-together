@@ -42,7 +42,7 @@ struct Noted {
     unsigned long long ms = 0, order = 0;
 };
 std::mutex g_lock;
-std::map<std::pair<std::uint8_t, Guid>, Noted> g_noted;  // by context and key
+std::map<std::pair<std::uint8_t, Guid>, Noted> g_noted, g_finish;  // by context and key; g_finish: while an order finished
 unsigned long long g_order = 0;
 
 // The graphs' code lies outside DS2.exe; an enum fact goes through one helper of the exe, for graphs only.
@@ -57,7 +57,7 @@ bool FromGraph(Kind kind, const void* caller) {
 void Note(Kind kind, std::uint64_t store, const Guid* context, const char* fact, std::uint64_t value, const void* caller) {
     static const char* const kNames[] = {"", "BooleanFact", "IntegerFact", "EnumFact"};
     if (!g_vtable[kind] && game::IsClass(fact, kNames[kind])) g_vtable[kind] = *reinterpret_cast<const std::uint64_t*>(fact), g_store = store;
-    if (t_unnoted || !session::PartnerConnected() || !FromGraph(kind, caller)) return;
+    if (!session::PartnerConnected() || !FromGraph(kind, caller)) return;
     const auto* c = std::find(std::begin(kContexts), std::end(kContexts), *context);
     if (c == std::end(kContexts)) return;
     net::SceneFact f;
@@ -70,7 +70,8 @@ void Note(Kind kind, std::uint64_t store, const Guid* context, const char* fact,
     std::memcpy(f.value, kind == kEnum ? reinterpret_cast<const void*>(value) : &value, size);
     std::memcpy(f.initial, fact + 0x28, size);
     std::lock_guard<std::mutex> l(g_lock);
-    g_noted[{f.context, key}] = {f, GetTickCount64(), ++g_order};
+    if (t_unnoted) f.flags |= net::kFactOfFinish;
+    (t_unnoted ? g_finish : g_noted)[{f.context, key}] = {f, GetTickCount64(), ++g_order};
 }
 
 template <Kind kKind>
@@ -100,13 +101,30 @@ std::vector<net::SceneFact> Since(unsigned long long since_ms) {
     std::vector<Noted> found;
     {
         std::lock_guard<std::mutex> l(g_lock);
-        for (const auto& [key, n] : g_noted)
-            if (n.ms >= since_ms) found.push_back(n);
+        for (const auto* list : {&g_finish, &g_noted})
+            for (const auto& [key, n] : *list)
+                if (n.ms >= since_ms) found.push_back(n);
     }
-    std::sort(found.begin(), found.end(), [](const Noted& a, const Noted& b) { return a.order < b.order; });
+    std::sort(found.begin(), found.end(), [](const Noted& a, const Noted& b) {
+        const bool fa = a.fact.flags & net::kFactOfFinish, fb = b.fact.flags & net::kFactOfFinish;
+        return fa != fb ? fa : a.order < b.order;
+    });
     std::vector<net::SceneFact> out;
     for (const Noted& n : found) out.push_back(n.fact);
     return out;
+}
+
+std::vector<net::SceneFact> NotSetHere(std::vector<net::SceneFact> list) {
+    const unsigned long long now = GetTickCount64();
+    std::lock_guard<std::mutex> l(g_lock);
+    std::erase_if(list, [&](const net::SceneFact& f) {
+        if (!(f.flags & net::kFactOfFinish)) return false;
+        Guid key;
+        std::memcpy(key.data(), f.key, 16);
+        const auto it = g_finish.find({f.context, key});
+        return it != g_finish.end() && now - it->second.ms < 60000;
+    });
+    return list;
 }
 
 // The setters and the message they send read only these fields of the fact, and its vtable (docs/re/party-vote.md).

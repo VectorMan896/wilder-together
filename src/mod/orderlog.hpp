@@ -45,6 +45,11 @@ constexpr HostDone AfterHostDone(unsigned state, int terminal_pieces, int record
 constexpr bool MayStartNext(bool other_in_progress, std::uint64_t free_ms, bool finished_lately) {
     return !other_in_progress && free_ms >= (finished_lately ? 60000u : 5000u);
 }
+// Whether this game follows another player who started a story order: only one never started here. A finished one is
+// "available" again with flags 0x8000006 (2026-12-24 02:22:45: "Return Home" was started a second time), a new one has 0 or 4.
+// A guest too: the host began a new game for a moment, and its "Return Home" waited in the guest's game for seven minutes,
+// then started there with that order's suit and BB pod, the guest's own gear gone (2026-12-27 03:25:45).
+constexpr bool FollowsStart(unsigned state, std::uint32_t flags) { return state == 0xA && !(flags & 0x8040002); }
 // A story order's finish starts its cutscene, so it is shared (#99): a game that is about to finish one holds it and asks
 // the others, who finish their own at the same moment; each game's own story then plays the scene. Story orders only,
 // with a handle that is the same in every save (bit 28 clear), in progress here.
@@ -87,6 +92,8 @@ void ResendActive();
 // Whether the mission with this handle is taken in this game: in progress (0x14), or accepted with its cargo made
 // (flag 0x40000) while it still reads available.
 bool Taken(std::uint64_t handle);
+// Whether your save's story is at this order or past it.
+bool StoryReached(std::uint64_t handle);
 inline constexpr std::uint64_t kLinkMask = 0xE00FFFFFFFFFFFFFull;  // a cargo piece's link without its piece index (bits 52..60)
 // Game thread: the order a cargo piece's link names, for the log. The name is in the game's language, and may be empty.
 struct OrderFacts {

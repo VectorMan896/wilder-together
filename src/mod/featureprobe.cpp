@@ -207,6 +207,36 @@ void SandTick(unsigned long long now) {
     g_sandstorm = in;
 }
 
+// #47, log only: what a chiral creature does to you. Your DSPlayerChiralCreatureComponent points at its states; a pointer that
+// changes from one state to another is the current one.
+void CreatureTick(void* player, unsigned long long now) {
+    static unsigned long long s_ms = 0;
+    if (!player || now - s_ms < 200) return;
+    s_ms = now;
+    static const void* s_comp = nullptr;
+    static std::string s_state[0x100];
+    const char* comp = static_cast<const char*>(game::FindComponent(player, "DSPlayerChiralCreatureComponent"));
+    if (!comp) return;
+    const void* at[0x100] = {};
+    if (!game::ReadMemory(comp, at, sizeof(at))) return;
+    const bool first = comp != s_comp;
+    s_comp = comp;
+    int states = 0;
+    for (std::size_t i = 8; i < 0x100; ++i) {
+        std::string name;
+        if (at[i]) {
+            name = game::ClassName(at[i]);
+            const auto k = name.find("ChiralCreatureState");
+            name = k == std::string::npos ? "" : name.substr(k + 19);
+        }
+        states += !name.empty();
+        if (!first && name != s_state[i])
+            LOG("[creature] on you, +%zX: %s -> %s", i * 8, s_state[i].empty() ? "none" : s_state[i].c_str(), name.empty() ? "none" : name.c_str());
+        s_state[i] = name;
+    }
+    if (first) LOG("[creature] watching what chiral creatures do to you: %d state(s) found", states);
+}
+
 }  // namespace
 
 void Install() {
@@ -311,6 +341,7 @@ void Tick(void* local_entity, unsigned long long now) {
     WheelTick(local_entity, gs, now);
     GearFlipTick(local_entity, now);
     if (local_entity) SandTick(now);
+    CreatureTick(local_entity, now);
 }
 
 }  // namespace ds2coop::featureprobe

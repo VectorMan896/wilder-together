@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "mod/game.hpp"
@@ -27,6 +28,7 @@ struct Finish {
     bool likes = false;  // the game gave its likes: it did finish
 };
 thread_local std::optional<Finish> t_finish;
+net::Score g_told;  // the last order another player finished; g_mutex
 
 std::mutex g_mutex;
 net::ScoreBook g_book;  // under g_mutex
@@ -59,6 +61,11 @@ char* Record(std::uint64_t handle) {
     }
 }
 
+// The record also has the pieces delivered +8 (count) and how many there had to be +0x18, and the page's lines from +0xD0, 0x30 bytes each, their
+// count at +0x1F0: kind +0x2C, rank +0x2D (GetMissionResultEvaluationRank 0x144E1D0).
+constexpr std::size_t kLines = 0xD0, kLine = 0x30, kLineCount = 0x1F0, kLineKind = 0x2C;
+int Lines(const char* r) { return std::clamp(Rd<std::int32_t>(r, kLineCount), 0, static_cast<std::int32_t>(net::kMaxRanks)); }
+
 void ReadPage(net::Score* s) {
     const char* r = Record(s->handle);
     const auto n = Rd<std::int32_t>(r, 0x20);
@@ -69,11 +76,12 @@ void ReadPage(net::Score* s) {
     s->rows = std::move(read);
     s->numbers = Rd<std::array<std::uint8_t, 16>>(r, 0x30);
     s->damage = Rd<std::uint8_t>(r, 0x5C), s->grade = Rd<std::uint8_t>(r, 0x5D);
+    for (int i = 0; i < Lines(r); ++i) s->ranks.push_back(Rd<std::array<std::uint8_t, 2>>(r, kLines + i * kLine + kLineKind));
+    std::erase_if(s->ranks, [](const auto& k) { return k[1] > 4; });
 }
 
 // The game's own copy of a row list allocates in its heap and frees the old one.
-bool WritePage(const net::Score& s) {
-    char* r = Record(s.handle);
+bool WriteRecord(char* r, const net::Score& s) {
     void* assign = game::Get().order_rows_assign;
     if (!r || !assign) return false;
     struct {
@@ -89,6 +97,33 @@ bool WritePage(const net::Score& s) {
         return false;
     }
 }
+
+// `r`: a record just written to. The value written beside a line's rank (as "0/2") stays this game's own.
+void WriteLines(char* r, const net::Score& s) {
+    std::string lines;
+    for (int i = 0; i < Lines(r); ++i) {
+        char* line = r + kLines + i * kLine + kLineKind;
+        for (const auto& k : s.ranks)
+            if (k[0] == static_cast<std::uint8_t>(line[0])) {
+                lines += " " + std::to_string(k[0]) + ":" + std::to_string(line[1]) + ">" + std::to_string(k[1]);
+                line[1] = static_cast<char>(k[1]);
+            }
+    }
+    // Cargo that did not go through this game's hand-in counts as wholly damaged (0x13B95C0): none was asked for, then.
+    const int had = *reinterpret_cast<std::int32_t*>(r + 8), wanted = *reinterpret_cast<std::int32_t*>(r + 0x18);
+    if (!had && s.delivered) *reinterpret_cast<std::int32_t*>(r + 0x18) = 0;
+    LOG("[score] the page's lines of %016llX (kind:rank here>theirs):%s; pieces here %d of %d, theirs %u",
+        static_cast<unsigned long long>(s.handle), lines.empty() ? " none" : lines.c_str(), had, wanted, s.delivered);
+}
+
+bool WritePage(const net::Score& s) {
+    char* r = Record(s.handle);
+    if (!WriteRecord(r, s)) return false;
+    WriteLines(r, s);
+    return true;
+}
+
+std::uint32_t Total(const net::Score& s) { return s.likes[0] + s.likes[1] + s.likes[2] + s.likes[3] + s.likes[4]; }
 
 bool AddLikes(const net::Score& s) {
     std::uint64_t likes[5];
@@ -143,6 +178,26 @@ void __fastcall FacilityDetour(void* a, const char* facility, void* inst, const 
     g_facility(a, facility, inst, result);
 }
 
+// The page showed the host's own C after "the grading page shows theirs" (2026-12-26 23:30:55): it is looked at once a second for a
+// minute, and written again when the game made the record anew. No record: the page shows a C (0x144E190 answers 1).
+struct Page {
+    net::Score best;
+    std::uint64_t until = 0, next = 0;
+    int seen = -2;
+};
+Page g_page;  // game thread
+void WatchPage(std::uint64_t now) {
+    if (now >= g_page.until || now < g_page.next) return;
+    g_page.next = now + 1000;
+    const char* r = Record(g_page.best.handle);
+    const int grade = r ? Rd<std::uint8_t>(r, 0x5D) : -1;
+    if (grade != g_page.seen)
+        LOG("[score] the page's record of %016llX: %s, grade %d, wanted %u", static_cast<unsigned long long>(g_page.best.handle),
+            r ? "there" : "GONE", grade, g_page.best.grade);
+    g_page.seen = grade;
+    if (r && grade != g_page.best.grade) WritePage(g_page.best), g_page.seen = -2;
+}
+
 void Give(const net::Score& missing, int player, bool page_due, bool page_done) {
     const bool likes = AddLikes(missing), points = AddPoints(missing);
     LogScore("added here:", missing);
@@ -164,8 +219,10 @@ bool Apply(const Theirs& t, std::uint64_t now) {
         LOG("[score] %016llX of player %d: nothing added, %s", static_cast<unsigned long long>(t.score.handle), t.player + 1,
             o.step == Step::in_progress ? "it is still in progress here"
             : o.step == Step::not_near  ? "you were not near" : "lost cargo is an extra of who carried it");
-    else
+    else {
+        if (o.page) g_page = {o.best, now + 60000};
         Give(o.missing, t.player, o.page, o.page && WritePage(o.best));
+    }
     return true;
 }
 
@@ -191,6 +248,10 @@ Finishing::~Finishing() {
     net::Score s = f.score;
     ReadPage(&s);
     LogScore("finished here:", s);
+    {  // a better one was told before: on the page before the game goes on to it
+        std::lock_guard<std::mutex> l(g_mutex);
+        if (g_told.handle == s.handle && g_told.uuid == s.uuid && Total(g_told) > Total(s)) WritePage(g_told);
+    }
     if (s.carrier) LOG("[score] player %d carried this lost cargo: the likes are theirs, not yours", s.carrier + 1);
     session::QueueScore(s);
     const std::uint64_t now = GetTickCount64();
@@ -218,9 +279,14 @@ void Tick(std::uint64_t now) {
     session::TakePartnerScores(&in);
     for (session::PartnerScore& p : in) {
         LogScore("told of", p.score);
+        if (!net::LostCargo(p.score.handle)) {
+            std::lock_guard<std::mutex> l(g_mutex);
+            g_told = p.score;
+        }
         g_theirs.push_back({std::move(p.score), p.player, now, orderlog::MetresFrom(p.player)});
     }
     std::erase_if(g_theirs, [&](const Theirs& t) { return Apply(t, now); });
+    WatchPage(now);
 }
 
 void Install() {

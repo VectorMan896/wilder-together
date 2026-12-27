@@ -162,6 +162,11 @@ void TellGuest() {
 
 }  // namespace
 
+bool HostHas(std::uint64_t link) {
+    std::lock_guard<std::mutex> l(g_mu);
+    return g_guest && g_book.Has(link);
+}
+
 void Install() {
     const auto& a = game::Get();
     g_hooked = a.order_all_picked && a.order_some_picked && a.baggage_extract && a.player_notify_vtable && a.mission_tell &&

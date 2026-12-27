@@ -94,7 +94,7 @@ inline float Gain(double distance) {
 // Fragile: a jump to where you look, then one jump back to where you stood.
 inline constexpr double kJumpMetres = 30, kBackMetres = 150;
 inline constexpr double kLandAbove = 0.15;  // she arrives this far over the ground, so that the game plays its landing
-inline constexpr Time kBackMs = 60000, kJumpRestMs = 5000;
+inline constexpr Time kBackMs = 10000, kJumpRestMs = 5000;
 // Tomorrow: this long under the ground at most.
 inline constexpr Time kUnderMs = 20000, kDiveRestMs = 5000;
 inline constexpr double kUnderRate = 2;  // times her own speed

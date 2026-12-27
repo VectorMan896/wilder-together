@@ -11,6 +11,8 @@
 
 #include "mod/game.hpp"
 #include "mod/log.hpp"
+#include "mod/orderlog.hpp"
+#include "net/pose.hpp"
 
 namespace ds2coop::teleport {
 namespace {
@@ -19,6 +21,7 @@ enum Kind { kNone, kSave, kGoTo, kMagellan };
 std::mutex g_lock;  // the request and the note
 Kind g_kind = kNone;
 double g_to[3] = {};
+std::uint16_t g_area = net::kAreaUnknown;
 std::string g_note;
 
 void SetNote(const char* text) {
@@ -56,8 +59,8 @@ void Save(void* entity, std::string name) {
     FILE* f = nullptr;
     const bool ok = _wfopen_s(&f, path.c_str(), L"a") == 0 && f;
     if (ok) {
-        std::fprintf(f, "%.1f %.1f %.1f   saved %04u-%02u-%02u %02u:%02u%s%s\n", t.pos[0], t.pos[1], t.pos[2], st.wYear,
-                     st.wMonth, st.wDay, st.wHour, st.wMinute, name.empty() ? "" : "   name: ", name.c_str());
+        std::fprintf(f, "%.1f %.1f %.1f   saved %04u-%02u-%02u %02u:%02u   area %u%s%s\n", t.pos[0], t.pos[1], t.pos[2], st.wYear,
+                     st.wMonth, st.wDay, st.wHour, st.wMinute, game::CurrentArea(), name.empty() ? "" : "   name: ", name.c_str());
         std::fclose(f);
     }
     std::snprintf(note, sizeof(note), "Spot %.1f %.1f %.1f %s", t.pos[0], t.pos[1], t.pos[2],
@@ -66,20 +69,37 @@ void Save(void* entity, std::string name) {
     SetNote(note);
 }
 
-void GoTo(void* entity, const double (&to)[3]) {
+void GoTo(void* entity, const double (&to)[3], std::uint16_t area) {
     game::WorldTransform t{};
     char note[160];
     if (!entity || !game::GetWorldTransform(entity, &t)) return SetNote("Going there: your position is not known now.");
     const double from[3] = {t.pos[0], t.pos[1], t.pos[2]};
     for (int i = 0; i < 3; ++i) t.pos[i] = to[i];
-    const bool ok = game::PlaceEntity(entity, t);
-    std::snprintf(note, sizeof(note), "Moved from %.0f %.0f %.0f to %.1f %.1f %.1f: %s", from[0], from[1], from[2], to[0],
-                  to[1], to[2], ok ? "ok" : "FAILED");
+    const char* why = Go(entity, t, area);
+    std::snprintf(note, sizeof(note), "From %.0f %.0f %.0f to %.1f %.1f %.1f: %s", from[0], from[1], from[2], to[0],
+                  to[1], to[2], why ? why : "ok");
     LOG("[teleport] %s", note);
     SetNote(note);
 }
 
 }  // namespace
+
+const char* Go(void* entity, const game::WorldTransform& at, std::uint16_t area) {
+    const std::uint16_t here = game::CurrentArea();
+    if (!net::OtherMap(area, here)) return game::PlaceEntity(entity, at) ? nullptr : "FAILED";
+    const auto continent = [](std::uint16_t a) { return a == net::kAreaMexico || a == net::kAreaAustralia; };
+    // "Connect the Australian Plate Gate Terminal": a save whose story is not there yet has nothing to go on with in Australia.
+    constexpr std::uint64_t kFirstInAustralia = 0x0000010100000050;
+    const auto state = game::ReadGameState();
+    const char* why = !continent(area) || !continent(here)                                  ? "one of you is not on a continent"
+                      : !state.known || state.loading || state.cutscene || (state.lo & (1ull << 3)) ? "not now (a load, a scene or the private room)"
+                      : area == net::kAreaAustralia && !orderlog::StoryReached(kFirstInAustralia)
+                          ? "your save's story has not reached Australia yet: the other player has to come to you"
+                          : game::ChangeArea(area, at);
+    LOG("[area] from %s (%u) to %s (%u) at %.1f %.1f %.1f: %s", net::AreaName(here), here, net::AreaName(area), area, at.pos[0],
+        at.pos[1], at.pos[2], why ? why : "asked for, the game loads it");
+    return why;
+}
 
 void RequestSaveSpot(const std::string& name) {
     std::lock_guard<std::mutex> l(g_lock);
@@ -88,13 +108,17 @@ void RequestSaveSpot(const std::string& name) {
     for (char c : name)  // one line in the file
         if (c != '\n' && c != '\r') g_save_name += c;
 }
-void RequestGoTo(double x, double y, double z) {
+void RequestGoTo(double x, double y, double z, std::uint16_t area) {
     std::lock_guard<std::mutex> l(g_lock);
-    g_kind = kGoTo, g_to[0] = x, g_to[1] = y, g_to[2] = z;
+    g_kind = kGoTo, g_to[0] = x, g_to[1] = y, g_to[2] = z, g_area = area;
 }
 void RequestMagellanInside() {
     std::lock_guard<std::mutex> l(g_lock);
     g_kind = kMagellan;
+}
+std::uint16_t SpotArea(const std::string& line) {
+    const auto at = line.find("   area ");
+    return at == std::string::npos ? net::kAreaUnknown : static_cast<std::uint16_t>(std::strtoul(line.c_str() + at + 8, nullptr, 10));
 }
 std::vector<std::string> SavedSpots() {
     std::vector<std::string> lines;
@@ -170,14 +194,15 @@ std::string LastNote() {
 void Tick(void* local_entity) {
     Kind kind;
     double to[3];
+    std::uint16_t area;
     std::string name;
     {
         std::lock_guard<std::mutex> l(g_lock);
-        kind = g_kind, g_kind = kNone, name = g_save_name;
+        kind = g_kind, g_kind = kNone, name = g_save_name, area = g_area;
         for (int i = 0; i < 3; ++i) to[i] = g_to[i];
     }
     if (kind == kSave) Save(local_entity, name);
-    if (kind == kGoTo) GoTo(local_entity, to);
+    if (kind == kGoTo) GoTo(local_entity, to, area);
     if (kind == kMagellan) {
         const bool ok = local_entity && CallMagellanInside();
         LOG("[teleport] the Magellan's warp-inside request: %s", ok ? "asked (works only where the game offers it)" : "FAILED or not found");

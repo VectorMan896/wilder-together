@@ -379,19 +379,7 @@ std::uint64_t __fastcall SlotDetachAllDetour(std::uint64_t slot, std::uint64_t w
     return g_slot_detach_all(slot, where, c, d, e, f);
 }
 
-Pass6 g_slot_sync = nullptr;
-Counter c_slot_sync;
-std::uint64_t __fastcall SlotSyncDetour(std::uint64_t real, std::uint64_t copy, std::uint64_t c, std::uint64_t d,
-                                        std::uint64_t e, std::uint64_t f) {
-    int i = 0;
-    const bool log = !game::InPartnerScope() && c_slot_sync.Take(&i);
-    if (log)
-        TLOG("[trace] menu commits a slot #%d: real %p (type %u) from copy %p", i, reinterpret_cast<void*>(real),
-             Read<std::uint8_t>(reinterpret_cast<void*>(real), 0), reinterpret_cast<void*>(copy));
-    const std::uint64_t r = g_slot_sync(real, copy, c, d, e, f);
-    if (log) TLOG("[trace] menu commits a slot #%d done", i);
-    return r;
-}
+Counter c_slot_sync;  // hooked by baggage.cpp, which calls NoteSlotSync
 
 Pass6 g_menu_end = nullptr;
 Counter c_menu_end;
@@ -942,6 +930,16 @@ bool Hook(const char* name, void* target, void* detour, void** original) {
 
 }  // namespace
 
+int NoteSlotSync(const void* real, const void* copy) {
+    int i = 0;
+    if (!g_installed || game::InPartnerScope() || !c_slot_sync.Take(&i)) return -1;
+    TLOG("[trace] menu commits a slot #%d: real %p (type %u) from copy %p", i, real, Read<std::uint8_t>(real, 0), copy);
+    return i;
+}
+void NoteSlotSyncDone(int number) {
+    if (number >= 0) TLOG("[trace] menu commits a slot #%d done", number);
+}
+
 void NotePut(const void* self, std::uint32_t f30, std::uint64_t f34, std::uint8_t f3f, std::uint64_t r) {
     int i = 0;
     if (g_installed && c_put.Take(&i))
@@ -1007,7 +1005,6 @@ void Install(bool diagnostics) {
         Pass6* original;
     } v2[] = {
         {"trace menu_end", a.menu_end, reinterpret_cast<void*>(&MenuEndDetour), &g_menu_end},
-        {"trace slot_sync", a.slot_sync, reinterpret_cast<void*>(&SlotSyncDetour), &g_slot_sync},
         {"trace slot_insert", a.slot_insert, reinterpret_cast<void*>(&SlotInsertDetour), &g_slot_insert},
         {"trace slot_detach_list", a.slot_detach_list, reinterpret_cast<void*>(&SlotDetachListDetour), &g_slot_detach_list},
         {"trace slot_detach_all", a.slot_detach_all, reinterpret_cast<void*>(&SlotDetachAllDetour), &g_slot_detach_all},

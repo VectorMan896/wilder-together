@@ -35,6 +35,23 @@ struct Addresses {
     void* entity_max_hp = nullptr;
     // Optional, read-only combat observations (#55, #56).
     void* probe_throw_create = nullptr;
+    // Throws (docs/re/throws.md; addresses as Stranded Together 2 v0.3.0 names them, checked in our exe).
+    void* throw_world = nullptr;            // the world global (World*): +0x4AB0 / +0x4B68 equal = no room for a throwable
+    void* throw_missile_create = nullptr;   // DSThrowable* (params of 0x414 bytes): 0x1FF1C50
+    void* throw_params_init = nullptr;      // (params*): 0xBBAAE0
+    void* throw_params_fill = nullptr;      // (params*, Entity* thrower, u16 weapon, u64 0, u16 ammo): 0x1FF1640
+    void* weapon_param_by_id = nullptr;     // DSWeaponParameter* (void*, u16) or null: 0x1FBEA10
+    void* ammo_param_by_id = nullptr;       // DSAmmoParameter* (void*, u16) or null: 0x1FBEA60
+    void* projectile_param_by_id = nullptr; // DSProjectileParameter* (void*, u16) or null: 0x1FBEAB0
+    void* projectile_resource = nullptr;    // its EntityResource* or null (not loaded): 0x1FC71B0
+    void* throw_explode = nullptr;          // (DSThrowable*): goes off where it is: 0x1FEE810
+    void* throw_reset = nullptr;            // (DSThrowable*): taken away without a bang: 0x1FF1040
+    void* explosive_area_attack = nullptr;  // (behaviour*): the bang's damage; +0x50 the throwable, +0xD0 done: 0x2030850
+    void* range_area_add = nullptr;         // i32 (context*, AreaParams*): gas, electricity...: 0x1EC0240
+    void* smoke_area_add = nullptr;         // i32 (context*, AreaParams*): smoke and blood clouds: 0x1EC1FD0
+    void* area_make_attacker = nullptr;     // Entity* (void*): the helper entity an area attacks as: 0x1FBE310
+    void* world_damage = nullptr;           // (World*, Entity* victim, const DamageParams*): all damage by events: 0x6FD570
+    void* entity_from_guid = nullptr;       // Entity* (void*, const GUID*) or null, under the shared lock: 0x178320
     void* probe_blast_blood = nullptr;
     void* probe_blast_smoke = nullptr;
     void* probe_blast_slip = nullptr;
@@ -123,6 +140,8 @@ struct Addresses {
     void* qpid_by_id = nullptr;                  // (manager, u32 id): the area's 0xF0-byte entry or null (0xC6B050)
     void* qpid_state_by_id = nullptr;            // (u32 id, u8 state 0..2): the script's ChangeQpidStateByID (0xC6F340)
     void* qpid_bandwidth_by_id = nullptr;        // (u32 id, u8 level 0..5): ChangeQpidBandwidthLevelByID (0xC6F3D0)
+    void* qpid_unlock = nullptr;                 // (unused, u32 id): the blueprints that come with an area, CheckUnlockByQpid (0xB718D0)
+    void* qpid_level_up_event = nullptr;         // () -> bool: did the open terminal connect an area (0x13AFC30)
     void* construction_take_down = nullptr;      // (component, u8 reason, u8, u8): a structure is taken away; reason 1 = by the player (0x1272F00)
     void* construction_pass = nullptr;           // walks the manager's own list, clears mgr+0x751: 0x125A2A0 (#30)
     void* paint_wash = nullptr;                  // DSPlayerMeshPaintComponent wash (comp, sphere, type, u8): 0xEB3A80 (#16)
@@ -166,6 +185,13 @@ struct Addresses {
     void* weapon_fire_request = nullptr;         // RangedWeaponMode's MsgRequestWeaponFire handler (self, msg) (0x8EA590)
     void* time_of_day_glide = nullptr;           // the hour runs forward to float hour in float seconds, as after a rest (0x74D370)
     void* time_of_day_set = nullptr;             // Game_SetTimeOfDayTimeOnly(float hour): keeps the day (0x74D390)
+    void* music_current = nullptr;               // the music player's song number now (0xC18AA0)
+    void* music_global = nullptr;                // the music player's manager* (0x623E630)
+    void* music_play = nullptr;                  // starts an entry of its list (manager, entry) (0xC155C0)
+    void* music_pause = nullptr;                 // (manager) (0xC157C0)
+    void* music_resume = nullptr;                // (manager) (0xC15960)
+    void* music_stop = nullptr;                  // (manager, int -1) (0xC15AF0)
+    void* music_seconds = nullptr;               // seconds of the song played (manager) (0xC17C80)
     void* menu_can_apply_move = nullptr;         // its check, asked before it (work object) -> bool (0x11E6420)
     void* pickup_action = nullptr;               // DSPlayerPickupActionPlugin (plugin, u32 action, Result*) (0xFEE430)
     void* baggage_move_into = nullptr;           // (slot, Baggage*, u8): into a slot from wherever it is (0x1187E50)
@@ -298,6 +324,8 @@ struct Addresses {
                                                  // worn part on its owner (0x12FB30; docs/re/backpack-cover.md)
     void* entity_place = nullptr;                // Entity::PlaceOnWorldTransform(Entity*, const WorldTransform*, bool adjust, u8)
     void* human_is_falling = nullptr;            // IsFalling (Entity*)
+    void* change_area = nullptr;                 // the game's own move to another map: (?, u16 area, u8 reason, const WorldTransform*, u32 -1, u8 0) -> bool (0x709CC0)
+    void* area_manager_global = nullptr;         // the global holding the area manager: +0x50 u16 the map you are on, +0xA8 u8 ready
     void* entity_remove = nullptr;               // Entity.Remove script export: (Entity*, bool immediate)
     void* game_state_global = nullptr;           // the global holding DSGameState* (0x619C1B8): +0x160/+0x168 state bits
     void* game_module_global = nullptr;          // the global holding GameModule* (0x619C030): +0xB88/+0xB89/+0x4CC loading
@@ -325,6 +353,8 @@ struct Addresses {
     void* baggage_item_by_name = nullptr;        // DSGameBaggageListItem* (?, u32 name code), null if unknown (0xB6C4C0)
     void* baggage_lookup_c0 = nullptr;           // (Baggage*): fills +0xC0 from its item (0x1224010)
     void* baggage_label_pass = nullptr;          // (mgr, float dt): the cargo labels' per-frame pass (0x11C3B70)
+    void* order_piece_marker = nullptr;          // (controller, pos, order entry, Baggage*, i32, u8): adds the order's
+                                                 // marker of one of its pieces to the frame's list (0x13E7E80)
     void* carrier_records = nullptr;             // (carrier, list*): appends the carrier's cargo records to a list
                                                  // (count at list+0x12000; 128 callers) (0x1188220)
     void* carrier_records_flagged = nullptr;     // the same for slots with +0x120 bit 2 (0x1188F20)
@@ -392,8 +422,14 @@ struct Addresses {
     void* string_release = nullptr;         // void (String* s) (0xA33B0)
     void* label_owner_row = nullptr;        // bool (?, DSBaggageMarker*): the label shows its owner row (0x163B1F0)
     void* label_owner_handle = nullptr;     // void (DSBaggageMarker*, int* handle): the owner's user handle (0xC03B00)
-    void* user_marker_add = nullptr;             // player map marker add (mgr, float4* pos, u8, set, point, kind, u8, u8): 0xC07D10
-    void* user_marker_remove = nullptr;          // player map marker remove (mgr, DSUserMarker*, bool feed): 0xC07F40
+    void* map_icons_collect = nullptr;           // void (widget): collects all icons anew, HUD or map (0x17C6060, 1.10.89.0 as below)
+    void* map_icon_add = nullptr;                // bool (widget, u16 icon, const float4* pos, marker or null, 0, u64 id, u8, u8 priority, u16 as): 0x17CD3E0
+    void* map_icon_title = nullptr;              // void (info, String* title, String* second, void**, void**, u8): every icon's title (0x16CBA90)
+    void* marker_find = nullptr;                 // DSMarker* (mgr, u8 kind, u64 id): takes no lock (0xC05BA0)
+    void* ui_mode_has = nullptr;                 // bool (u8 bit) (0x1469610)
+    void* map_data_get = nullptr;                // the map's data: +0x20 mode, +0x24 flags (bit 3 shown), +0x462 area (0x169F9B0)
+    void* map_lines_update = nullptr;            // void (component, float dt): your routes into line slots from 0 on (0x18806D0)
+    void* map_line_draw = nullptr;               // void (component, int slot, {count, capacity, pieces}*): one route (0x1881240)
     void* info_log_add = nullptr;                // the info log ring's add (ring, String*, ...): 0x1625DC0 (every feed line)
     void* info_log_show = nullptr;               // ShowInfoLogDirect: void (String* text): a line in the left feed (0x14BF770)
     void* toast_add = nullptr;                   // every toast message: int (list*, String* text, int, u8, res*, id*) (0x22D8000)
@@ -486,7 +522,7 @@ void PollStreamWatch();
 // A fingerprint of your captured joint rotations (changes as you move), for the log.
 float PoseSourceDigest();
 void LogFollowerPose(int index, bool worn);
-void LogHands();  // what KeepHands (posescale.hpp) did on a worn character
+void LogHands();  // what FitLimbs (posescale.hpp) did on a worn character
 // Any thread: how many poses were given to followers since the last call, and whether a fault turned it off.
 std::uint64_t TakePoseFollowCalls(bool* off);
 // Any thread: since the last call, how far worn followers were from their wearers when their pose was given, in our
@@ -543,6 +579,7 @@ struct GearTuning {
     float up[kGearGroups] = {};    // metres up (+) or down
     float back[kGearGroups] = {};  // metres back (+) or forward, along your facing
     float head_up[2] = {}, head_back[2] = {};  // the hat, the glasses: metres from their place on Sam's head
+    std::uint8_t switched = 0;  // Sam's things (castload::Piece) that are not as in castload::kKept: the Debug tab's switches
 };
 void SetGearTuning(const GearTuning& t);  // any thread
 GearTuning GetGearTuning();
@@ -570,6 +607,11 @@ bool GetWorldTransform(void* entity, WorldTransform* out);
 void* CreateEntity(void* resource, const WorldTransform& at);  // a new entity from the resource, placed at `at`;
                                                                // refuses anything that is not an EntityResource
 bool PlaceEntity(void* entity, const WorldTransform& at);
+// The map you are on (net::kAreaMexico...), or net::kAreaUnknown.
+std::uint16_t CurrentArea();
+// Asks the game to load map `area` and put you at `at`, as its Plate Gates do (cargo stays on you). Null when the game took it,
+// else why not. Game thread, out of loads and scenes.
+const char* ChangeArea(std::uint16_t area, const WorldTransform& at);
 bool Falling(void* human);  // the game's own script function; false without it
 // Keeps an entity's resource loaded (as the suit and the cast loader do): copies its StreamingRef (+0x68) into `ref`
 // (a new one, returned, when null) with the game's Assign, requests it, priority 7; null on failure. HeldResource: the
@@ -696,6 +738,7 @@ void LogResourceRef(const void* entity);
 // updates (equipment, backpack options) do not show it again; false undoes it. False if the address is missing.
 bool SetEntityHidden(void* entity, bool hidden);
 bool EntityHiddenOverride(const void* entity);
+bool FirstPersonView(const void* player);  // your view looks out of the player's own eyes or a scope: the game leaves out their head or all of them
 // Entity vtable +0x80 (0x134570), as DisableEntityCollisionEvent calls it; the state is flag bit 14 of +0x98.
 bool SetEntityCollision(void* entity, bool on);
 bool EntityCollision(const void* entity);

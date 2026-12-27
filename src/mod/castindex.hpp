@@ -69,6 +69,25 @@ constexpr ScanBody kScanBodies[] = {
     {"C48C0D1DCD82440A8A00F5429569032A", "Tarman, yellow jacket", "7FA7A774FDA24A4A815CC38B9CFA1201", "A3996F2B671D4E2B838E1CBF0ABC66A7"},
     {"9FCE4842807244E384E8AA72D756B7F6", "Dollman, yellow jacket", "7FA7A774FDA24A4A815CC38B9CFA1201", "A3996F2B671D4E2B838E1CBF0ABC66A7"},
     {"720D3E6A66374323ABEAD20D720CEF8C", "Higgs, outer clothes", "BFF1645874CC4ABFA2D7B992405B7C6B", "78B17E7CF5554579A9E581A7C27AB558"},
+    // Named and with their files from Stranded Together 2 0.2.1 (THIRD-PARTY-NOTICES.txt); not worn here yet.
+    {"F7F1AA61430C4C5995B4B47654F9846F", "Sam, casual clothes (ST2)", "852B0F13D9094ADC969683E765CF4689", ""},
+    {"C00826D75BE1479C8C1A0B9D03695F15", "Sam, at home (ST2)", "2BD4D68640A411EDA378B4969171402E", ""},
+    {"F0F5EE0923D64152AA581084DA6B2DC0", "Sam, long coat (ST2)", "D7D821BFFA274F74868EB75059E6675E", ""},
+    {"0337E4B2018948BD90DBD40B2BEF4619", "Sam, Bridges uniform (ST2)", "B83EFE02D39E42918F3B537357736E33", ""},
+    {"619A36B2C81D475D903C370B0C4599C2", "Porter (ST2)", "51F224FA4E5243BFBF0DBEBE8245F3B9", ""},
+    {"01288911640E458285E1AADF1A655861", "Fragile, coat and beret (ST2)", "15880E8EE14D4606A7622EDA2DAF0162", ""},
+    {"BD2F1C37E38C4108A8DC8C16424DDFED", "Die-Hardman, usual clothes (ST2)", "7FA7A774FDA24A4A815CC38B9CFA1201", ""},
+    {"3965F4355C71447488CC5FC98CC9FBEE", "The Doctor (ST2)", "AF5EE6C4F6374433BAA2E98953C1D7B3", ""},
+    {"4AA565F4F480462E9EE6BCD0655EEDDB", "Charlie (ST2)", "4AEAF56A207D4CF4A5C18CC332A12FF4", ""},
+    {"2D8566E1B41B47D098476183E0558569", "The President (ST2)", "C5163487C1F64FC797362065EB6209F1", ""},
+    {"931DA66DD1D14DC5A1DF39EEC5FDC980", "Lucy (ST2)", "EC47F8B781684D799148262067CC10A9", ""},
+    {"7F969FF04A024272A8BD64B98C97703F", "Amelie (ST2)", "3A32D390FFF94D7686A67D816BC3DCF4", ""},
+    {"A69BA39007CB4537B4FD27E73FF7A228", "Higgs, armor (ST2)", "968E4BA4C58A4F4BB1E6B80F799AD89A", ""},
+    {"B732779298574D209AA7B76650A9D60C", "The Adventurer (ST2)", "58C556B593C741D48DF6D32166E639F3", ""},
+    {"A03CBD986DFB43189F18DE4CBD9F946F", "The Pizza Chef (ST2)", "20FDD81E2D5C4FBBBAD463035E0E899F", ""},
+    {"072FAB1377864DA2B67F2EAAD399EE85", "Bridges guard (ST2)", "80B0F90BEA174370BF49664798F3906D", ""},
+    {"9BA92D4A0E2D4E3EA93F91AC72020E21", "Bandit (ST2)", "06AD5F23BCE1478CAFD51DD899D6C05F", ""},
+    {"17DA31CD37FC486F906D72308DA65DC6", "Ghost mech (ST2)", "E3F43DFA89B749329115896B13BA3EBB", ""},
 };
 
 // The game files that hold a character's resource, by the streaming graph (tools/re/cast_scan.py, docs/re/
@@ -135,6 +154,14 @@ enum Piece : std::uint8_t { kGlasses = 1, kHat = 2, kGloves = 4, kExoskeleton = 
 
 // All of them, always, but his boots: they go through most characters' own shoes (the owner, 2026-12-26).
 inline constexpr std::uint8_t kKept = kGlasses | kHat | kGloves | kExoskeleton | kHood;
+
+// The switches in the Debug tab (the owner, 2026-12-27: for boots on every look) are kept in ds2coop-gear.txt with this bit: the
+// numbers of older builds have none and are not read, some left only the hat on.
+inline constexpr std::uint32_t kPicked = 128;
+constexpr std::uint32_t SavedPieces(std::uint8_t switched) { return (kKept ^ switched) | kPicked; }
+constexpr std::uint8_t SwitchedPieces(std::uint32_t saved) {
+    return saved & kPicked ? static_cast<std::uint8_t>((saved ^ kKept) & (kKept | kBoots)) : std::uint8_t{0};
+}
 
 // Which piece of a character is its hair, off under a hat or a raised hood: its number on the slider "Hide one piece", found by
 // the owner (2026-12-26). 0: not found, or none. Not the mesh number: those repeat within one character.
