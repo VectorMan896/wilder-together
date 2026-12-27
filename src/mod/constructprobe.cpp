@@ -22,6 +22,7 @@
 #include "mod/porters.hpp"
 #include "mod/posts.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 #include "mod/worldsync.hpp"
 #include "net/structures.hpp"
 
@@ -946,6 +947,7 @@ void ReadFileLocked() {
 
 // Written beside it first, then put in its place: a crash while writing keeps the old list.
 void WriteFileLocked() {
+    if (visit::Visiting()) return;  // another player's world
     const std::wstring path = FilePath(), temp = path + L".new";
     bool ok = false;
     {

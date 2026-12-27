@@ -15,7 +15,9 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -25,6 +27,7 @@
 #include "mod/cargotable.hpp"
 #include "mod/clock.hpp"
 #include "mod/config.hpp"
+#include "mod/visit_rules.hpp"
 #include "mod/ability_rules.hpp"
 #include "mod/perks.hpp"
 #include "mod/dirt.hpp"
@@ -53,6 +56,7 @@
 #include "net/weather.hpp"
 #include "net/picks.hpp"
 #include "net/qpid.hpp"
+#include "net/worldtable.hpp"
 #include "mod/qpid_scope.hpp"
 #include "net/boss.hpp"
 #include "net/throws.hpp"
@@ -64,6 +68,8 @@
 #include "mod/truckseats.hpp"
 #include "net/structures.hpp"
 #include "net/worldlist.hpp"
+#include "net/bulk.hpp"
+#include "net/worldcopy.hpp"
 #include "net/markers.hpp"
 #include "mod/map_rules.hpp"
 #include "net/ordercargo.hpp"
@@ -815,19 +821,20 @@ void TestMusic() {
 
     std::string warn;
     CHECK(!ParseConfig("", &warn).listen_together && ParseConfig("listen_together=1\n", &warn).listen_together && warn.empty());
+    CHECK(!ParseConfig("", &warn).visit_host && ParseConfig("visit_host=1\n", &warn).visit_host && warn.empty());
 }
 
 void TestScore() {
     net::Score carrier;  // the hand-in of 2026-12-24: 189 150 60 for who carried it, 100 150 60 for the others
     carrier.event = 5, carrier.handle = 0x0000010100000014ull, carrier.uuid[3] = 7, carrier.likes = {189, 150, 60, 0, 0};
-    carrier.facility = 102, carrier.points = 12.5f, carrier.delivered = 3, carrier.grade = 4, carrier.damage = 2, carrier.numbers[0] = 9;
+    carrier.facility = 102, carrier.points = 12.5f, carrier.delivered = 3, carrier.grade = 4, carrier.damage = 2, carrier.numbers[0] = 9, carrier.world = 0xA1B2C3D4;
     carrier.rows.push_back({189, 0, 1, 1, 0, {1}}), carrier.ranks = {{0, 3}, {1, 2}};
     const auto wire = net::EncodeScore(carrier);
     net::Score got;
     CHECK(net::DecodeScore(wire, &got) && got.event == 5 && got.handle == carrier.handle && got.uuid == carrier.uuid);
     CHECK(got.likes == carrier.likes && got.facility == 102 && got.points == 12.5f && got.delivered == 3 && got.grade == 4 &&
           got.damage == 2 && got.numbers == carrier.numbers && got.rows.size() == 1 && got.rows[0].likes == 189 && got.rows[0].rule[0] == 1 && got.ranks == carrier.ranks);
-    CHECK(net::Relayed(net::kMsgScore));
+    CHECK(net::Relayed(net::kMsgScore) && got.world == carrier.world);
 
     net::Score host = carrier;
     host.likes = {100, 150, 60, 0, 0}, host.points = 0, host.delivered = 0, host.grade = 3, host.rows[0].likes = 100, host.ranks = {{0, 0}, {1, 0}};
@@ -837,6 +844,24 @@ void TestScore() {
     CHECK(host.likes == carrier.likes && host.grade == 4 && host.rows[0].likes == 189 && host.ranks == carrier.ranks);
     missing = net::RaiseScore(&host, got, &page);  // again, or the third player's lower one: nothing
     CHECK(!page && missing.likes == (std::array<std::uint32_t, 5>{}) && missing.points == 0 && missing.delivered == 0);
+    {  // stars: 130 plain points here, 520 at the terminal; then the results screen adds 40 more there
+        net::Score mine = carrier, theirs = carrier;
+        mine.connection = 130, theirs.connection = 520;
+        net::ScoreBook book;
+        book.Finished(mine, 1000);
+        CHECK(net::DecodeScore(net::EncodeScore(theirs), &theirs) && theirs.connection == 520);
+        CHECK(book.Take(theirs, 2000, 2000, false, true, 1).missing.connection == 390);
+        CHECK(book.Take(theirs, 3000, 3000, false, true, 1).missing.connection == 0);
+        theirs.connection = 560;
+        CHECK(book.Take(theirs, 4000, 4000, false, true, 1).missing.connection == 40);
+        mine.connection = 600;  // this game's own came late: theirs adds nothing any more
+        book.Grew(mine);
+        theirs.connection = 590;
+        const auto o = book.Take(theirs, 5000, 5000, false, true, 1);
+        CHECK(o.missing.connection == 0 && o.missing.likes == (std::array<std::uint32_t, 5>{}));
+        theirs.connection = net::kMaxConnection + 1;
+        CHECK(!net::DecodeScore(net::EncodeScore(theirs), &theirs));
+    }
     net::Score low = got;
     low.likes = {100, 150, 60, 0, 0};
     missing = net::RaiseScore(&host, low, &page);
@@ -845,6 +870,15 @@ void TestScore() {
     other.facility = 103, other.points = 50;
     missing = net::RaiseScore(&host, other, &page);
     CHECK(missing.facility == 0 && missing.points == 0 && host.facility == 102);
+
+    // 2026-12-27 13:46:40: the host's S, a guest's C with more likes in total. The S stays, whoever tells it.
+    net::Score s_grade = carrier, c_grade = carrier;
+    s_grade.grade = 4, s_grade.likes = {330, 160, 100, 0, 0}, c_grade.grade = 1, c_grade.likes = {165, 160, 410, 0, 0};
+    net::Score mine_s = s_grade, mine_c = c_grade;
+    missing = net::RaiseScore(&mine_s, c_grade, &page);
+    CHECK(!page && mine_s.grade == 4 && missing.likes == (std::array<std::uint32_t, 5>{0, 0, 310, 0, 0}));
+    missing = net::RaiseScore(&mine_c, s_grade, &page);
+    CHECK(page && mine_c.grade == 4 && missing.likes == (std::array<std::uint32_t, 5>{165, 0, 0, 0, 0}));
 
     net::Score many = carrier;
     many.rows.assign(60, net::ScoreRow{});
@@ -929,12 +963,12 @@ void TestScore() {
 }
 void TestOrders() {
     net::OrderNotice n;
-    n.what = 2, n.state = 0x28, n.event = 0xCAFEF00D, n.handle = 0x0000000300000123ull;
+    n.what = 2, n.state = 0x28, n.event = 0xCAFEF00D, n.handle = 0x0000000300000123ull, n.world = 0xA1B2C3D4;
     for (int i = 0; i < 16; ++i) n.uuid[i] = static_cast<std::uint8_t>(i * 7);
     const auto buf = net::EncodeOrder(n);
     net::OrderNotice back;
     CHECK(buf.size() == net::kOrderSize && net::DecodeOrder(buf, &back));
-    CHECK(back.what == 2 && back.state == 0x28 && back.event == 0xCAFEF00D && back.handle == n.handle && back.uuid[15] == 105);
+    CHECK(back.what == 2 && back.state == 0x28 && back.event == 0xCAFEF00D && back.handle == n.handle && back.uuid[15] == 105 && back.world == n.world);
     auto bad = buf;
     bad[1] = net::kOrderGo;
     CHECK(net::DecodeOrder(bad, &back) && back.what == net::kOrderGo);
@@ -1441,7 +1475,7 @@ void TestAbilities() {
     Jumps j;
     CHECK(j.Ask(1000) == Jumps::Press::jump);
     j.Jumped(1000, {1, 2, 3});
-    CHECK(j.Ask(1100) == Jumps::Press::back && j.home.x == 1);
+    CHECK(j.Ask(1100) == Jumps::Press::back && j.Home().x == 1);
     j.Look(1200, {30, 0, 0});
     CHECK(j.Ask(10999) == Jumps::Press::back && j.Ask(11000) == Jumps::Press::jump);
     j.Back(5000);
@@ -1452,6 +1486,42 @@ void TestAbilities() {
     j.Jumped(100000, {});
     j.Look(110000, {});
     CHECK(j.Ask(110000) == Jumps::Press::jump);  // too late to go back
+    // Two jumps in a row: back twice, the second time while she rests.
+    j = {};
+    j.Jumped(1000, {1, 0, 0}), j.Look(12000, {30, 0, 0}), j.Jumped(12000, {30, 0, 0});
+    CHECK(j.Ask(13000) == Jumps::Press::back && j.Home().x == 30);
+    j.Back(13000);
+    CHECK(j.Ask(14000) == Jumps::Press::back && j.Home().x == 1);
+    j.Look(18000, {30, 0, 0});
+    CHECK(j.Ask(18000) == Jumps::Press::jump);  // rested: ahead again
+    j.Back(18000);
+    CHECK(j.Ask(18001) == Jumps::Press::rest && j.count == 0);
+    for (int i = 0; i < Jumps::kKept + 2; ++i) j.Jumped(20000, {double(i), 0, 0});
+    CHECK(j.count == Jumps::kKept && j.Home().x == Jumps::kKept + 1 && j.homes[0].x == 2);
+    j.Look(20001, {500, 0, 0});
+    CHECK(j.count == 0);
+    // The fall gate: yes for the spared player only, and no register of its callers' touched.
+    {
+        static void* s_spared = nullptr;
+        static std::uint8_t s_game[] = {0x30, 0xC0, 0xC3};  // xor al, al; ret
+        static void* s_original = nullptr;
+        const auto exec = [](const std::uint8_t* c, std::size_t n) {
+            void* at = VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            std::memcpy(at, c, n);
+            return at;
+        };
+        s_original = exec(s_game, sizeof(s_game));
+        const auto code = FallGate(&s_spared, &s_original);
+        const auto gate = reinterpret_cast<bool(__fastcall*)(void*)>(exec(code.data(), code.size()));
+        void* state[8]{};
+        CHECK(!gate(state));  // nobody spared, no player
+        s_spared = &state;
+        CHECK(!gate(state));
+        state[6] = &state;
+        CHECK(gate(state));
+        s_spared = nullptr;
+        CHECK(!gate(state));
+    }
     // Rainy: 10 s, then 60 s. Tomorrow's rest starts when she comes up.
     Spell s;
     CHECK(s.Can(0) && !s.On(0));
@@ -2033,6 +2103,7 @@ void TestLinkThree() {
               gx_refused.find("0.1.0+test.1") != std::string::npos && gx_refused.find("0.1.0+older.2") != std::string::npos);
         CHECK(host_saw.find("version mismatch") != std::string::npos && host_saw.find("0.1.0+older.2") != std::string::npos);
         CHECK(gx.state() == net::State::failed && gx.fail_reason().find("version mismatch") != std::string::npos);
+        CHECK(gx.host_build() == "0.1.0+test.1");  // what the linktest takes to join any build
         CHECK(host.connected_count() == 2);
         gx.Stop();
     }
@@ -2415,6 +2486,7 @@ void TestQpid() {
         CHECK(!scope.Ready());
         CHECK(scope.Change({1, 5, &a, &b}) && scope.Ready());
         CHECK(!scope.Change({1, 5, &a, &b}));
+        CHECK(scope.Change({1, 5, &a, &b, 7}) && !scope.Change({1, 5, &a, &b, 7}) && scope.Change({1, 5, &a, &b}));  // the host loaded another save
         CHECK(scope.Change({1, 5, &a, nullptr}) && !scope.Ready());
         CHECK(!scope.Change({1, 5, nullptr, &b}));
         CHECK(scope.Change({1, 5, &a, &b}));
@@ -2441,7 +2513,6 @@ void TestQpid() {
         CHECK(back[i].id == a[i].id && back[i].state == a[i].state && back[i].bandwidth == a[i].bandwidth);
     CHECK(net::EncodeQpid({}).empty());
     std::string warn;
-    CHECK(ParseConfig("", &warn).area_sync && !ParseConfig("area_sync=0", &warn).area_sync && warn.empty());
     std::vector<net::QpidArea> v;
     auto bad = msgs[1];
     bad[1] = 2;  // page past the count
@@ -2733,6 +2804,289 @@ struct ListWorld {
         return guests.at(guest).Synced() && want == got;
     }
 };
+
+// The host's orders and facilities for a visiting guest: whole rounds only, and a difference is corrected once it stays.
+void TestWorldTable() {
+    using net::TableRow;
+    CHECK(!net::Relayed(net::kMsgTable));
+    std::vector<TableRow> rows;
+    for (std::size_t i = 0; i < net::kTableRows * 2 + 5; ++i) rows.push_back({i + 1, i % 2 ? net::kDone : net::kInProgress, 0});
+    const auto msgs = net::EncodeTable(net::Table::orders, 77, 3, rows);
+    CHECK(msgs.size() == 3);
+    net::TableInbox in;
+    std::optional<net::WholeTable> whole;
+    CHECK(in.Add(msgs[2], &whole) && !whole && in.Add(msgs[0], &whole) && !whole && in.Add(msgs[0], &whole) && !whole);
+    CHECK(in.Add(msgs[1], &whole) && whole && whole->world == 77 && whole->kind == net::Table::orders && whole->rows == rows);
+    for (const auto& m : msgs) CHECK(m.size() <= net::kMaxPayload);
+    // A page of another round never completes this one.
+    const auto later = net::EncodeTable(net::Table::orders, 77, 4, rows);
+    CHECK(in.Add(msgs[0], &whole) && !whole && in.Add(later[1], &whole) && !whole && in.Add(msgs[2], &whole) && !whole);
+    const auto none = net::EncodeTable(net::Table::facilities, 5, 1, {});
+    CHECK(none.size() == 1 && in.Add(none[0], &whole) && whole && whole->rows.empty() && whole->kind == net::Table::facilities);
+    auto bad = msgs[0];
+    bad[1] = 3;
+    CHECK(!in.Add(bad, &whole));
+    bad = msgs[0], bad.pop_back();
+    CHECK(!in.Add(bad, &whole));
+    bad = msgs[0], bad[2] = 3;
+    CHECK(!in.Add(bad, &whole));
+    bad = msgs[0], bad[net::kTableHeader + 8] = 4;
+    CHECK(!in.Add(bad, &whole));
+
+    const std::vector<TableRow> here{{1, 1, 0}, {2, 2, 0}, {3, 1, 0}}, host{{1, 1, 0}, {2, 3, 0}, {4, 1, 0}};
+    const auto d = net::Compare(here, host);
+    CHECK(d.size() == 3 && d[0].key == 2 && d[0].here.value == 2 && d[0].host.value == 3);
+    CHECK(d[1].key == 3 && d[1].host.value == 0 && d[2].key == 4 && d[2].here.value == 0 && net::Compare(here, here).empty());
+
+    net::Drift drift;
+    CHECK(drift.Step(d, 1000).empty() && drift.Step(d, 1000 + net::kDriftMs - 1).empty());
+    std::uint64_t t = 1000 + net::kDriftMs;
+    auto due = drift.Step(d, t);
+    CHECK(due.size() == 3 && due[0].tries == 1 && drift.Step(d, t + 5000).empty());
+    for (int k = 2; k <= net::kDriftTries + 1; ++k) {
+        due = drift.Step(d, t += net::kDriftAgainMs);
+        CHECK(due.size() == 3 && due[0].tries == k);
+    }
+    CHECK(drift.Step(d, t + 10 * net::kDriftAgainMs).empty());  // given up, said once
+    CHECK(drift.Step({}, t).empty() && drift.Known() == 0);     // equal again: forgotten
+    CHECK(drift.Step(d, t).empty());
+    auto moved = d;
+    moved[0].host.value = 1;  // the host went on: its time starts again
+    due = drift.Step(moved, t + net::kDriftMs);
+    CHECK(due.size() == 2 && due[0].diff.key == 3);
+}
+
+// The block arrives whole whatever the line does to the messages: lost, twice, late.
+void TestBulk() {
+    CHECK(net::IsBulkAsk(net::BulkAsk()) && !net::Relayed(net::kMsgBulk));
+    std::mt19937 rng(7);
+    const auto random = [&](std::size_t n) {
+        auto b = std::make_shared<net::Block>(n);
+        for (auto& x : *b) x = static_cast<std::uint8_t>(rng());
+        return b;
+    };
+    struct Late { std::uint64_t at; bool to_guest; std::vector<std::uint8_t> m; };
+    // Milliseconds until it is whole, or 0. `loss` and `twice` in percent, `wait` ms one way plus up to `jitter`.
+    const auto run = [&](std::shared_ptr<const net::Block> block, int loss, int twice, int wait, int jitter, net::BulkReceive* in, std::uint32_t id) {
+        net::BulkSend out(id, block);
+        std::vector<Late> line;
+        std::optional<net::Block> got;
+        for (std::uint64_t now = 1000; now < 401000; now += 5) {
+            const auto put = [&](bool to_guest, const std::vector<std::uint8_t>& m) {
+                CHECK(m.size() <= net::kMaxPayload);
+                for (int copy = 0; copy < (static_cast<int>(rng() % 100) < twice ? 2 : 1); ++copy)
+                    if (static_cast<int>(rng() % 100) >= loss) line.push_back({now + wait + (jitter ? rng() % jitter : 0), to_guest, m});
+            };
+            for (const auto& m : out.Take(now)) put(true, m);
+            if (const auto m = in->Take(now)) put(false, *m);
+            std::vector<Late> due;
+            std::erase_if(line, [&](const Late& l) { return l.at <= now ? (due.push_back(l), true) : false; });
+            for (const Late& l : due) {
+                if (l.to_guest) CHECK(in->OnPart(l.m, now));
+                else out.OnGot(l.m, now);
+            }
+            if (auto b = in->TakeBlock()) {
+                CHECK(!got);
+                got = std::move(b);
+            }
+            if (out.Done()) {
+                CHECK(got && *got == *block && in->Percent() == 100);
+                return now - 1000;
+            }
+        }
+        return std::uint64_t{0};
+    };
+    for (const std::size_t n : {std::size_t{1}, net::kBulkPart, net::kBulkPart + 1, std::size_t{100000}}) {
+        net::BulkReceive in;
+        CHECK(run(random(n), 0, 0, 5, 0, &in, 1) > 0);
+    }
+    const auto world = random(2700000);  // a packed world
+    net::BulkReceive in;
+    const auto clean = run(world, 0, 0, 5, 0, &in, 1), far_away = run(world, 1, 0, 40, 10, &in, 2), bad = run(world, 15, 10, 60, 80, &in, 3);
+    CHECK(clean && clean < 10000 && far_away && far_away < 60000 && bad);
+    std::printf("bulk: 2.7 MB in %llu ms (LAN), %llu ms (40 ms away, 1 %% lost), %llu ms (60 to 140 ms, 15 %% lost)\n", clean, far_away, bad);
+
+    {   // the guest reconnects half way: another number starts over, and what is left of the old one does no harm
+        net::BulkSend first(10, world), second(11, world);
+        net::BulkReceive half;
+        for (const auto& m : first.Take(1)) CHECK(half.OnPart(m, 1));
+        CHECK(half.Receiving(2) && !half.Receiving(6000) && !half.TakeBlock());
+        CHECK(half.OnPart(second.Take(1)[0], 2) && half.Percent() == 0);
+        const auto told = half.Take(100);
+        CHECK(told && told->size() == net::kBulkGot);
+        first.OnGot(*told, 100);
+        CHECK(!first.Done());
+        CHECK(run(world, 5, 5, 10, 10, &half, 12) > 0);
+    }
+    net::BulkSend one(4, random(3000));
+    auto m = one.Take(1)[0];
+    net::BulkReceive r;
+    CHECK(!r.OnPart({}, 1) && !r.OnPart(std::span(m).first(m.size() - 1), 1));
+    auto wrong = m;
+    wrong[10] = 3;  // past the end
+    CHECK(!r.OnPart(wrong, 1));
+    wrong = m, wrong[9] = 0x7F;  // 2 GB
+    CHECK(!r.OnPart(wrong, 1) && r.Percent() == 0 && !r.Take(1000));
+    std::vector<std::uint8_t> liar(net::kBulkGot, 0xFF);  // parts never sent
+    liar[0] = net::kMsgBulk, liar[1] = 3, liar[2] = 4, liar[3] = liar[4] = liar[5] = 0;
+    one.OnGot(liar, 2);
+    CHECK(!one.Done());
+}
+
+void TestVisit() {
+    using namespace visit;
+    // A game that goes on by itself: `step` moves the clock and tells what was done.
+    struct Game {
+        Visit v;
+        Seen s;
+        Game() { s.now = 1000, s.want = s.linked = s.world = s.free = true, s.host = 7; }
+        Action step(std::uint64_t ms = 100) { return s.now += ms, v.Step(s); }
+        void visit() {  // all goes well, up to the host's world
+            CHECK(step() == Action::ask && v.state == State::asking && !v.held);
+            s.block = true, s.copy = s.host, step(), s.block = false;
+            CHECK(v.state == State::unpacking);
+            s.unpacked = 1, step(), s.unpacked = 0;
+            CHECK(v.state == State::ready && !v.held);
+            CHECK(step() == Action::load && v.held);
+            s.began = s.busy = true, s.world = false;
+            CHECK(step(10000) == Action::none && v.state == State::loading);
+            s.busy = false, s.world = true;
+            CHECK(step(5000) == Action::arrive && v.state == State::here && v.loaded == s.host && v.held);
+            s.began = false;
+        }
+        // From to_title on: the title comes, and only after it has stood for a while are files written again.
+        void title() {
+            CHECK(v.state == State::leaving && step() == Action::to_title && v.held);
+            s.file = true;  // the newest file is loaded behind it while the visited world still stands
+            CHECK(step(5000) == Action::none && step(5000) == Action::none && v.held);
+            s.world = false, s.title = s.busy = true;
+            CHECK(step(5000) == Action::none && v.held);
+            s.busy = false;
+            CHECK(step() == Action::none && v.held && step(kQuietMs) == Action::release && !v.held && v.state == State::off && !v.loaded);
+        }
+    };
+    {   // the player stops: back to the title, and their own world after it does not visit again by itself
+        Game g;
+        g.visit();
+        CHECK(g.step(100000) == Action::none);
+        g.s.want = false, g.step();
+        g.title();
+        g.s.title = g.s.file = false, g.s.world = true;
+        CHECK(g.step() == Action::none && g.v.state == State::off);
+        g.s.want = true;
+        CHECK(g.step() == Action::ask);
+    }
+    {   // nothing happens before the player is connected, in a world, and the host's is known
+        Game g;
+        g.s.world = false;
+        CHECK(g.step() == Action::none);
+        g.s.world = true, g.s.host = 0;
+        CHECK(g.step() == Action::none);
+        g.s.host = 7, g.s.linked = false;
+        CHECK(g.step() == Action::none);
+        g.s.linked = true;
+        CHECK(g.step() == Action::ask);
+        g.s.want = false;
+        CHECK(g.step() == Action::stop_asking && g.v.state == State::off);
+    }
+    {   // a short drop changes nothing, a long one ends the visit; the host back later: it starts again by itself
+        Game g;
+        g.visit();
+        g.s.linked = false;
+        CHECK(g.step() == Action::none && g.step(kLinkMs - 1000) == Action::none && g.v.state == State::here);
+        g.s.linked = true, g.step(), g.s.linked = false;
+        CHECK(g.step(5000) == Action::none && g.step(kLinkMs - 1000) == Action::none && g.v.state == State::here);
+        g.step(1000);
+        g.title();
+        g.s.title = g.s.file = false, g.s.world = g.s.linked = true;
+        CHECK(g.step() == Action::ask);
+    }
+    {   // the host loads another save: that world is fetched, the files stay closed all the way
+        Game g;
+        g.visit();
+        g.s.host = 8;
+        CHECK(g.step() == Action::ask && g.v.held);
+        g.s.block = true, g.s.copy = 8, g.step(), g.s.block = false, g.s.unpacked = 1, g.step(), g.s.unpacked = 0;
+        g.s.host = 9;  // and once more meanwhile
+        CHECK(g.step() == Action::ask && g.v.held);
+    }
+    {   // dead, "load the last save": the host's world again, also when no world stands here to play in
+        Game g;
+        g.visit();
+        g.s.again = true, g.s.world = false;
+        CHECK(g.step() == Action::ask && g.v.held);
+        g.s.again = false, g.s.block = true, g.step(), g.s.block = false, g.s.unpacked = 1, g.step(), g.s.unpacked = 0;
+        CHECK(g.step() == Action::none && g.step(kBeginMs) == Action::load);
+    }
+    {   // the player loads a save of their own from the visit: closed until it stands, and no new visit
+        Game g;
+        g.visit();
+        g.s.file = g.s.busy = true;
+        CHECK(g.step() == Action::none && g.v.state == State::leaving && g.v.left);
+        g.s.busy = false;
+        CHECK(g.step(5000) == Action::none && g.step(5000) == Action::none && g.v.held);  // the visited world still stands
+        g.s.world = false, g.step(5000), g.s.world = true;
+        CHECK(g.step() == Action::none && g.step(kQuietMs) == Action::release && !g.v.held);
+        g.s.file = false;
+        CHECK(g.step(100000) == Action::none);
+    }
+    {   // the title from the game's own menu
+        Game g;
+        g.visit();
+        g.s.title = true, g.s.world = false;
+        CHECK(g.step() == Action::none && g.v.state == State::leaving && g.step() == Action::none && g.step(kQuietMs) == Action::release && g.v.left);
+    }
+    {   // damaged three times: given up, the own world was never touched
+        Game g;
+        CHECK(g.step() == Action::ask);
+        for (int i = 1; i <= kTries; ++i) {
+            g.s.block = true, g.step(), g.s.block = false, g.s.unpacked = -1;
+            CHECK(g.step() == (i < kTries ? Action::ask : Action::give_up));
+            g.s.unpacked = 0;
+        }
+        CHECK(g.v.state == State::off && !g.v.held && g.step(100000) == Action::none);
+    }
+    {   // the load never begins, or goes on without the host's world
+        Game g;
+        const auto until_load = [&] {
+            CHECK(g.step() == Action::ask);
+            g.s.block = true, g.s.copy = 7, g.step(), g.s.block = false, g.s.unpacked = 1, g.step(), g.s.unpacked = 0;
+            CHECK(g.step() == Action::load && g.v.held);
+        };
+        until_load();
+        CHECK(g.step(kBeginMs - 1000) == Action::none && g.step(1000) == Action::release && !g.v.held);
+        until_load();
+        g.s.began = g.s.failed = g.s.busy = true;
+        CHECK(g.step() == Action::none && g.v.state == State::leaving && g.v.held && g.step(60000) == Action::none);
+        g.s.busy = false;
+        g.title();
+    }
+}
+
+void TestWorldCopy() {
+    std::vector<std::uint8_t> save(net::kSaveHead + 200000);
+    for (std::size_t i = net::kSaveHead; i < save.size(); ++i) save[i] = static_cast<std::uint8_t>(i / 100);
+    const std::uint32_t body = 200000;
+    save[0x24] = net::kSaveVersion;
+    std::memcpy(&save[0x1FC], &body, 4);
+    std::vector<std::uint8_t> buffer = save;
+    buffer.resize(300000);
+    CHECK(net::SaveSize(buffer) == save.size() && net::SaveSize(std::span(buffer).first(1000)) == 0);
+    const auto packed = net::PackWorld(&save, 0xA1B2C3D4);
+    CHECK(!packed.empty() && packed.size() < save.size() / 2);
+    std::uint32_t world = 0;
+    std::string error;
+    CHECK(net::UnpackWorld(packed, &world, &error) == save && world == 0xA1B2C3D4 && error.empty());
+    auto bad = packed;
+    bad[bad.size() / 2] ^= 0x10;
+    CHECK(net::UnpackWorld(bad, &world, &error).empty() && !error.empty());
+    bad = packed, bad.resize(bad.size() - 10);
+    CHECK(net::UnpackWorld(bad, &world, &error).empty());
+    CHECK(net::UnpackWorld({}, &world, &error).empty());
+    auto other = save;
+    other[0x24] = 11;  // a newer game's
+    CHECK(net::SaveSize(other) == 0 && net::PackWorld(&other, 1).empty());
+}
 
 void TestWorldList() {
     static_assert(15 + 4 + net::kEventsMax * net::kEventSize <= net::kMaxPayload && 20 + net::kIndexPage * 8 <= net::kMaxPayload &&
@@ -3239,9 +3593,15 @@ void TestOrderStartup() {
     // New, offered; finished before, taken, in progress (flags of the log 2026-12-26).
     CHECK(FollowsStart(0xA, 0) && FollowsStart(0xA, 4));
     CHECK(!FollowsStart(0xA, 0x8000006) && !FollowsStart(0xA, 0x40004) && !FollowsStart(0x14, 0x8040104));
-    CHECK(!MayStartNext(true, 999999, false) && !MayStartNext(false, 4000, false) && MayStartNext(false, 5000, false));
-    CHECK(!MayStartNext(false, 53000, true) && MayStartNext(false, 60000, true));  // gaps of up to 53 s between scenes
-    // A story order's finish waits for every other player, at most 20 s; one who left does not count.
+    CHECK(!MayStartNext(true, 999999, 999999, false) && !MayStartNext(false, 4000, 4000, false) && MayStartNext(false, 5000, 5000, false));
+    CHECK(!MayStartNext(false, 53000, 53000, true) && MayStartNext(false, 60000, 60000, true));  // gaps of up to 53 s between scenes
+    // A time noted after `now` was read is no time ago (2026-12-27 13:19:27).
+    CHECK(Age(1000, 1015) == 0 && Age(1000, 1000) == 0 && Age(1000, 400) == 600);
+    // A partner's finish: at once for a hand-in, after 20 s for a script's, never in a boss fight here.
+    CHECK(MayFinishFor(true, false, 0) && !MayFinishFor(false, false, 19999) && MayFinishFor(false, false, 20000));
+    CHECK(!MayFinishFor(true, true, 60000) && !MayFinishFor(false, true, 60000));
+    CHECK(InBossFight(1ull << 16) && InBossFight(1ull << 17) && !InBossFight(1ull << 30));
+    // A hand-in goes on once every other player is ready, at most 20 s; one who left does not count.
     CHECK(!MayFinish(0b0110, 0b0010, 0) && MayFinish(0b0110, 0b0110, 0) && MayFinish(0b0100, 0b0110, 0));
     CHECK(!MayFinish(0b0010, 0, 19999) && MayFinish(0b0010, 0, 20000) && MayFinish(0, 0, 0));
     CHECK(SharesFinish(0x000001010000000A, 0x14) && !SharesFinish(0x000001010000000A, 0xA));
@@ -4368,7 +4728,7 @@ void TestScenePlay() {
 
 void TestRoster() {
     net::Roster r;
-    r.you = 2, r.floor_guest = 1, r.max_guests = 2, r.seq = 0x01020304, r.host_hour = 1735;
+    r.you = 2, r.floor_guest = 1, r.max_guests = 2, r.seq = 0x01020304, r.host_hour = 1735, r.world = 0xA1B2C3D4;
     r.guests = {{1, net::kRosterHasCharacter, 25}, {2, 0, 300}};
     const auto buf = net::EncodeRoster(r);
     CHECK(buf.size() == net::kRosterHeader + 2 * net::kRosterEntry && buf[0] == net::kMsgRoster);
@@ -4377,11 +4737,13 @@ void TestRoster() {
     CHECK(q.you == 2 && q.floor_guest == 1 && q.max_guests == 2 && q.seq == 0x01020304 && q.guests.size() == 2);
     CHECK(q.guests[0].slot == 1 && q.guests[0].flags == net::kRosterHasCharacter && q.guests[0].rtt_ms == 25);
     CHECK(q.guests[1].slot == 2 && q.guests[1].rtt_ms == 300 && q.Has(1) && q.Has(2) && !q.Has(3));
-    CHECK(q.host_hour == 1735);
+    CHECK(q.host_hour == 1735 && q.world == 0xA1B2C3D4);
     net::Roster nh = r;
     nh.host_hour = net::kRosterNoHour;
     CHECK(net::DecodeRoster(net::EncodeRoster(nh), &q) && q.host_hour == net::kRosterNoHour);
     nh.host_hour = 2400;  // past midnight
+    CHECK(!net::DecodeRoster(net::EncodeRoster(nh), &q));
+    nh = r, nh.world = 0;  // the host always has one
     CHECK(!net::DecodeRoster(net::EncodeRoster(nh), &q));
     auto bad = buf;
     bad[1] = 0;  // no "you"
@@ -4507,27 +4869,20 @@ void TestLogKeep() {
 void TestConfig() {
     std::string warn;
     Config c = ParseConfig(kDefaultConfigText, &warn);
-    CHECK(warn.empty() && c.role == CoopRole::guest && c.port == 47823 && c.host_address.empty() && !c.debug_keys &&
-          c.trace);
+    CHECK(warn.empty() && c.role == CoopRole::guest && c.port == 47823 && c.host_address.empty() && !c.debug_keys);
     c = ParseConfig("role = guest ; me\r\nport=5000\nhost_address=100.64.1.2\njoin_code=ABCDE-FGHJK-MNPQR-STVWX\n", &warn);
     CHECK(warn.empty() && c.role == CoopRole::guest && c.port == 5000 && c.host_address == "100.64.1.2" &&
           c.join_code == "ABCDE-FGHJK-MNPQR-STVWX");
     c = ParseConfig(UpdateConfigText(kDefaultConfigText, [] { Config s; s.steam = true, s.steam_code = "ABCDE-FGHJK-MNPQR-STVWX"; return s; }()), &warn);
     CHECK(warn.empty() && c.steam && c.steam_code == "ABCDE-FGHJK-MNPQR-STVWX" && !ParseConfig(kDefaultConfigText, &warn).steam);
     CHECK(ParseConfig(kDefaultConfigText, &warn).max_players == 3 && ParseConfig(kDefaultConfigText, &warn).join_code.empty());
-    CHECK(ParseConfig(kDefaultConfigText, &warn).partner_shot_audio && !ParseConfig("partner_shot_audio=0\n", &warn).partner_shot_audio);
-    CHECK(ParseConfig(kDefaultConfigText, &warn).overlay_log && !ParseConfig("overlay_log=0\n", &warn).overlay_log);
-    CHECK(ParseConfig(kDefaultConfigText, &warn).ingame_menu && !ParseConfig("ingame_menu=0\n", &warn).ingame_menu);
-    CHECK(ParseConfig(kDefaultConfigText, &warn).label_probe && !ParseConfig("label_probe=0\n", &warn).label_probe);
-    CHECK(ParseConfig(kDefaultConfigText, &warn).porter_names && !ParseConfig("porter_names=0\n", &warn).porter_names);
-    CHECK(ParseConfig(kDefaultConfigText, &warn).block_online && !ParseConfig("block_online=0\n", &warn).block_online);
-    ParseConfig("send_dumps=1\n", &warn);  // removed with the log transfer: an old ini's line is ignored, no warning
+    // no settings any more: an old ini's lines are ignored without a warning, and a fresh ini has none of them
+    ParseConfig("send_dumps=1\nenemy_outcomes=0\norder_cargo=0\nshared_floor=0\nshared_pickups=0\narea_sync=0\nenemy_log=0\nenemy_sync=0\n"
+                "porter_names=0\nblock_online=0\nfeed=0\noverlay_log=0\nlabel_probe=0\ntrace=0\npartner_shot_audio=0\ningame_menu=0\n", &warn);
+    CHECK(std::string(kDefaultConfigText).find("order_cargo") == std::string::npos);
     CHECK(warn.empty());
     warn.clear();
-    CHECK(ParseConfig(kDefaultConfigText, &warn).enemy_sync && !ParseConfig("enemy_sync=0\n", &warn).enemy_sync);
-    CHECK(ParseConfig("enemy_outcomes=0\n", &warn).enemy_sync);
-    CHECK(ParseConfig(kDefaultConfigText, &warn).feed && !ParseConfig(kDefaultConfigText, &warn).feed_debug);
-    CHECK(!ParseConfig("feed=0\n", &warn).feed && ParseConfig("feed_debug=1\n", &warn).feed_debug);  // the old switch, written 0 in every old ini: ignored
+    CHECK(!ParseConfig(kDefaultConfigText, &warn).feed_debug && ParseConfig("feed_debug=1\n", &warn).feed_debug);
     CHECK(ParseConfig(kDefaultConfigText, &warn).player_name.empty());
     c = ParseConfig("player_name = Porter  \n", &warn);
     CHECK(warn.empty() && c.player_name == "Porter");
@@ -4537,14 +4892,7 @@ void TestConfig() {
     CHECK(!warn.empty() && c.max_players == 3);
     warn.clear();
     c = ParseConfig("debug_keys=1\n", &warn);
-    CHECK(warn.empty() && c.debug_keys && !c.trace);
-    c = ParseConfig("shared_floor=0\n", &warn);
-    CHECK(warn.empty() && !c.shared_floor && ParseConfig("", &warn).shared_floor);
-    c = ParseConfig("trace=1\n", &warn);
-    CHECK(warn.empty() && c.trace);
-    c = ParseConfig("trace=yes\n", &warn);
-    CHECK(!warn.empty() && !c.trace);
-    warn.clear();
+    CHECK(warn.empty() && c.debug_keys);
     c = ParseConfig("", &warn);
     CHECK(warn.empty() && c.guest_saves);
     warn.clear();
@@ -4598,7 +4946,7 @@ void TestConfig() {
     CHECK(t.find("; off | host | guest") != std::string::npos && t.find("role=guest") != std::string::npos);
     t = UpdateConfigText("debug_keys=1\r\nrole = host ; old\r\nrole=guest\r\n# end", u);
     CHECK(t == "debug_keys=1\r\nrole=guest\r\n# end\r\nport=5001\r\nhost_address=100.64.1.2\r\n"
-               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nlisten_together=0\r\nsuit_colour=0\r\npower_key=F\r\n");
+               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nlisten_together=0\r\nvisit_host=0\r\nsuit_colour=0\r\npower_key=F\r\n");
     u.suit_colour = 10;  // the Settings tab's suit colour is saved and read back; out of range warns
     CHECK(ParseConfig(UpdateConfigText(kDefaultConfigText, u), &warn).suit_colour == 10);
     warn.clear();
@@ -4623,14 +4971,14 @@ void TestConfig() {
     const std::string fresh = AddMissingSettings("");
     warn.clear();
     c = ParseConfig(fresh, &warn);
-    CHECK(warn.empty() && c.role == CoopRole::guest && c.trace && fresh.find("\r\n") != std::string::npos);
+    CHECK(warn.empty() && c.role == CoopRole::guest && fresh.find("\r\n") != std::string::npos);
     CHECK(AddMissingSettings(fresh) == fresh);
     const std::string old = "role=host\r\nplayer_name=Porter ; me\r\nhost_address=100.64.1.2\r\ntrace=0";
     t = AddMissingSettings(old);
     c = ParseConfig(t, &warn);
     CHECK(warn.empty() && t.rfind(old, 0) == 0 && c.role == CoopRole::host && c.player_name == "Porter" &&
-          c.host_address == "100.64.1.2" && !c.trace && c.porter_names && c.max_players == 3);
-    CHECK(t.find("role=guest") == std::string::npos && t.find("; game shows other porters' cargo online") != std::string::npos);
+          c.host_address == "100.64.1.2" && c.max_players == 3);
+    CHECK(t.find("role=guest") == std::string::npos && t.find("; the key that shows / hides the co-op window in the game") != std::string::npos);
     CHECK(AddMissingSettings(t) == t);
     t = AddMissingSettings("role=host\n");
     CHECK(t.find("\r\n") == std::string::npos && t.find("\nport=47823\n") != std::string::npos);
@@ -5019,6 +5367,13 @@ void TestFloorLogic() {
     CHECK(floor::KeepAside(false, 499, 100, 150) && !floor::KeepAside(false, 501, 100, 150));
     CHECK(!floor::KeepAside(false, 100, 121, 150) && !floor::KeepAside(false, 100, 10, 0));  // outside what the host's list covers
     CHECK(floor::KeepAside(true, 599, 400, 150) && !floor::KeepAside(true, 601, 10, 150));
+    {   // 2026-12-27 13:16: two units of one order, yours 3 m and 20 m off the host's; the very same piece first, also from there
+        const std::vector<floor::Spot> host{{7, true, {0, 0, 0}, 0x10}, {7, true, {1, 0, 0}, 0x20}};
+        const std::vector<floor::Spot> yours{{7, true, {3, 0, 0}, 0x20}, {7, true, {20, 0, 0}, 0x10}, {7, true, {400, 0, 0}, 0x10}};
+        const auto pairs = floor::MatchPieces(host, yours);
+        CHECK(pairs.size() == 2 && pairs[0].entry == 1 && pairs[0].candidate == 0 && pairs[1].entry == 0 && pairs[1].candidate == 1);
+        CHECK(floor::MatchPieces({{7, true, {0, 0, 0}, 0x10}}, {{7, true, {20, 0, 0}, 0x20}}).empty());
+    }
     CHECK(floor::MatchPieces({}, cands).empty() && floor::MatchPieces(entries, {}).empty());
 }
 
@@ -5596,6 +5951,10 @@ int wmain(int argc, wchar_t** argv) {
     TestEvents();
     TestStructures();
     TestWorldList();
+    TestBulk();
+    TestWorldTable();
+    TestWorldCopy();
+    TestVisit();
     TestMaterials();
     TestStations();
     TestMarkers();

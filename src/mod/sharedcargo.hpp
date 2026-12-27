@@ -1,5 +1,5 @@
 #pragma once
-// Shared order cargo (order_cargo=1 in every player's ini; docs/re/shared-orders-design.md). Each game made the same
+// Shared order cargo (always on since 2026-12-27; docs/re/shared-orders-design.md). Each game made the same
 // pieces for a shared order (orders.cpp starts the host's standard orders WITH their cargo). The pieces are matched by
 // their link (B+0x28: the order's handle | piece index << 52), never by record id.
 //   - What you take is yours: every piece of a shared order on your character is sent to the others as carried
@@ -10,7 +10,7 @@
 //     that player's body and handed in here too, at the same terminal, from the bodies only
 //     (handinprobe::HandInFromBodies). Left the list without either (that player left): shown again where it lay.
 //   - Both of you have the same piece (taken at the same moment): logged, nothing moved; your own stays yours.
-// Nothing at all without order_cargo=1. Everything it does is logged ([sharedcargo]).
+// Everything it does is logged ([sharedcargo]).
 #include <cstdint>
 
 namespace ds2coop::sharedcargo {

@@ -13,7 +13,9 @@
 
 #include "mod/game.hpp"
 #include "mod/log.hpp"
+#include "mod/score.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 #include "net/qpid.hpp"
 
 namespace ds2coop::qpid {
@@ -71,6 +73,7 @@ bool Set(void* fn, std::uint32_t id, std::uint8_t value) {
 // Connects an area as the game's own script does: its state, then the blueprints that come with it.
 bool ConnectArea(std::uint32_t id) {
     if (!Set(game::Get().qpid_state_by_id, id, 2)) return false;
+    score::CheckLevels();  // a level it could not have before
     void* unlock = game::Get().qpid_unlock;
     if (!unlock) return true;
     __try {
@@ -137,9 +140,9 @@ void ApplyHost(void* mgr) {
             continue;
         }
         const auto state = Rd<std::uint8_t>(e, kState), bw = Rd<std::uint8_t>(e, kBandwidth);
-        if (h.state == 2 && state == 0) {
+        if (h.state == 2 && state == 0 && !visit::Here()) {
             if (g_told.insert(id).second) LOG("[area] %08X: connected at the host's, not found yet here: left", id);
-        } else if (h.state == 2 && state == 1) {
+        } else if (h.state == 2 && state < 2) {  // in the host's own world also one not found here
             const bool ok = ConnectArea(id);
             LOG("[area] %08X: connected at the host's: connected here too%s (state now %u)", id, ok ? "" : ": FAULTED, area sync off",
                 Rd<std::uint8_t>(ById(mgr, id), kState));
@@ -212,7 +215,7 @@ void Tick(unsigned long long now_ms, const void* entity) {
     void* mgr = active && !gs.loading ? Manager() : nullptr;
     // Check every frame, even between polls. Also discard packets received
     // during loading on entry to the new world, before any permanent setter.
-    if (scope.Change({player, player > 0 ? session::FloorConnection() : 0u, mgr, entity})) {
+    if (scope.Change({player, player > 0 ? session::FloorConnection() : 0u, mgr, entity, session::World()})) {
         g_host.clear();
         g_told.clear();
         session::SetHostQpid({});

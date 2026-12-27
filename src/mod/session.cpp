@@ -20,6 +20,8 @@
 #include "net/markers.hpp"
 #include "net/ordercargo.hpp"
 #include "net/recording.hpp"
+#include "net/bulk.hpp"
+#include "net/crypto.hpp"
 #include "net/enemies.hpp"
 #include "net/link.hpp"
 #include "net/name.hpp"
@@ -28,6 +30,7 @@
 #include "net/weather.hpp"
 #include "net/picks.hpp"
 #include "net/qpid.hpp"
+#include "net/worldtable.hpp"
 #include "net/boss.hpp"
 #include "net/worldlist.hpp"
 #include "net/shots.hpp"
@@ -65,6 +68,14 @@ std::atomic<bool> g_connected{false};  // any other player is connected (the lin
 std::atomic<bool> g_present[kPlayers];  // per player number: connected now (never our own)
 std::atomic<int> g_my_player{-1};
 std::atomic<std::uint16_t> g_host_hour{net::kRosterNoHour};  // host: its own (SetHostHour); guest: the roster's
+std::uint32_t NewNumber() {
+    std::uint32_t n = 0;
+    while (!n)
+        if (!crypto::Random({reinterpret_cast<std::uint8_t*>(&n), sizeof(n)})) n = static_cast<std::uint32_t>(GetTickCount64() * 2654435761u) | 1;
+    return n;
+}
+std::atomic<std::uint32_t> g_own_world{NewNumber()}, g_host_world{0}, g_visited{0};  // World(): as the host, as a guest, on a visit
+std::atomic<bool> g_world_new{false};                                  // the guests are to be told at once
 std::atomic<bool> g_guest_saves{true};  // the guest's game saves (after a backup) while connected
 
 constexpr std::uint64_t kPoseIntervalMs = 33;  // about 30 poses a second
@@ -195,6 +206,11 @@ std::vector<PartnerThrow> g_partner_throws;      // received, not taken yet (und
 // the guest's ops still to (re)send; the host's received ops per guest slot.
 std::vector<std::vector<std::uint8_t>> g_posts_out[kPlayers];
 std::vector<net::Post> g_posts_in;
+std::atomic<bool> g_bulk_ask{false};            // guest: AskWorld
+std::atomic<int> g_bulk_percent{0};
+std::atomic<unsigned> g_bulk_asks{0};           // host: a bit per player
+std::shared_ptr<const net::Block> g_bulk_out[kPlayers];  // host: not handed over yet (under g_pose_mutex)
+std::optional<net::Block> g_bulk_in;            // guest: complete, not taken yet (under g_pose_mutex)
 std::vector<ListMessage> g_list_out, g_list_in;  // the shared world's list (under g_pose_mutex)
 std::vector<net::PostKey> g_post_keys_in;
 bool g_post_keys_new = false;
@@ -220,6 +236,7 @@ std::vector<std::vector<std::uint8_t>> g_qpid_out;  // host: the area list to se
 std::vector<net::Pick> g_picks_out, g_picks_in;    // the host's picked order pieces: to send, received (under g_pose_mutex)
 bool g_picks_in_new = false;
 std::vector<net::QpidArea> g_qpid_in;              // guest: the host's, not taken yet (under g_pose_mutex)
+std::vector<std::vector<std::uint8_t>> g_tables_out, g_tables_in;  // host: to send once; guest: not taken yet (under g_pose_mutex)
 // The host's boss fight (type 34; under g_pose_mutex). Host: the newest status and when it was published (sent every
 // net::kBossEveryMs while it is newer than 1 s). Guest: the host's newest, not taken yet.
 net::Boss g_boss_out;
@@ -319,6 +336,22 @@ private:
             LOG("[session] ignored a malformed %s message from %s (%zu bytes; %u so far)", what, Who(origin).c_str(),
                 size, bad_messages_);
     }
+
+    // Said in a world the host has left, or before the roster told this guest which one it is (each is sent 3 times).
+    bool OtherWorld(const char* what, std::uint32_t world, int origin) {
+        if (world == World()) return false;
+        if (++other_world_ <= 20)
+            LOG("[session] %s from %s not used: of the world %08X, the host's is %08X", what, Who(origin).c_str(), world, World());
+        return true;
+    }
+    unsigned other_world_ = 0;
+
+    std::optional<net::BulkSend> bulk_out_[kPlayers];  // host: a world on its way
+    std::uint64_t bulk_since_[kPlayers] = {};
+    net::BulkReceive bulk_in_;                         // guest
+    std::uint64_t bulk_ask_ms_ = 0;
+    void OnBulk(const std::vector<std::uint8_t>& data, int origin, std::uint64_t now);
+    void SendBulk(std::uint64_t now);
 
     net::LinkConfig lc_;
     net::Link link_;
@@ -522,7 +555,7 @@ void Net::Run() {
         quiet_ = same_fail >= 2;
         for (Recv& r : recv_) r = Recv{};
         have_roster_ = false;
-        if (!host()) g_host_hour = net::kRosterNoHour;
+        if (!host()) g_host_hour = net::kRosterNoHour, g_host_world = 0;
         if (!host()) {  // a new connection starts from the host's next table
             std::lock_guard<std::mutex> l(g_pose_mutex);
             g_have_weather_in = false;
@@ -603,6 +636,7 @@ void Net::OnConnected(const net::LinkEvent& e, std::uint64_t now) {
                 peer, lc_.build_id.c_str(), net::kProtocolVersion);
             feed::Post("Wilder Together: guest %d has another build (%s, here %s)", peer, e.reason.c_str(), lc_.build_id.c_str());
         }
+        bulk_out_[peer].reset();  // what it had of a world is gone: it asks again
         SetPresent(peer, false, "reconnected");
         SetPresent(peer, true, "connected");
         ResetFloorSlot(peer);  // a guest (re)connecting: its floor state starts over (what it held goes back)
@@ -679,6 +713,7 @@ void Net::PostJoined(int peer) {
 void Net::OnDisconnected(const net::LinkEvent& e) {
     if (host()) {
         joined_ms_[e.peer] = 0;
+        bulk_out_[e.peer].reset();
         LOG("[session] guest %d disconnected: %s; %d guest(s) left", e.peer, e.reason.c_str(), link_.connected_count());
         feed::Post("Wilder Together: %s left (%s)", DisplayName(e.peer).c_str(), e.reason.c_str());
         SetPresent(e.peer, false, e.reason.c_str());
@@ -864,6 +899,7 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
         net::OrderNotice n;
         if (!net::DecodeOrder(data, &n)) {
             Bad("orders", data.size(), origin);
+        } else if (OtherWorld("an order", n.world, origin)) {
         } else if (r.orders.First(n.event)) {
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_partner_orders.size() < 64) g_partner_orders.push_back({origin, n});
@@ -875,6 +911,7 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
         net::Score s;
         if (!net::DecodeScore(data, &s)) {
             Bad("score", data.size(), origin);
+        } else if (OtherWorld("a score", s.world, origin)) {
         } else if (r.scores.First(s.event)) {
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_partner_scores.size() < 64) g_partner_scores.push_back({origin, std::move(s)});
@@ -905,6 +942,8 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             for (const net::WorldEvent& e : ev)
                 if (r.events.First(e.id) && g_partner_events.size() < 128) g_partner_events.push_back({origin, e});
         }
+    } else if (type == net::kMsgBulk) {
+        OnBulk(data, origin, now);
     } else if (type == net::kMsgList) {  // between the host and one guest (never relayed)
         if (host() || origin == 0) {
             std::lock_guard<std::mutex> l(g_pose_mutex);
@@ -974,6 +1013,11 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
         } else if (origin == 0 && !host()) {  // only the host's counts
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_qpid_in.size() < 8192) g_qpid_in.insert(g_qpid_in.end(), areas.begin(), areas.end());
+        }
+    } else if (type == net::kMsgTable) {
+        if (origin == 0 && !host()) {  // only the host's counts
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (g_tables_in.size() < 64) g_tables_in.push_back(data);
         }
     } else if (type == net::kMsgRepair) {
         net::Repair rp;
@@ -1159,6 +1203,8 @@ void Net::OnRoster(const std::vector<std::uint8_t>& data) {
     roster_in_ = ro;
     have_roster_ = true;
     g_host_hour = ro.host_hour;
+    if (const std::uint32_t old = g_host_world.exchange(ro.world); old != ro.world)
+        LOG("[session] the host's world is %08X now (was %08X)", ro.world, old);
     for (int s = 1; s <= net::kMaxGuests; ++s)
         if (s != ro.you) SetPresent(s, ro.Has(s), "the host's roster");
     const bool floor_me = ro.floor_guest == ro.you;
@@ -1215,6 +1261,52 @@ void Net::ResetFloorSlot(int slot) {
     g_posts_out[slot].clear();
 }
 
+void Net::OnBulk(const std::vector<std::uint8_t>& data, int origin, std::uint64_t now) {
+    if (host() && origin > 0) {
+        if (!net::IsBulkAsk(data)) {
+            if (bulk_out_[origin]) bulk_out_[origin]->OnGot(data, now);
+        } else if (!bulk_out_[origin]) {
+            g_bulk_asks |= 1u << origin;
+        }
+    } else if (!host() && origin == 0) {
+        if (!bulk_in_.OnPart(data, now)) return Bad("world", data.size(), origin);
+        g_bulk_percent = bulk_in_.Percent();
+        if (auto block = bulk_in_.TakeBlock(); block && g_bulk_ask.load()) {
+            LOG("[visit] the host's world is here: %zu KB", block->size() / 1024);
+            g_bulk_ask = false;
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            g_bulk_in = std::move(block);
+        }
+    }
+}
+
+void Net::SendBulk(std::uint64_t now) {
+    if (!host()) {
+        if (const auto got = bulk_in_.Take(now)) link_.SendTo(0, *got);
+        if (g_bulk_ask.load() && !bulk_in_.Receiving(now) && now - bulk_ask_ms_ >= net::kBulkAskMs) bulk_ask_ms_ = now, link_.SendTo(0, net::BulkAsk());
+        return;
+    }
+    for (int p = 1; p < kPlayers; ++p) {
+        std::shared_ptr<const net::Block> block;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            block = std::exchange(g_bulk_out[p], nullptr);
+        }
+        if (!link_.peer_connected(p)) continue;
+        if (block) {
+            std::uint32_t id = 0;
+            crypto::Random({reinterpret_cast<std::uint8_t*>(&id), sizeof(id)});
+            bulk_out_[p].emplace(id, std::move(block)), bulk_since_[p] = now;
+        }
+        if (!bulk_out_[p]) continue;
+        for (const auto& m : bulk_out_[p]->Take(now)) link_.SendTo(p, m);
+        if (!bulk_out_[p]->Done()) continue;
+        LOG("[visit] guest %d has the whole copy of this world after %.1f s", p, (now - bulk_since_[p]) / 1000.0);
+        bulk_out_[p].reset();
+        orderlog::ResendActive(true);  // what was started or finished since the copy
+    }
+}
+
 // Host: the roster to each guest (its own slot in it), on a change and every kRosterEveryMs.
 void Net::SendRosters(std::uint64_t now, bool changed) {
     if (!changed && now - roster_ms_ < net::kRosterEveryMs) return;
@@ -1223,6 +1315,7 @@ void Net::SendRosters(std::uint64_t now, bool changed) {
     ro.max_guests = static_cast<std::uint8_t>(lc_.max_guests);
     ro.seq = ++roster_seq_;
     ro.host_hour = g_host_hour.load();
+    ro.world = g_own_world.load();
     for (int s = 1; s <= net::kMaxGuests; ++s)
         if (link_.peer_connected(s))
             ro.guests.push_back({static_cast<std::uint8_t>(s),
@@ -1546,6 +1639,16 @@ void Net::SendLocal(std::uint64_t now) {
             if (link_.peer_connected(peer))
                 for (const auto& m : q) link_.SendTo(peer, m);
     }
+    if (host()) {  // orders and facilities, for guests in this world
+        std::vector<std::vector<std::uint8_t>> tables;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            tables.swap(g_tables_out);
+        }
+        for (int peer = 0; peer < kPlayers; ++peer)
+            if (link_.peer_connected(peer))
+                for (const auto& m : tables) link_.SendTo(peer, m);
+    }
     {  // repairs (issue #28): each sent net::kRepairSends times, net::kRepairRepeatMs apart, to every peer
         std::lock_guard<std::mutex> l(g_pose_mutex);
         for (net::Repair rp : g_new_repairs) {
@@ -1771,6 +1874,7 @@ void Net::RunLink() {
         g_connected = link_.state() == net::State::connected;
         if (host()) {
             ChooseFloorGuests();
+            if (g_world_new.exchange(false)) roster_dirty_ = true;
             if (link_.state() == net::State::connected) SendRosters(now, roster_dirty_);
             else if (roster_dirty_) {
                 std::lock_guard<std::mutex> l(g_status_mutex);
@@ -1780,6 +1884,7 @@ void Net::RunLink() {
         }
         if (link_.state() == net::State::connected) {
             SendLocal(now);
+            SendBulk(now);
             LogBandwidth(now);
         }
         LogPulses(now);
@@ -2296,7 +2401,7 @@ void TakePartnerPickups(std::vector<net::Pickup>* out) {
 
 void QueueOrderNotice(const net::OrderNotice& n) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
-    if (g_connected.load() && g_new_orders.size() < 64) g_new_orders.push_back(n);
+    if (g_connected.load() && g_new_orders.size() < 64) g_new_orders.push_back(n), g_new_orders.back().world = World();
 }
 
 void QueueSceneSteps(const net::SceneSteps& s) {
@@ -2312,7 +2417,7 @@ bool TakeSceneSteps(int player, std::uint64_t handle, net::SceneSteps* out) {
 
 void QueueScore(const net::Score& s) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
-    if (g_connected.load() && g_new_scores.size() < 64) g_new_scores.push_back(s);
+    if (g_connected.load() && g_new_scores.size() < 64) g_new_scores.push_back(s), g_new_scores.back().world = World();
 }
 
 void TakePartnerScores(std::vector<PartnerScore>* out) {
@@ -2428,6 +2533,17 @@ bool HostWeather(std::array<HostWeatherRegion, net::kWeatherRegions>* out) {
 void SetHostQpid(std::vector<std::vector<std::uint8_t>> msgs) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
     g_qpid_out = std::move(msgs);
+}
+
+void QueueTables(std::vector<std::vector<std::uint8_t>> msgs) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_tables_out = std::move(msgs);
+}
+
+void TakeTables(std::vector<std::vector<std::uint8_t>>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    out->swap(g_tables_in);
+    g_tables_in.clear();
 }
 
 void SetHostPicks(std::vector<net::Pick> picks) {
@@ -2572,6 +2688,39 @@ Status GetStatus() {
 
 bool PartnerConnected() { return g_connected.load(); }
 int MyPlayer() { return g_my_player.load(); }
+
+std::uint32_t World() {
+    const int me = g_my_player.load();
+    if (me <= 0) return me == 0 ? g_own_world.load() : 0;
+    const std::uint32_t visited = g_visited.load();
+    return visited ? visited : g_host_world.load();
+}
+std::uint32_t HostWorld() { return g_my_player.load() > 0 ? g_host_world.load() : 0; }
+void SetVisited(std::uint32_t world) { g_visited = world; }
+
+void AskWorld(bool on) {
+    if (on) g_bulk_percent = 0;
+    g_bulk_ask = on;
+}
+int WorldPercent() { return g_bulk_percent.load(); }
+bool TakeWorld(std::vector<std::uint8_t>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (!g_bulk_in) return false;
+    *out = std::move(*std::exchange(g_bulk_in, std::nullopt));
+    return true;
+}
+unsigned TakeWorldAsks() { return g_bulk_asks.exchange(0); }
+void SendWorld(int player, std::shared_ptr<const std::vector<std::uint8_t>> block) {
+    if (player < 1 || player >= kPlayers) return;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_bulk_out[player] = std::move(block);
+}
+
+void NewWorld(const char* why) {
+    const std::uint32_t n = NewNumber();
+    g_own_world = n, g_world_new = true;
+    LOG("[session] this game's world is %08X from here: %s", n, why);
+}
 
 void SetHostHour(float hour) {
     if (g_my_player.load() != 0) return;  // only the host's clock goes out

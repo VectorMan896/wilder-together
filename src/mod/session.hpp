@@ -1,6 +1,7 @@
 #pragma once
 // The co-op session inside the game: the link to the other players on its own thread (host + up to 3 guests).
 // The game thread hands it the local player's pose and takes each other player's; only the newest of each is kept.
+#include <memory>
 #include <string>
 
 #include "mod/config.hpp"
@@ -88,6 +89,22 @@ Status GetStatus();
 bool PartnerConnected();
 // This game's player number: 0 the host, 1..3 a guest's slot (from the host's WELCOME / ROSTER), -1 not known yet.
 int MyPlayer();
+// The number of the host's world (net/roster.hpp): yours when you host, else the roster's; 0 not known. Any thread.
+// NewWorld: this game goes to another save or to the title. What was said in the old world is not used any more.
+std::uint32_t World();
+// Guest: the number of the world the host plays (0: not known), whichever this game stands in.
+std::uint32_t HostWorld();
+// Guest: the world this game visits (visit.cpp), 0: its own, where the host's orders are followed as they come. Another one than the
+// host plays now: what it tells of orders is not used, until that one is loaded here.
+void SetVisited(std::uint32_t world);
+// The host's world as one block (net/bulk.hpp). Guest: asked for while on; it comes whole, or not at all. Host: who asks (a bit per
+// player) since the last call, and the block for one of them.
+void AskWorld(bool on);
+int WorldPercent();
+bool TakeWorld(std::vector<std::uint8_t>* out);
+unsigned TakeWorldAsks();
+void SendWorld(int player, std::shared_ptr<const std::vector<std::uint8_t>> block);
+void NewWorld(const char* why);
 // The world clock (issue #25): the host's time of day goes to the guests in its roster. Host, game thread: its hour
 // now (0..24; anything else: not known). Ignored on a guest.
 void SetHostHour(float hour);
@@ -110,6 +127,9 @@ bool HostWeather(std::array<HostWeatherRegion, net::kWeatherRegions>* out);
 // call, appended to *out. Ignored on the other side.
 void SetHostQpid(std::vector<std::vector<std::uint8_t>> msgs);
 void TakeHostQpid(std::vector<net::QpidArea>* out);
+// The host's orders and facilities (net/worldtable.hpp). Host, game thread: one round for every guest, sent once. Guest: what came.
+void QueueTables(std::vector<std::vector<std::uint8_t>> msgs);
+void TakeTables(std::vector<std::vector<std::uint8_t>>* out);
 // Order pieces picked up in the host's world (net/picks.hpp). Host, game thread: the list to send. Guest: the newest one;
 // false when none came since the last call.
 void SetHostPicks(std::vector<net::Pick> picks);

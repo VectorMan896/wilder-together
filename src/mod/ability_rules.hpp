@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 
 #include "mod/perks.hpp"
 
@@ -95,6 +96,8 @@ inline float Gain(double distance) {
 inline constexpr double kJumpMetres = 30, kBackMetres = 150;
 inline constexpr double kLandAbove = 0.15;  // she arrives this far over the ground, so that the game plays its landing
 inline constexpr Time kBackMs = 10000, kJumpRestMs = 5000;
+inline constexpr Time kSoftMs = 3000;  // after a jump or a dive: a fall does no harm
+inline constexpr Time kTrailMs = 400;  // the jump's trail
 // Tomorrow: this long under the ground at most.
 inline constexpr Time kUnderMs = 20000, kDiveRestMs = 5000;
 inline constexpr double kUnderRate = 2;  // times her own speed
@@ -102,17 +105,47 @@ inline constexpr double kUnderRate = 2;  // times her own speed
 inline constexpr Time kRainMs = 10000, kRainRestMs = 60000;
 
 struct Jumps {
-    Point home{};
-    Time home_until = 0, ready = 0;
+    static constexpr int kKept = 8;
+    std::array<Point, kKept> homes{};  // where her jumps began, the last one last
+    int count = 0;
+    Time back_until = 0, ready = 0;
     enum class Press { jump, back, rest };
 
-    void Look(Time now, Point me) {  // the way back is forgotten: too late, or too far for the ground there to be loaded
-        if (home_until && (now >= home_until || !(me.Distance(home) <= kBackMetres))) home_until = 0;
+    Point Home() const { return count ? homes[count - 1] : Point{}; }
+    void Look(Time now, Point me) {
+        if (count && !(me.Distance(Home()) <= kBackMetres)) Forget();  // too far for the ground there to be loaded
+        if (now >= back_until) back_until = 0;
     }
-    Press Ask(Time now) const { return home_until > now ? Press::back : now < ready ? Press::rest : Press::jump; }
-    void Jumped(Time now, Point from) { home = from, home_until = now + kBackMs, ready = now + kJumpRestMs; }
-    void Back(Time now) { home_until = 0, ready = now + kJumpRestMs; }
+    Press Ask(Time now) const { return back_until > now ? Press::back : now < ready ? Press::rest : Press::jump; }
+    void Jumped(Time now, Point from) {
+        if (count == kKept) std::copy(homes.begin() + 1, homes.end(), homes.begin()), --count;
+        homes[count++] = from, back_until = now + kBackMs, ready = now + kJumpRestMs;
+    }
+    // The jump before that one can be taken back too, while she rests.
+    void Back(Time now) {
+        if (count) --count;
+        ready = now + kJumpRestMs, back_until = count ? ready : 0;
+    }
+    void Forget() { count = 0, back_until = 0; }
 };
+
+// In front of the game's question whether a stabilizer catches a fall (rcx: its state, the player at +0x30): yes for the player at
+// `*spared`. Its callers count on every register but rax, rcx, xmm0 and xmm1, so no C++ function can stand there.
+inline std::vector<std::uint8_t> FallGate(const void* spared, const void* original) {
+    std::vector<std::uint8_t> c;
+    const auto load = [&](const void* p) {  // mov rax, p
+        const auto v = reinterpret_cast<std::uint64_t>(p);
+        c.insert(c.end(), {0x48, 0xB8});
+        for (int i = 0; i < 8; ++i) c.push_back(static_cast<std::uint8_t>(v >> i * 8));
+    };
+    load(spared);
+    c.insert(c.end(), {0x48, 0x8B, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x09,  // mov rax, [rax]; test rax, rax; je game
+                       0x48, 0x3B, 0x41, 0x30, 0x75, 0x03,              // cmp rax, [rcx+30h]; jne game
+                       0xB0, 0x01, 0xC3});                              // mov al, 1; ret
+    load(original);
+    c.insert(c.end(), {0xFF, 0x20});  // game: jmp [rax]
+    return c;
+}
 
 // Tomorrow's dive: how far under her place the character is seen, `ms` into going down and into coming up. The player's own body
 // stays on the ground (sunk itself, the game had it fall and land). Under, she waits far below, not hidden: the game draws

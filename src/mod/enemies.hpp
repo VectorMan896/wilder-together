@@ -20,6 +20,8 @@ void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std
 bool Install(bool on, bool outcomes);
 // Debug button, consumed by the game thread. Solo only.
 void RequestProbe(bool cancel);
+// Any thread, for a test alone (dev edition): the boss you fight starts no attack for 10 s, then repeats one for 15 s.
+void RequestBossProbe();
 // Game thread, every frame.
 void Tick(void* local_entity, unsigned long long now_ms);
 // Game thread: player `player`'s newest position (frame.cpp, from their pose): a camp set to Alert here for that

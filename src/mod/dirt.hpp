@@ -25,6 +25,9 @@ struct PaintTarget {
 bool ReadDirt(void* player, net::Dirt* out);
 // Brings the body's dirt toward `dirt`: brushes for the differences, then the game's flush. Rate limited.
 void ApplyDirt(void* body, const net::Dirt& dirt, unsigned long long now);
+// Every frame while your own look is hidden (you wear a character). After a change of suit the game waits, up to 30 s behind a
+// black screen, for the suit's dirt layer, and that never gets ready on a hidden player: this ends the wait.
+void EndSuitWait(void* player, unsigned long long now);
 // A new body (or none): forget what was applied.
 void ForgetDirt();
 

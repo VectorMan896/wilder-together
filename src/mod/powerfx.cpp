@@ -89,7 +89,7 @@ void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time 
 }  // namespace
 
 void Play(int source, std::uint8_t step, const double pos[3], bool quiet) {
-    if (!SoundFor(step).name) return;
+    if (!SoundFor(step).name || ((step == jump_out || step == jump_in) && WarpReady())) return;
     const auto state = game::ReadGameState();
     if (!state.known || state.loading || state.cutscene || game::PrivateRoom(state)) return;
     const Point at{pos[0], pos[1], pos[2]};

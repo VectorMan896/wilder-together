@@ -82,6 +82,46 @@ void* ThroughWalls(void* r) {
     return copy;
 }
 
+// The game's outline drawing has skinning shaders for up to 11 bones a point and takes the 13th of its 12 for a part with 12: garbage,
+// and the game ends (DS2.exe+252EBD4, twice, 5 and 18 ms after a glow; load-crash-marker.md). It never outlines such a part itself; ours
+// can be anything a teammate wears. That part is left out, the rest of the model glows.
+constexpr unsigned kMostBones = 11;
+using DrawFn = void*(__fastcall*)(void*, void*, void*, unsigned, void* part, void*);
+DrawFn g_draw = nullptr;
+std::atomic<unsigned> g_left_out{0};
+
+// Render threads. The game reads the same fields right after.
+unsigned BonesAPoint(const void* part) {
+    const auto at = [](const void* p, std::size_t off) { return static_cast<const char*>(p) + off; };
+    const auto ptr = [&](const void* p, std::size_t off) { return *reinterpret_cast<const void* const*>(at(p, off)); };
+    __try {
+        const void* mesh = ptr(part, 0);
+        if (!(*reinterpret_cast<const std::uint16_t*>(at(ptr(mesh, 0x70), 0x30)) >> 12 & 1)) return 0;  // drawn without its bones
+        const void* layout = ptr(mesh, 8);
+        unsigned bones = 0;
+        const int streams = *reinterpret_cast<const int*>(at(layout, 0xB8));
+        for (int s = 0; s < streams && s < 4; ++s) {
+            const void* format = ptr(layout, 0x18 + s * 0x28 + 0x18);
+            const int n = *reinterpret_cast<const int*>(at(format, 4));
+            for (int i = 0; i < n && i < 32; ++i) {
+                const auto* e = reinterpret_cast<const std::uint8_t*>(at(format, 8 + i * 4));  // offset, type, how many, what
+                if (e[3] == 0x10 || e[3] == 0x12 || e[3] == 0x14) bones += e[2];  // bone numbers
+            }
+        }
+        return bones;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+void* __fastcall DrawDetour(void* a, void* b, void* outline, unsigned pass, void* part, void* c) {
+    if (BonesAPoint(part) > kMostBones) {
+        ++g_left_out;
+        return nullptr;
+    }
+    return g_draw(a, b, outline, pass, part, c);
+}
+
 void* __fastcall AddDetour(void* entity, void* resource) {
     if (g_partner_scan_ms) ++g_found;
     return g_add(entity, resource);
@@ -309,7 +349,8 @@ void NotePartnerScan() { g_found = 0, g_partner_scan_ms = GetTickCount64(); }
 
 void Install() {
     const auto& a = game::Get();
-    g_broken = !a.outline_add || !a.outline_config_global || !a.entity_remove_component ||
+    g_broken = !a.outline_add || !a.outline_config_global || !a.entity_remove_component || !a.outline_draw ||
+               !hooks::Create("outline_draw", reinterpret_cast<DrawFn>(a.outline_draw), &DrawDetour, &g_draw) ||
                !hooks::Create("outline_add", reinterpret_cast<AddFn>(a.outline_add), &AddDetour, &g_add);
     LOG("[glow] the game's scan glow on teammates: %s", g_broken ? "off (an address is missing)" : "ready");
 }
@@ -325,6 +366,8 @@ void Tick(bool on, bool scanned, std::int32_t yaw, unsigned long long now) {
     static unsigned reached = 0;
     static ScanReach reach;
     if (g_broken) return;
+    static bool told = false;
+    if (!told && g_left_out) told = true, LOG("[glow] a part with 12 bones a point is left out of the outline: the game cannot draw one");
     if (const auto at = g_partner_scan_ms.load(); at && now >= at + 2500) g_partner_scan_ms = 0, LogPartnerScan();
     if (scanned) scan = now, look_at = now + 2100;  // the wave is 150 m away by then
     if (look_at && now >= look_at) look_at = 0, LogPeople();

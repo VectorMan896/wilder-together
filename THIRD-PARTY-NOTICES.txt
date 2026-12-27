@@ -108,6 +108,22 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+==== Sam's Dooms - Teleportation and Tar transport (knowledge from it; in version.dll) ====
+
+By Osiyossmusic (Osi & Yoss Music, https://osiyossmusic.com/)
+https://www.nexusmods.com/deathstranding2onthebeach/mods/123 (read at 1.0.7)
+
+Used with the author's permission, given in writing in December 2026: an adapted version may be part of Wilder Together, with full credit
+and a prominent link to the page above.
+
+Used for Tomorrow under the ground since 2026-12-27: the places in the game that ask whether a stabilizer keeps the player upright, on
+their feet and their cargo whole (src/mod/underground.cpp). Changed for this mod: instead of a hook at each place, the game is told that a
+stabilizer is worn. No code or file of it is included.
+
+Used for Fragile's jump since 2026-12-27: which of the game's effects suit a teleport, the game file they are in, how they are started and
+ended (src/mod/powervisual.cpp), going back several jumps (src/mod/ability_rules.hpp), and where the game asks whether a fall is caught
+(src/mod/underground.cpp). Changed for this mod: loaded with this mod's own loader, shown on the other players too, and only for Fragile.
+
 ==== Stranded Together 2 (parts, changed; in version.dll) ====
 
 Copyright (C) 2026 TrollTaylor and contributors
@@ -118,6 +134,14 @@ Used for sharing BT kills since 2026-12-26: where a BT's own name is kept, and h
 (KillBt and SpawnGuid in src/mod/enemies.cpp, BtKill in src/mod/enemy_rules.hpp). For BT boss areas: that they can be watched and
 started by their own name (AreaTick and StartArea in src/mod/enemies.cpp). Changed for this mod: its own address
 search, memory reads, messages and rules for when a kill counts.
+
+Used for visiting the host's world since 2026-12-27: the game functions for a save kept in memory, their order and what to watch for
+(src/mod/worldslot.cpp, src/mod/visit.cpp), after native/mod/transfer.cpp of v0.3.0. Changed for this mod: its own address search,
+channel, steps and rules.
+
+Used for the boss test since 2026-12-27: that the game's suspend message stops an enemy, that the game takes it back when a behaviour
+ends, and how that shows (BossProbeTick in src/mod/enemies.cpp), after docs/re/enemies.md. Changed for this mod: asked each frame instead
+of a hook, and only for a boss.
 
 Used for joining over Steam since 2026-12-26: src/mod/steam.cpp is adapted from native/net/steam_transport.cpp (the layouts, the Steam
 functions used, the callback objects, sending and receiving), and a join address of code and Steam id, with an invitation string, follows

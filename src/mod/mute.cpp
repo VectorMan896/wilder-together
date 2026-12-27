@@ -455,61 +455,44 @@ int GuardUnderLock(char* e, const std::vector<Receiver>& receivers) {
 
 // ---- God mode (the overlay's testing switch; docs/re/hidden-features.md) ----
 // The game's own GodMode (CheatDebugSettings +0x40) is a debug object the release never makes, and its IsGodMode
-// script function is a stub (0xBCD20: xor al,al; ret). Ours: the local player's DSPlayerLifeComponent damage handlers
-// are wrapped; while the switch is on, the message is dropped before the component sees it. One wrapper per message
-// name (a receiver may have several), entries kept for every player entity wrapped (grow-only, newest first).
-const char* const kGodMessages[] = {"MsgDamage", "MsgIncomingDelayedDamage", "MsgDSBTDamage", "MsgLethalDamageApplied"};
-constexpr int kGodNames = static_cast<int>(std::size(kGodMessages));
+// script function is a stub (0xBCD20: xor al,al; ret). Ours: the local player's own damage handler, DSPlayerEntity.MsgDamage
+// (0xDCD0E0; the life component has none [R]: up to a8ea113 it was looked for there and nothing was wrapped). It marks the
+// message as dealt with (+8) when nothing may hurt you; with the switch on it always is. Entries are kept for every player
+// entity wrapped (grow-only, newest first).
 struct GodSlot {
     std::uintptr_t receiver;
     void* handler;
 };
 constexpr int kGodMax = 64;
-GodSlot g_god[kGodNames][kGodMax];
-std::atomic<int> g_god_count[kGodNames];
+GodSlot g_god[kGodMax];
+std::atomic<int> g_god_count{0};
 std::atomic<bool> g_god_on{false};
 std::atomic<unsigned> g_god_dropped{0};
+std::atomic<unsigned long long> g_hurt_ms{0};  // when the last logged damage reached you, 0: its result is logged
 
-// #47, log only: what hurt you (chiral creatures and the rest): the message and which of the life component's numbers it changed.
-void LogHurt(const char* what, void* receiver, void* msg, void* handler) {
-    constexpr std::size_t kFrom = 0x40, kWords = 0x60;
-    float before[kWords] = {}, after[kWords] = {};
-    std::uint32_t m[24] = {};
-    const bool have = game::ReadMemory(static_cast<char*>(receiver) + kFrom, before, sizeof(before));
-    game::ReadMemory(msg, m, sizeof(m));
-    reinterpret_cast<void(__fastcall*)(void*, void*)>(handler)(receiver, msg);
-    static std::atomic<unsigned long long> s_ms{0};
+// #47, log only: what hurt you (chiral creatures and the rest). What it did to your life is logged by HurtTick.
+void LogHurt(void* msg) {
     static std::atomic<int> s_lines{0};
-    const auto now = GetTickCount64();
-    if (now - s_ms.load() < 500 || s_lines.load() >= 300) return;
-    s_ms = now, ++s_lines;
-    char text[640] = "";
+    std::uint32_t m[40] = {};
+    if (g_hurt_ms.load() || s_lines.load() >= 300 || !game::ReadMemory(msg, m, sizeof(m))) return;
+    ++s_lines;
+    char text[400] = "";
     int len = 0;
-    if (have && game::ReadMemory(static_cast<char*>(receiver) + kFrom, after, sizeof(after)))
-        for (std::size_t i = 0; i < kWords && len < 200; ++i)
-            if (before[i] != after[i] && std::isfinite(before[i]) && std::isfinite(after[i]) && std::fabs(after[i]) > 1e-6f && std::fabs(after[i]) < 1e7f)
-                len += std::snprintf(text + len, sizeof(text) - len, " +%zX %.2f -> %.2f", kFrom + i * 4, before[i], after[i]);
-    len += std::snprintf(text + len, sizeof(text) - len, "; message");
     for (const std::uint32_t w : m) len += std::snprintf(text + len, sizeof(text) - len, " %08X", w);
-    LOG("[hurt] %s on you: life%s", what, text);
+    LOG("[hurt] damage reaches you: message%s", text);
+    g_hurt_ms = GetTickCount64();
 }
 
-template <int N>
 void __fastcall GodHandler(void* receiver, void* msg) {
     const auto r = reinterpret_cast<std::uintptr_t>(receiver);
-    for (int i = g_god_count[N].load(); i-- > 0;) {
-        if (g_god[N][i].receiver != r) continue;
-        if (g_god_on.load(std::memory_order_relaxed)) {
-            g_god_dropped.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        LogHurt(kGodMessages[N], receiver, msg, g_god[N][i].handler);
+    for (int i = g_god_count.load(); i-- > 0;) {
+        if (g_god[i].receiver != r) continue;
+        LogHurt(msg);
+        reinterpret_cast<void(__fastcall*)(void*, void*)>(g_god[i].handler)(receiver, msg);
+        if (g_god_on.load(std::memory_order_relaxed)) static_cast<char*>(msg)[8] = 1, g_god_dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 }
-void* const kGodHandlers[kGodNames] = {reinterpret_cast<void*>(&GodHandler<0>), reinterpret_cast<void*>(&GodHandler<1>),
-                                       reinterpret_cast<void*>(&GodHandler<2>), reinterpret_cast<void*>(&GodHandler<3>)};
-static_assert(kGodNames == 4);
 
 int GodUnderLock(char* e, const std::vector<Receiver>& receivers) {
     std::uint32_t n_entries = 0, n_slots = 0;
@@ -530,27 +513,17 @@ int GodUnderLock(char* e, const std::vector<Receiver>& receivers) {
             void* handler = nullptr;
             if (!Read(slot, 0, &receiver) || !Read(slot, 8, &handler)) return -1;
             receiver &= ~std::uintptr_t{1};
-            if (!receiver) continue;
-            for (const Receiver& c : receivers) {
-                char msg[64] = "?";
-                if (!c.type || std::strcmp(c.name, "DSPlayerLifeComponent") != 0 ||
-                    !MessageName(c, receiver, id, handler, msg, sizeof(msg)))
-                    continue;
-                int n = 0;
-                while (n < kGodNames && std::strcmp(msg, kGodMessages[n]) != 0) ++n;
-                if (n == kGodNames) {
-                    LOG("[god] DSPlayerLifeComponent.%s left alone", msg);
-                } else if (handler == kGodHandlers[n]) {
-                    // already ours
-                } else if (const int at = g_god_count[n].load(); at < kGodMax) {
-                    g_god[n][at] = {receiver, handler};
-                    g_god_count[n].store(at + 1);  // publishes the entry before the slot points at it
-                    *reinterpret_cast<void**>(slot + 8) = kGodHandlers[n];
-                    ++wrapped;
-                    LOG("[god] DSPlayerLifeComponent.%s wrapped (receiver %p)", msg, reinterpret_cast<void*>(receiver));
-                }
-                break;
-            }
+            char msg[64] = "?";
+            const Receiver& own = receivers.front();  // the entity itself
+            if (receiver != reinterpret_cast<std::uintptr_t>(e) || !own.type || std::strcmp(own.name, "DSPlayerEntity") != 0 ||
+                !MessageName(own, receiver, id, handler, msg, sizeof(msg)) || std::strcmp(msg, "MsgDamage") != 0)
+                continue;
+            const int at = g_god_count.load();
+            if (at >= kGodMax) return wrapped;
+            g_god[at] = {receiver, handler};
+            g_god_count.store(at + 1);  // publishes the entry before the slot points at it
+            *reinterpret_cast<void**>(slot + 8) = reinterpret_cast<void*>(&GodHandler);
+            ++wrapped;
         }
     }
     return wrapped;
@@ -701,6 +674,28 @@ int GuardRemoval(void* entity) { return UnderLock(entity, false, false); }
 int WrapPlayerDamage(void* entity) { return UnderLock(entity, false, false, true); }
 void SetGodMode(bool on) { g_god_on.store(on); }
 bool GodMode() { return g_god_on.load(); }
+
+void HurtTick(void* player, unsigned long long now) {
+    constexpr std::size_t kFrom = 0x40, kWords = 0x60;
+    static float s_before[kWords] = {};
+    static bool s_have = false;
+    const auto hurt = g_hurt_ms.load();
+    if (hurt && now < hurt + 300) return;  // the numbers from before the hit are kept
+    float life[kWords] = {};
+    const char* comp = static_cast<const char*>(FindComponent(player, "DSPlayerLifeComponent"));
+    const bool have = comp && game::ReadMemory(comp + kFrom, life, sizeof(life));
+    if (hurt) {
+        char text[400] = "";
+        int len = 0;
+        for (std::size_t i = 0; have && s_have && i < kWords && len < 340; ++i)
+            if (s_before[i] != life[i] && std::isfinite(s_before[i]) && std::isfinite(life[i]) && std::fabs(life[i]) > 1e-6f && std::fabs(life[i]) < 1e7f)
+                len += std::snprintf(text + len, sizeof(text) - len, " +%zX %.2f -> %.2f", kFrom + i * 4, s_before[i], life[i]);
+        LOG("[hurt]   your life component 0.3 s later:%s", len ? text : " nothing changed");
+        g_hurt_ms = 0;
+    }
+    std::memcpy(s_before, life, sizeof(life));
+    s_have = have;
+}
 void WrapPlayerSounds(void* player, void* worn) {
     for (void* root : {player, worn}) {
         if (!root) continue;

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "mod/bodies_logic.hpp"
@@ -181,26 +182,61 @@ bool Stop(Channel& c, void* body, void* costume) {
 
 // The game's own world lock: with the byte at +0x194 set, an EffectComponent stands at the matrix at +0xF0 (three rows of
 // axes, then the place) instead of its owner's place times its own offset at +0x70 (0x304120 in 1.10.89.0).
+void PinOne(char* component, const game::WorldTransform& pin, float scale) {
+    if (!game::IsClass(component, "EffectComponent")) return;
+    const float* r = pin.rot;
+    const auto own = Read<std::array<float, 16>>(component, 0x70);
+    std::array<float, 16> world{};
+    for (int row = 0; row < 4; ++row)
+        for (int k = 0; k < 3; ++k) {
+            const double v = double{own[row * 4]} * r[k] + double{own[row * 4 + 1]} * r[3 + k] + double{own[row * 4 + 2]} * r[6 + k];
+            world[row * 4 + k] = static_cast<float>(row == 3 ? v + pin.pos[k] : v * scale);
+        }
+    world[15] = 1;
+    const std::uint8_t on = 1;
+    if (game::WriteMemory(component + 0xF0, world.data(), sizeof(world))) game::WriteMemory(component + 0x194, &on, 1);
+}
 void Pin(const Channel& c) {
     const auto& list = c.lists[c.index];
     if (Live(list, c.active) <= 0) return;
-    const float* r = c.pin.rot;
     for (int i = 0; i < list.count; ++i) {
         auto* handle = Read<char*>(list.handles, 32 * i);
         if (!handle) continue;
-        char* component = handle - 0x20;
-        if (!game::IsClass(component, "EffectComponent")) continue;
-        const auto own = Read<std::array<float, 16>>(component, 0x70);
-        std::array<float, 16> world{};
-        for (int row = 0; row < 4; ++row)
-            for (int k = 0; k < 3; ++k) {
-                const double v = double{own[row * 4]} * r[k] + double{own[row * 4 + 1]} * r[3 + k] + double{own[row * 4 + 2]} * r[6 + k];
-                world[row * 4 + k] = static_cast<float>(row == 3 ? v + c.pin.pos[k] : v * c.scale);
-            }
-        world[15] = 1;
-        const std::uint8_t on = 1;
-        if (game::WriteMemory(component + 0xF0, world.data(), sizeof(world))) game::WriteMemory(component + 0x194, &on, 1);
+        PinOne(handle - 0x20, c.pin, c.scale);
     }
+}
+
+// The jump's effects: those of the game's own combat teleport, from a file loaded for them. The file, where the three are in it, how
+// they are started and that only the trail has to be ended: from "Sam's Dooms - Teleportation and Tar transport" 1.0.7 by Osiyossmusic,
+// with the author's permission: https://www.nexusmods.com/deathstranding2onthebeach/mods/123 (THIRD-PARTY-NOTICES.txt).
+struct Warp {
+    void *out{}, *in{}, *trail{};
+};
+Warp warp;  // empty until its file is in, and again when the game lets it go
+bool warp_wanted{};
+struct Trail {
+    void *component{}, *target{};
+    Time until{};
+};
+Trail trails[bodies::kSlots];
+
+void LoadWarp(void* local) {
+    constexpr std::array<std::uint8_t, 16> kFile{0x7E, 0x36, 0x46, 0x7D, 0x83, 0x52, 0x40, 0x90, 0x8C, 0x11, 0xD7, 0xF4, 0x8B, 0xF4, 0x97, 0x41};
+    const auto& a = game::Get();
+    if (!warp_wanted || !local || !a.effect_create || !a.effect_end) return;
+    bool failed = false;
+    static void* s_from = nullptr;
+    void* resource = castload::ObjectInFile(local, kFile, ".?AVDSNeilCombatTeleportComponentResource@@", &failed);
+    if (resource == s_from) return;
+    s_from = resource;
+    const auto effect = [&](std::size_t offset) -> void* {
+        const int count = Read<int>(resource, offset);
+        void* one = count > 0 && count < 16 ? Read<void*>(Read<void*>(resource, offset + 8), 0) : nullptr;
+        return one && game::IsClass(one, "EffectComponentResource") ? one : nullptr;
+    };
+    warp = {effect(0x28), effect(0x38), effect(0x48)};
+    LOG("[power-vfx] the jump's own effects: leave %s, land %s, trail %s", warp.out ? "ready" : "none", warp.in ? "ready" : "none",
+        warp.trail ? "ready" : "none");
 }
 
 void* Costume(int slot) { return slot ? castload::DressedEntity(slot) : castload::WornEntity(); }
@@ -236,6 +272,48 @@ bool Start(int slot, Channel& c, void* body, const Visual& visual, Time now) {
             match.source, match.index, match.name, costume ? "costume" : "body", int(started), Live(list, target), list.count,
             c.pin.pos[0], c.pin.pos[1], c.pin.pos[2]);
     return true;
+}
+
+void* Launch(void* target, void* effect) {
+    if (!effect || disabled) return nullptr;
+    __try {
+        return reinterpret_cast<void*(__fastcall*)(void*, void*)>(game::Get().effect_create)(target, effect);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        disabled = true;
+        LOG("[power-vfx] starting a jump effect faulted, disabled for this run");
+        return nullptr;
+    }
+}
+
+void EndTrail(Trail& t) {
+    const Trail was = std::exchange(t, {});
+    if (!was.component || disabled || !game::IsKindOf(was.target, ".?AVEntity@@") || !game::IsClass(was.component, "EffectComponent") ||
+        Read<void*>(was.component, 0x48) != was.target) return;
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*)>(game::Get().effect_end)(was.component);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        disabled = true;
+        LOG("[power-vfx] ending a jump's trail faulted, disabled for this run");
+    }
+}
+
+// Where she leaves the effect stays behind; where she lands it is hers, with the trail for a moment.
+void Jump(int slot, void* body, bool landing_now, const double pos[3], Time now) {
+    void* costume = Costume(slot);
+    void* target = costume ? costume : body;
+    if (!game::IsKindOf(target, ".?AVEntity@@")) return;
+    void* made = Launch(target, landing_now ? warp.in : warp.out);
+    game::WorldTransform pin{};
+    if (made && !landing_now && game::GetWorldTransform(target, &pin)) {
+        std::copy_n(pos, 3, pin.pos);
+        PinOne(static_cast<char*>(made), pin, 1);
+    }
+    if (landing_now) {
+        EndTrail(trails[slot]);
+        trails[slot] = {Launch(target, warp.trail), target, now + kTrailMs};
+    }
+    LOG("[power-vfx] %s %s with the game's teleport effect: %s%s", slot ? "peer" : "local", landing_now ? "lands" : "leaves",
+        made ? "started" : "NOT started", landing_now ? trails[slot].component ? ", trail started" : ", no trail" : "");
 }
 
 void Begin(int slot, int bank, void* body, std::uint8_t step, const Visual& visual, const double pos[3], Time now, bool quiet = false) {
@@ -322,6 +400,8 @@ bool Suspended() {
 }
 }  // namespace
 
+bool WarpReady() { return !disabled && warp.out && warp.in; }
+
 void Transition(int slot, void* body, std::uint8_t step, const double pos[3], Time now) {
     const auto& a = game::Get();
     if (disabled || slot < 0 || slot >= bodies::kSlots || !body || Suspended()) return;
@@ -331,6 +411,9 @@ void Transition(int slot, void* body, std::uint8_t step, const double pos[3], Ti
         return;
     }
     const Point point{pos[0], pos[1], pos[2]};
+    const bool jump = step == jump_out || step == jump_in;
+    warp_wanted |= jump;
+    if (jump && WarpReady()) return Jump(slot, body, step == jump_in, pos, now);
     const auto visual = VisualFor(step);
     if (!visual.duration || !point.Valid()) return;
     Way& way = ways[slot];
@@ -355,8 +438,12 @@ void Transition(int slot, void* body, std::uint8_t step, const double pos[3], Ti
     if (step == jump_in) Begin(slot, landing_beside, body, step, kDust, pos, now);
 }
 
-void TickVisuals(void* local, Time now) {
+void TickVisuals(void* local, Time now, bool jumper) {
     if (disabled) return;
+    warp_wanted |= jumper;
+    LoadWarp(local);
+    for (auto& t : trails)
+        if (t.component && now >= t.until) EndTrail(t);
     const bool suspended = Suspended();
     if (!suspended && local && Costume(0)) {  // so that they are ready at the first use; a partner's power asks for them itself
         static Time s_next = 0;

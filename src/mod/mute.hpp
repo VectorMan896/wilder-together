@@ -25,12 +25,14 @@ int GuardRemoval(void* entity);
 // RegisterBody; updates of a body not registered yet are not counted for any slot).
 unsigned long long BodyModelUpdates(int slot);
 
-// God mode (testing): wraps the local player entity's DSPlayerLifeComponent damage handlers (MsgDamage and kin) so
-// that they drop the message while the switch is on. Game thread, on a live entity (its message lock is taken).
-// Returns how many slots were wrapped now (0: already done), or -1 if the table does not look as expected.
+// Wraps the local player entity's own MsgDamage handler: for the log (what hurt you, #47), and for God mode (testing), where
+// it marks every message as dealt with. Game thread, on a live entity (its message lock is taken).
+// Returns how many slots were wrapped (0: no such handler), or -1 if the table does not look as expected.
 int WrapPlayerDamage(void* entity);
 void SetGodMode(bool on);       // any thread
 bool GodMode();
+// Game thread, each frame: logs what the last damage did to your life.
+void HurtTick(void* player, unsigned long long now);
 unsigned GodModeDropped();      // damage messages dropped so far
 
 // The copies' sounds (#60): MuteBodyLogic also wraps the body's sound-starting handlers (SoundComponent,

@@ -11,6 +11,9 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "net/worldtable.hpp"
 
 namespace ds2coop::orderlog {
 
@@ -40,19 +43,22 @@ constexpr HostDone AfterHostDone(unsigned state, int terminal_pieces, int record
 }
 // Whether the host's next story order may start here now: not over another story order still in progress (its ending
 // scenes would be skipped, 2026-12-20 00:28: the guest stood in the new order's terminal scene, 1.1 km from it), and
-// only after free play without a scene or a menu: longer when one was finished here lately, since its scenes come in a
-// row with gaps and the last of them may start the next order itself.
-constexpr bool MayStartNext(bool other_in_progress, std::uint64_t free_ms, bool finished_lately) {
-    return !other_in_progress && free_ms >= (finished_lately ? 60000u : 5000u);
+// only out of menus and some time after the last scene (`quiet_ms`): longer when one was finished here lately, since its scenes
+// come in a row with gaps and the last of them may start the next order itself. A menu does not start that time again: with
+// one opened every half minute the order never started (2026-12-27 13:21 and 13:33).
+constexpr bool MayStartNext(bool other_in_progress, std::uint64_t free_ms, std::uint64_t quiet_ms, bool finished_lately) {
+    return !other_in_progress && free_ms >= 3000 && quiet_ms >= (finished_lately ? 60000u : 5000u);
 }
 // Whether this game follows another player who started a story order: only one never started here. A finished one is
 // "available" again with flags 0x8000006 (2026-12-24 02:22:45: "Return Home" was started a second time), a new one has 0 or 4.
 // A guest too: the host began a new game for a moment, and its "Return Home" waited in the guest's game for seven minutes,
 // then started there with that order's suit and BB pod, the guest's own gear gone (2026-12-27 03:25:45).
 constexpr bool FollowsStart(unsigned state, std::uint32_t flags) { return state == 0xA && !(flags & 0x8040002); }
-// A story order's finish starts its cutscene, so it is shared (#99): a game that is about to finish one holds it and asks
-// the others, who finish their own at the same moment; each game's own story then plays the scene. Story orders only,
-// with a handle that is the same in every save (bit 28 clear), in progress here.
+// How long ago, for a time that another thread, or this one a moment later, may have noted after `now` was read: 0, not 584
+// million years (2026-12-27 13:19:27: a cutscene was refused in the instant it was announced, "not ready within 25 s").
+constexpr std::uint64_t Age(std::uint64_t now, std::uint64_t since) { return now > since ? now - since : 0; }
+// A story order's finish is shared (#99): the others finish theirs too. Story orders only, with a handle that is the same in
+// every save (bit 28 clear), in progress here.
 constexpr bool SharesFinish(std::uint64_t handle, unsigned state) {
     return state == 0x14 && ((handle >> 32) & 0x3F) == 1 && !(handle & 0x10000000);
 }
@@ -60,6 +66,11 @@ constexpr bool SharesFinish(std::uint64_t handle, unsigned state) {
 constexpr bool MayFinish(unsigned others, unsigned ready, std::uint64_t held_ms) {
     return (others & ~ready) == 0 || held_ms >= 20000;
 }
+// The game's state bits BossBattle, AfterBeatBoss, AfterBeatBossForTimer (enemies.cpp).
+constexpr bool InBossFight(std::uint64_t lo) { return (lo & (1ull << 16 | 1ull << 17 | 1ull << 56)) != 0; }
+// Whether an order another player finished may be finished here now. Not in a boss fight: this game's own script finishes it
+// and shows its result. One a script finished there: this game's own script gets 20 s to do the same first.
+constexpr bool MayFinishFor(bool terminal, bool boss, std::uint64_t ms) { return !boss && (terminal || ms >= 20000); }
 // Whether a player joins the cutscene of another's hand-in: only near who handed it in (the owner, 2026-12-23: nobody is
 // moved there from far away). -1 = the distance is not known.
 constexpr double kJoinMetres = 50;
@@ -83,12 +94,16 @@ bool HoldScene();
 // Any thread: a cutscene starts here, node `node` (-1: not found) of the sequence network `network`. The first one after a
 // story order is handed in here is told to the others, with what it goes on to. `instance`: that network.
 void NoteCutscene(const std::array<std::uint8_t, 16>& network, int node, const void* instance);
+// Game thread: this game's orders for the comparison with the host's world (worldcheck.cpp): those in progress, and the story orders that
+// are done. Never one numbered per save. Correct: brings this game's order to the host's; false: there is no way to.
+std::vector<net::TableRow> Orders();
+bool Correct(const net::TableDiff& d, std::uint64_t now);
 // `ready`: CanSync. `world`: WorldReady.
 void Tick(std::uint64_t now, bool ready, bool world);
 // The host, when a guest connects (any thread): on the next Tick, every order the host has in progress is told to the
 // players again, so a guest who joined after the host took an order starts it too (the 2026-12-13 late join: the guest
 // never heard of the host's Main Order 3, took it itself and got 2 more pieces).
-void ResendActive();
+void ResendActive(bool copied = false);  // copied: a guest got a copy of this world, and what was finished since counts too
 // Whether the mission with this handle is taken in this game: in progress (0x14), or accepted with its cargo made
 // (flag 0x40000) while it still reads available.
 bool Taken(std::uint64_t handle);

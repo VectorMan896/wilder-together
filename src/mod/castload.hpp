@@ -45,6 +45,9 @@ void RequestSaveGear();
 int PieceCount();
 int HiddenPiece();
 void RequestHidePiece(int piece);
+// The layers of Sam's raised rain hood on the character you wear, 1..4: the one hidden, 0 none (to find the one that stands off).
+int HiddenHoodLayer();
+void RequestHideHoodLayer(int layer);
 std::string LastNote();
 
 // Game thread: a person the skeleton watch follows in a cutscene (`joints` of its skeleton, `where` its position).
@@ -58,6 +61,8 @@ void* VehicleResource(void* local_entity, const std::array<std::uint8_t, 16>& ke
 // The same for a part a partner wears (hat, glasses, clothes) that this game has not loaded: from the file of the player's
 // wearable parts (kPartsFile). key: the resource's +0x10 bytes.
 void* PartResource(void* local_entity, const std::array<std::uint8_t, 16>& key, bool* failed);
+// The same for the first object of a class (its RTTI name, a literal) in a file of the game.
+void* ObjectInFile(void* local_entity, const std::array<std::uint8_t, 16>& file, const char* cls, bool* failed);
 // Game thread, each frame (your entity, or null).
 void Tick(void* local_entity);
 // Game thread: the character you wear, for the others (its resource's GUID). False: none, or you are in the private

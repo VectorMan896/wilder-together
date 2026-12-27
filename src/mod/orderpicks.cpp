@@ -184,7 +184,7 @@ void Tick(unsigned long long now_ms, const void* entity) {
     const auto gs = active ? game::ReadGameState() : game::GameState{};
     void* mgr = nullptr;
     if (active && !gs.loading) game::ReadMemory(game::Get().baggage_manager, &mgr, 8);
-    if (scope.Change({player, player > 0 ? session::FloorConnection() : 0u, mgr, entity})) {
+    if (scope.Change({player, player > 0 ? session::FloorConnection() : 0u, mgr, entity, session::World()})) {
         g_guest = scope.Ready() && player > 0;
         std::lock_guard<std::mutex> l(g_mu);
         g_book.Clear();

@@ -217,6 +217,11 @@ bool ReadHood(void* player, bool* up, std::uint8_t* type) {
     return true;
 }
 
+bool HoodSeen(void* player) {
+    const char* mc = static_cast<const char*>(Read<void*>(player, 0x5720));
+    return mc && Read<std::uint8_t>(mc, kHoodTypeReady) == 4 && (Read<std::uint32_t>(mc, kHoodState) || Read<std::int32_t>(mc, kHoodCount) > 0);
+}
+
 void ApplyHood(void* body, bool up, std::uint8_t type) {
     NewBody(body);
     char* bm = static_cast<char*>(Read<void*>(body, 0x5720));

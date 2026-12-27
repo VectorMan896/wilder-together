@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <iterator>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -54,25 +55,9 @@ const char kDefaultConfigText[] =
     "; 0 = it saves nothing from your first connection until you close the game\n"
     "guest_saves=1\n"
     "\n"
-    "; both players: 1 = cargo on the host's floor shows in the guest's world and either can pick it up (first version:\n"
-    "; the guest's game saves nothing while connected); 0 = off\n"
-    "shared_floor=1\n"
-    "\n"
     "; optional, both players: the name the others see on cargo you put down and in the co-op window. Empty =\n"
     "; Player 1, 2, ... (your number in the session). Text after ; or # is a comment\n"
     "player_name=\n"
-    "\n"
-    "; both players: 1 = a chiral crystal or cryptobiote one of you picks up vanishes in the other's world too\n"
-    "shared_pickups=1\n"
-    "\n"
-    "; every player (experiment, set it the same on all PCs): 1 = shared orders with split cargo: the host's standard\n"
-    "; orders start in every game WITH their cargo; whoever takes a piece has it, and its copies in the other games are\n"
-    "; put away, put down and handed in where that player does. 0 = the host's orders start without cargo\n"
-    "order_cargo=0\n"
-    "\n"
-    "; guests: 1 = the network areas the host has connected (and their network level) are connected in your game too;\n"
-    "; never disconnected or lowered, never an area you have not found. 0 = your areas stay as your save has them\n"
-    "area_sync=1\n"
     "\n"
     "; tests: 1 = record what the other players' games send into ds2coop-logs\\partner-<date-time>.rec (a few MB a\n"
     "; minute); 0 = off\n"
@@ -82,43 +67,11 @@ const char kDefaultConfigText[] =
     "; again and again; this game hosts while it plays. Empty = off\n"
     "replay_partner=\n"
     "\n"
-    "; both players: 1 = log enemies (knock-outs, camp alert, MULEs near you) for the enemy sync work; changes nothing\n"
-    "enemy_log=1\n"
-    "\n"
-    "; each player, for their own world (needs enemy_log=1): 1 = a MULE another player knocks out is knocked out in\n"
-    "; your world too (a kill as a faint; only the same MULE, within 5 m, still standing here), and a camp another\n"
-    "; player sets off goes on alert here too when you are both within 150 m of it. Test feature: 0 = off\n"
-    "enemy_sync=1\n"
-    "\n"
     "; host only (the host decides hits): 1 = players' shots hurt each other. Also a switch in the co-op window\n"
     "friendly_fire=0\n"
-    "; remote firing cue through Windows default audio output (independent of game volume): 0 off, 1 on\n"
-    "partner_shot_audio=1\n"
     "\n"
-    "; each player: 1 = co-op messages (players joining and leaving, a partner's knock-out or alarm, faults) in the\n"
-    "; game's own feed at the left of the screen; feed_debug=1 adds test lines there\n"
-    "feed=1\n"
+    "; tests: 1 = test lines among the co-op messages at the left of the screen\n"
     "feed_debug=0\n"
-    "\n"
-    "; each player: 1 = the menu key opens the co-op menu drawn inside the game's own frames; 0 = the separate co-op\n"
-    "; window (also used whenever the menu in the game cannot start)\n"
-    "ingame_menu=1\n"
-    "\n"
-    "; both players: 1 = log how the game draws (swapchain, frame generation), its window input and its own toast\n"
-    "; messages, for drawing the co-op window inside the game later; changes nothing\n"
-    "overlay_log=1\n"
-    "\n"
-    "; both: 1 = log which game code shows player names (on cargo, floating names) and what a cargo record carries,\n"
-    "; to build the owner names on dropped cargo; log only, a few hundred lines at most; 0 = off\n"
-    "label_probe=1\n"
-    "\n"
-    "; both: 1 = cargo another player put down shows their name (player_name) on its floating label, the way the\n"
-    "; game shows other porters' cargo online; 0 = off\n"
-    "porter_names=1\n"
-    "\n"
-    "; each game: 1 = the game's own online system (other porters' structures, likes, signs) never signs in, so it\n"
-    "; raises no network errors; the host shares the structures you place instead; 0 = leave it alone\n"
-    "block_online=1\n"
     "\n"
     "; each game: 1 = after an update, what is new and the known issues show once in the game's own dialog; 0 = never\n"
     "welcome=1\n"
@@ -126,13 +79,14 @@ const char kDefaultConfigText[] =
     "; each game: 1 = listen together: a song one player starts plays for the others who have this on too\n"
     "listen_together=0\n"
     "\n"
+    "; each game, when you join: 1 = visit the host's world: your game loads it as it is, your own save is not touched and\n"
+    "; only the likes you get there come home (being tested); 0 = each player keeps their own world\n"
+    "visit_host=0\n"
+    "\n"
     "; each game: your suit's light colour, as the others see it too: 0 = by player number (host blue, guests purple\n"
     "; and amber), 1 blue, 2 purple, 3 amber, 4 teal, 5 green, 6 red, 7 pink, 8 yellow, 9 lime, 10 white.\n"
     "; The Settings tab of the menu changes it\n"
     "suit_colour=0\n"
-    "\n"
-    "; test builds: 1 writes the play-session log (cargo, menus, tutorials, story flags) into the run's log\n"
-    "trace=1\n"
     "\n"
     "; test keys: 1 = F6 probe, F7/F8 make test bodies (stand-ins), F9 removes the newest body, F10 bodies follow you,\n"
     "; F11 skeleton log. Only for one-PC tests. Keep 0 otherwise\n"
@@ -145,6 +99,10 @@ std::string Trim(const std::string& s) {
     const auto b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
 }
+// Settings once, the same for everyone now (Config's constants), and two that are gone. Old inis still have them.
+constexpr std::string_view kRetired[] = {"shared_floor", "shared_pickups", "order_cargo", "area_sync", "enemy_log", "enemy_sync",
+                                         "porter_names", "block_online", "feed", "overlay_log", "label_probe", "trace",
+                                         "partner_shot_audio", "ingame_menu", "enemy_outcomes", "send_dumps"};
 }  // namespace
 
 Config ParseConfig(const std::string& text, std::string* warnings) {
@@ -181,6 +139,10 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             else c.port = static_cast<std::uint16_t>(p);
         } else if (k == "host_address") {
             c.host_address = v;
+        } else if (k == "visit_host") {
+            if (v == "0") c.visit_host = false;
+            else if (v == "1") c.visit_host = true;
+            else warn("visit_host: '" + v + "' is not 0 or 1");
         } else if (k == "listen_together") {
             if (v == "0") c.listen_together = false;
             else if (v == "1") c.listen_together = true;
@@ -211,14 +173,6 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             if (v == "0") c.guest_saves = false;
             else if (v == "1") c.guest_saves = true;
             else warn("guest_saves: '" + v + "' is not 0 or 1");
-        } else if (k == "shared_floor") {
-            if (v == "0") c.shared_floor = false;
-            else if (v == "1") c.shared_floor = true;
-            else warn("shared_floor: '" + v + "' is not 0 or 1");
-        } else if (k == "porter_names") {
-            if (v == "0") c.porter_names = false;
-            else if (v == "1") c.porter_names = true;
-            else warn("porter_names: '" + v + "' is not 0 or 1");
         } else if (k == "suit_colour") {
             int n = -1;
             const auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), n);
@@ -228,61 +182,16 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             if (v == "0") c.welcome = false;
             else if (v == "1") c.welcome = true;
             else warn("welcome: '" + v + "' is not 0 or 1");
-        } else if (k == "block_online") {
-            if (v == "0") c.block_online = false;
-            else if (v == "1") c.block_online = true;
-            else warn("block_online: '" + v + "' is not 0 or 1");
-        } else if (k == "label_probe") {
-            if (v == "0") c.label_probe = false;
-            else if (v == "1") c.label_probe = true;
-            else warn("label_probe: '" + v + "' is not 0 or 1");
-        } else if (k == "ingame_menu") {
-            if (v == "0") c.ingame_menu = false;
-            else if (v == "1") c.ingame_menu = true;
-            else warn("ingame_menu: '" + v + "' is not 0 or 1");
-        } else if (k == "overlay_log") {
-            if (v == "0") c.overlay_log = false;
-            else if (v == "1") c.overlay_log = true;
-            else warn("overlay_log: '" + v + "' is not 0 or 1");
-        } else if (k == "enemy_sync") {
-            if (v == "0") c.enemy_sync = false;
-            else if (v == "1") c.enemy_sync = true;
-            else warn("enemy_sync: '" + v + "' is not 0 or 1");
-        } else if (k == "enemy_outcomes") {
-            // The test switch before enemy_sync: every ini written before 2026-12-11 evening says 0. Ignored.
-        } else if (k == "partner_shot_audio") {
-            if (v == "0" || v == "1") c.partner_shot_audio = v == "1";
-            else warn("partner_shot_audio must be 0 or 1");
         } else if (k == "friendly_fire") {
             if (v == "0") c.friendly_fire = false;
             else if (v == "1") c.friendly_fire = true;
             else warn("friendly_fire: '" + v + "' is not 0 or 1");
-        } else if (k == "feed") {
-            if (v == "0") c.feed = false;
-            else if (v == "1") c.feed = true;
-            else warn("feed: '" + v + "' is not 0 or 1");
         } else if (k == "feed_debug") {
             if (v == "0") c.feed_debug = false;
             else if (v == "1") c.feed_debug = true;
             else warn("feed_debug: '" + v + "' is not 0 or 1");
-        } else if (k == "enemy_log") {
-            if (v == "0") c.enemy_log = false;
-            else if (v == "1") c.enemy_log = true;
-            else warn("enemy_log: '" + v + "' is not 0 or 1");
-        } else if (k == "shared_pickups") {
-            if (v == "0") c.shared_pickups = false;
-            else if (v == "1") c.shared_pickups = true;
-            else warn("shared_pickups: '" + v + "' is not 0 or 1");
-        } else if (k == "send_dumps") {
-            // The guest-to-host log transfer was removed (the owner, 2026-12-18); old inis still have it. Ignored.
-        } else if (k == "order_cargo") {
-            if (v == "0") c.order_cargo = false;
-            else if (v == "1") c.order_cargo = true;
-            else warn("order_cargo: '" + v + "' is not 0 or 1");
-        } else if (k == "area_sync") {
-            if (v == "0") c.area_sync = false;
-            else if (v == "1") c.area_sync = true;
-            else warn("area_sync: '" + v + "' is not 0 or 1");
+        } else if (std::find(std::begin(kRetired), std::end(kRetired), k) != std::end(kRetired)) {
+            // An old ini's line. Ignored.
         } else if (k == "record_partner") {
             if (v == "0") c.record_partner = false;
             else if (v == "1") c.record_partner = true;
@@ -291,10 +200,6 @@ Config ParseConfig(const std::string& text, std::string* warnings) {
             c.replay_partner = v;
         } else if (k == "player_name") {
             c.player_name = v;
-        } else if (k == "trace") {
-            if (v == "0") c.trace = false;
-            else if (v == "1") c.trace = true;
-            else warn("trace: '" + v + "' is not 0 or 1");
         } else if (k == "debug_keys") {
             if (v == "0") c.debug_keys = false;
             else if (v == "1") c.debug_keys = true;
@@ -379,7 +284,7 @@ std::string UpdateConfigText(const std::string& text, const Config& c) {
         {"role", role}, {"port", std::to_string(c.port)}, {"host_address", c.host_address}, {"join_code", c.join_code},
         {"steam", c.steam ? "1" : "0"}, {"steam_code", c.steam_code},
         {"friendly_fire", c.friendly_fire ? "1" : "0"}, {"welcome", c.welcome ? "1" : "0"},
-        {"listen_together", c.listen_together ? "1" : "0"},
+        {"listen_together", c.listen_together ? "1" : "0"}, {"visit_host", c.visit_host ? "1" : "0"},
         {"suit_colour", std::to_string(c.suit_colour)}, {"power_key", c.power_key}};
     bool done[std::size(keys)] = {};
     const std::string nl = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";

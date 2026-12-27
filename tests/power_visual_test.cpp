@@ -47,6 +47,22 @@ void Stop(Collection* c, int i) {
     if (c->lists[i].count) ++stops;
     c->lists[i].count = 0;
 }
+// The jump's own effects: made on a body, ended by hand.
+Blob warp{}, warpFx[3]{};
+void* warpFirst[]{&warpFx[0], &warpFx[1], &warpFx[2]};
+int made{}, ended{};
+void* endedOne{};
+void* Create(void* target, void* effect) {
+    void* made_from = effect;
+    const int n = static_cast<int>(static_cast<Blob*>(made_from) - warpFx);
+    ++made;
+    fxs[n] = {};
+    Put(fxs[n], 0x48, target);
+    const std::array<float, 16> own{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1};
+    Put(fxs[n], 0x70, own);
+    return &fxs[n];
+}
+void End(void* component) { ++ended, endedOne = component; }
 }  // namespace
 int splashSounds = 0;
 namespace ds2coop::abilities::fx {
@@ -71,6 +87,7 @@ bool IsKindOf(const void* p, const char*) { return p != nullptr; }
 bool EntityHiddenOverride(const void*) { return false; }
 bool IsClass(const void* p, const char* name) {
     if (p >= fxs && p < fxs + 8) return std::strcmp(name, "EffectComponent") == 0;
+    if (p >= warpFx && p < warpFx + 3) return std::strcmp(name, "EffectComponentResource") == 0;
     return std::strcmp(name, p == &jump ? "ArtPartsEffectGroupResource" : "ArtPartsEffectResource") == 0;
 }
 bool ReadMemory(const void* at, void* out, std::size_t size) {
@@ -88,6 +105,8 @@ void* VehicleResource(void*, const std::array<std::uint8_t, 16>& key, bool* fail
     *failed = !boardResource;
     return key[0] == 0x5F && key[15] == 0xEF ? boardResource : nullptr;
 }
+bool warpIn = false;
+void* ObjectInFile(void*, const std::array<std::uint8_t, 16>&, const char*, bool*) { return warpIn ? &warp : nullptr; }
 void* WornEntity() { return worn; }
 void* DressedEntity(int slot) { return slot == 1 ? &other : nullptr; }
 }
@@ -117,67 +136,67 @@ int main() {
     VERIFY(plays == 1 && lastIndex == 0 && lastTarget == &outfit && at(1, 0, 3));  // the bubbles, larger
     samX = 20;
     fx::Transition(0, &sam, jump_in, there, 350);
-    fx::TickVisuals(&sam, 351);
+    fx::TickVisuals(&sam, 351, false);
     VERIFY(plays == 2 && stops == 0 && at(1, 0, 3) && at(2, 20, 3));
-    fx::TickVisuals(&sam, 2600);
+    fx::TickVisuals(&sam, 2600, false);
     VERIFY(stops == 1);
-    fx::TickVisuals(&sam, 2850);
+    fx::TickVisuals(&sam, 2850, false);
     VERIFY(stops == 2);
     // A dive: one effect where she sinks, splashes that stay where they were as she moves on, one where she comes up.
     samX = 0;
     fx::Transition(0, &sam, dive, here, 3000);
     VERIFY(plays == 3 && lastIndex == 1 && at(3, 0));
     samX = 5;
-    fx::TickVisuals(&sam, 3500);
+    fx::TickVisuals(&sam, 3500, false);
     VERIFY(at(3, 0));
     fx::Transition(0, &sam, under, here, 4200);
-    fx::TickVisuals(&sam, 4300);
+    fx::TickVisuals(&sam, 4300, false);
     VERIFY(plays == 3);  // too soon
-    fx::TickVisuals(&sam, 4500);
+    fx::TickVisuals(&sam, 4500, false);
     VERIFY(plays == 4 && at(4, 5));
     samX = 8;
-    fx::TickVisuals(&sam, 4800);
+    fx::TickVisuals(&sam, 4800, false);
     VERIFY(plays == 5 && at(3, 0) && at(4, 5) && at(5, 8));
     VERIFY(splashSounds == 2);  // one with each splash
-    fx::TickVisuals(&sam, 5000);
+    fx::TickVisuals(&sam, 5000, false);
     VERIFY(stops == 3 && plays == 5);
     fx::Transition(0, &sam, up, there, 5100);  // no list here has the puddle: the splash alone
     VERIFY(plays == 5);  // once she is half out
     samX = 30;
-    fx::TickVisuals(&sam, 5450);
+    fx::TickVisuals(&sam, 5450, false);
     VERIFY(plays == 6 && at(6, 20));
-    fx::TickVisuals(&sam, 6300);
+    fx::TickVisuals(&sam, 6300, false);
     VERIFY(plays == 6 && stops == 3 && at(5, 8) && at(6, 20));  // each ends by itself, none follows her
-    fx::TickVisuals(&sam, 6600);
+    fx::TickVisuals(&sam, 6600, false);
     VERIFY(stops == 4);
-    fx::TickVisuals(&sam, 11000);
+    fx::TickVisuals(&sam, 11000, false);
     VERIFY(stops == 6);
     const int before = stops;
     // Another player's; nothing is stopped during a load, nor on a costume that is gone.
     fx::Transition(1, &remote, dive, here, 12000);
     VERIFY(plays == 7 && lastTarget == &other);
     state.loading = true;
-    fx::TickVisuals(&sam, 12100);
+    fx::TickVisuals(&sam, 12100, false);
     VERIFY(stops == before);
     state.loading = false;
-    fx::TickVisuals(&sam, 12200);
+    fx::TickVisuals(&sam, 12200, false);
     VERIFY(stops == before + 1);
     fx::Transition(0, &sam, dive, here, 13000);
     VERIFY(plays == 8);
     worn = nullptr;
-    fx::TickVisuals(&sam, 13100);
+    fx::TickVisuals(&sam, 13100, false);
     VERIFY(stops == before + 1);
     handles[0] = nullptr;
-    fx::TickVisuals(&sam, 13200);
+    fx::TickVisuals(&sam, 13200, false);
     VERIFY(stops == before + 2);
     worn = &outfit;
     // The overlay's try-out: the names of Sam's list, the asked one at your feet.
     fx::Try(2);
-    fx::TickVisuals(&sam, 14000);
+    fx::TickVisuals(&sam, 14000, false);
     std::string tried;
     int count = 0;
     VERIFY(fx::Tried(&tried, &count) == 2 && count == 2 && tried == "Effect_HunterDragTar" && plays == 9 && lastIndex == 1 && at(9, 30));
-    fx::TickVisuals(&sam, 18000);
+    fx::TickVisuals(&sam, 18000, false);
     VERIFY(stops == before + 3);
     fx::Transition(1, &remote, rain, here, 18100);
     Put(entries, 0, 1025);
@@ -196,9 +215,9 @@ int main() {
     Put(effect, 0x20, surface);
     expected = &specialRes;
     fx::Transition(1, &remote, up, here, 19000);
-    fx::TickVisuals(&sam, 19400);
+    fx::TickVisuals(&sam, 19400, false);
     VERIFY(plays == 10 && lastTarget == &other && lastIndex == 0);
-    fx::TickVisuals(&sam, 21500);
+    fx::TickVisuals(&sam, 21500, false);
     VERIFY(stops == before + 4);
     // The coffin board's effects, from its resource alone: the part with a list of effects, played on the costume.
     Blob boardRes{}, plain{}, part{}, hide{};
@@ -213,10 +232,33 @@ int main() {
     Put(other, 0xD8, static_cast<void*>(nullptr));  // the costume has none of its own
     expected = nullptr;  // our own stand-in: only its list counts
     fx::Transition(1, &remote, under, here, 22000);
-    fx::TickVisuals(&sam, 22700);  // standing still under the ground: one pool, which stays
+    fx::TickVisuals(&sam, 22700, false);  // standing still under the ground: one pool, which stays
     VERIFY(plays == 11 && lastTarget == &other && lastIndex == 0 && lastEntries == part.data() + 0x20);
     const int pooled = stops;
-    fx::TickVisuals(&sam, 30000);
+    fx::TickVisuals(&sam, 30000, false);
     VERIFY(plays == 11 && stops == pooled);
+    // The jump's own effects once their file is in: the first stays where she left, the landing's and the trail are hers, and only
+    // the trail is ended.
+    bindings.effect_create = reinterpret_cast<void*>(Create);
+    bindings.effect_end = reinterpret_cast<void*>(End);
+    for (int i = 0; i < 3; ++i) Put(warp, 0x28 + 0x10 * i, 1), Put(warp, 0x30 + 0x10 * i, &warpFirst[i]);
+    fx::TickVisuals(&sam, 31000, true);
+    VERIFY(!fx::WarpReady());
+    castload::warpIn = true;
+    fx::TickVisuals(&sam, 31100, true);
+    VERIFY(fx::WarpReady());
+    fx::Transition(0, &sam, jump_out, here, 32000);
+    VERIFY(made == 1 && at(0, 0) && Get<void*>(fxs[0], 0x48) == &outfit);
+    fx::Transition(0, &sam, jump_in, there, 32250);
+    VERIFY(made == 3 && plays == 11 && Get<unsigned char>(fxs[1], 0x194) == 0);
+    fx::TickVisuals(&sam, 32600, true);
+    VERIFY(ended == 0);
+    fx::TickVisuals(&sam, 32650, true);
+    fx::TickVisuals(&sam, 32700, true);
+    VERIFY(ended == 1 && endedOne == &fxs[2]);
+    // The game lets the file go: the old effects again.
+    castload::warpIn = false;
+    fx::TickVisuals(&sam, 33000, true);
+    VERIFY(!fx::WarpReady());
     return 0;
 }

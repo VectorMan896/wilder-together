@@ -19,6 +19,7 @@
 #include "mod/puppet.hpp"
 #include "mod/session.hpp"
 #include "mod/steam.hpp"
+#include "mod/visit.hpp"
 #include "net/join_code.hpp"
 
 namespace ds2coop::overlay {
@@ -211,6 +212,7 @@ void RefreshStatus() {
     v.god = game::GodMode();
     v.welcome = g_cfg.welcome;
     v.listen = g_cfg.listen_together;
+    v.visit = g_cfg.visit_host;
     v.suit_colour = g_cfg.suit_colour;
     v.steam = g_cfg.steam;
     v.steam_problem = steam::Problem();
@@ -352,6 +354,12 @@ void RunRequest(const Req& r) {
             g_cfg.listen_together = r.on;
             music::SetTogether(r.on);
             LOG("[overlay] listen together: %s%s", r.on ? "on" : "off", SaveConfig(g_cfg) ? "" : " (ds2coop.ini could not be saved)");
+            RefreshStatus();
+            break;
+        case Action::visit:
+            g_cfg.visit_host = r.on;
+            visit::SetOn(r.on);
+            LOG("[overlay] visit the host's world: %s%s", r.on ? "on" : "off", SaveConfig(g_cfg) ? "" : " (ds2coop.ini could not be saved)");
             RefreshStatus();
             break;
         case Action::next_target: NextTarget(); break;

@@ -31,6 +31,9 @@ void NotePartnerBody(bool present);
 // logger only: the host's saves while guests are connected are logged with the guest and body counts (a body is an
 // entity in the host's world when it saves), and every guest save line says which guest.
 void NoteSession(int my_player, int others, int bodies);
+// Any thread: while held no save file is written or deleted, as with BlockUntilExit, but it can end: a visit in the host's world
+// (visit.cpp). Its end logs whether every save file is as it was.
+void Hold(bool on);
 // Whether saves are being skipped now.
 bool Blocked();
 

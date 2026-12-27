@@ -5,6 +5,9 @@
 // points, for who was near. Lost cargo is not shared: it is an extra of the player who carried it.
 #include <array>
 #include <cstdint>
+#include <vector>
+
+#include "net/worldtable.hpp"
 
 namespace ds2coop::score {
 
@@ -24,6 +27,12 @@ void Carried(std::uint64_t handle, int player);
 // What AddLikes is given, on its thread (orderlog's LikesDetour): counted while an order finishes on it. True: these likes
 // are for the guest who carried the lost cargo, not for this player.
 bool NoteLikes(const std::uint64_t (&likes)[5]);
+
+// Game thread: the facilities' points and stars, for the comparison with the host's world (worldcheck.cpp). Correct: the host's points here,
+// and the game raises the stars from them. Never fewer stars. False: not now, or not in this world.
+std::vector<net::TableRow> Facilities();
+void CheckLevels();  // soon: raise every facility whose points already give a higher level (after an area was connected here)
+bool Correct(const net::TableDiff& d, std::uint64_t now);
 
 // Game thread, in a loaded world.
 void Tick(std::uint64_t now);

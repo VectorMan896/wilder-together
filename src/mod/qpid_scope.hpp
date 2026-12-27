@@ -11,12 +11,13 @@ struct AreaScope {
     std::uint32_t connection = 0;
     const void* manager = nullptr;
     const void* entity = nullptr;
+    std::uint32_t world = 0;  // the host's (session::World)
 
     constexpr bool Ready() const { return player >= 0 && manager && entity; }
     constexpr bool Change(AreaScope next) {
         if (!next.Ready()) next = {};
         if (player == next.player && connection == next.connection &&
-            manager == next.manager && entity == next.entity) return false;
+            manager == next.manager && entity == next.entity && world == next.world) return false;
         *this = next;
         return true;
     }

@@ -20,6 +20,7 @@
 #include "mod/nametag.hpp"
 #include "mod/powerfx.hpp"
 #include "mod/session.hpp"
+#include "mod/underground.hpp"
 #include "mod/weather.hpp"
 
 namespace ds2coop::abilities {
@@ -95,6 +96,7 @@ struct Mine {
     // a jump on its way
     Point from{}, target{};
     Time jump_at = 0, check_at = 0;
+    Time soft_until = 0;  // a fall does no harm until then
     bool back = false, fell = false;
     // the dive
     enum class Phase { none, sink, walk, rise } phase = Phase::none;
@@ -123,7 +125,7 @@ void PressFragile(void* entity, const game::WorldTransform& t, Time now) {
     switch (g.jumps.Ask(now)) {
     case Jumps::Press::rest: return Note(now, "She has to rest first");
     case Jumps::Press::back:
-        g.target = g.jumps.home, g.back = true;
+        g.target = g.jumps.Home(), g.back = true;
         if (!Ground(entity, t, g.target, &z)) return Note(now, "No way back from here");
         break;
     case Jumps::Press::jump: {
@@ -147,11 +149,11 @@ void TickFragile(void* entity, const game::WorldTransform& t, Time now) {
         PlaceAt(entity, t, {g.target.x, g.target.y, g.target.z + kLandAbove});
         g.fell = false;
         g.back ? g.jumps.Back(now) : g.jumps.Jumped(now, g.from);
-        g.check_at = now + 1000;
+        g.check_at = now + 1000, g.soft_until = now + kSoftMs;
         game::WorldTransform there = t;
         there.pos[0] = g.target.x, there.pos[1] = g.target.y, there.pos[2] = g.target.z;
         Tell(entity, jump_in, there);
-        LOG("[power] Fragile jumped %s %.1f m to %.1f %.1f %.1f", g.back ? "back" : "ahead", g.from.Distance(g.target), g.target.x, g.target.y,
+        LOG("[power] Fragile jumped %s (%d more to go back) %.1f m to %.1f %.1f %.1f", g.back ? "back" : "ahead", g.jumps.count, g.from.Distance(g.target), g.target.x, g.target.y,
             g.target.z);
     } else if (g.check_at && now < g.check_at) {
         g.fell |= game::Falling(entity);
@@ -160,7 +162,7 @@ void TickFragile(void* entity, const game::WorldTransform& t, Time now) {
         const Point me = At(t);
         if (me.z < g.target.z - 5) {  // through the ground, or off an edge
             PlaceAt(entity, t, g.from);
-            g.jumps.home_until = 0;
+            g.jumps.Forget();
             Note(now, "No hold there: back again");
             LOG("[power] Fragile fell %.1f m after the jump: put back", g.target.z - me.z);
         } else LOG("[power] Fragile landed, %.1f m from the spot, %s", me.Distance(g.target), g.fell ? "after a fall" : "without a fall");
@@ -180,6 +182,7 @@ void EndDive(Time now, const char* how) {
     game::SinkFollower(g.entity, 0);
     g.unseen.Show();
     g.phase = Mine::Phase::none;
+    g.soft_until = now + kSoftMs;
     g.dive.End(now, kDiveRestMs);
     LOG("[power] Tomorrow's dive %s", how);
 }
@@ -242,7 +245,7 @@ void SetText(Character who, bool ready, Time now) {
     std::string s;
     const auto secs = [&](Time until) { return std::to_string((until - now + 999) / 1000) + " s"; };
     if (ready && now < g.note_until) s = g.note;
-    else if (ready && who == Character::fragile && g.jumps.home_until > now) s = KeyName(g_key) + ": jump back   " + secs(g.jumps.home_until);
+    else if (ready && who == Character::fragile && g.jumps.back_until > now) s = KeyName(g_key) + ": jump back   " + secs(g.jumps.back_until);
     else if (ready && who == Character::fragile && now < g.jumps.ready) s = "Jump ready in " + secs(g.jumps.ready);
     else if (ready && g.phase == Mine::Phase::walk) s = KeyName(g_key) + ": come up   " + secs(g.dive.until);
     else if (ready && who == Character::tomorrow && g.phase == Mine::Phase::none && now < g.dive.ready) s = "Dive ready in " + secs(g.dive.ready);
@@ -285,6 +288,7 @@ void TickCopies(Time now) {
 void Install(const std::string& key) {
     g_key = OverlayKeyCode(key);
     game::InstallSoundWatch();
+    game::InstallUnderground();
     const auto& a = game::Get();
     LOG("[power] %s; ground search %s, effects %s", g_key ? (key + " uses the worn character's power").c_str() : "no key (power_key=off)",
         a.ground_search ? "found" : "NOT found: no jump, no dive", a.effect_play_index && a.effect_stop_index ? "found" : "NOT found");
@@ -301,7 +305,7 @@ void Tick(void* entity, bool ready, const game::WorldTransform& t, Character who
     const bool pressed = g_pressed.exchange(false);
     fx::Tick(now);
     TickCopies(now);
-    fx::TickVisuals(entity, now);
+    fx::TickVisuals(entity, now, who == Character::fragile);
     if (g.phase != Mine::Phase::none && (!ready || entity != g.entity || castload::WornEntity() != g.worn)) {
         Tell(entity, up, t);
         EndDive(now, "stopped: a scene, a menu, a vehicle or another look");
@@ -315,7 +319,10 @@ void Tick(void* entity, bool ready, const game::WorldTransform& t, Character who
     }
     if (ready && who == Character::fragile) TickFragile(entity, t, now);
     if (ready) TickTomorrow(t, now);
-    game::SilenceSounds(0, g.phase == Mine::Phase::walk ? g.entity : nullptr);
+    void* const below = g.phase == Mine::Phase::walk ? g.entity : nullptr;
+    game::SilenceSounds(0, below);
+    game::Underground(below);
+    game::SoftLanding(ready && (g.phase != Mine::Phase::none || now < g.soft_until) ? entity : nullptr);
     SetText(who, ready, now);
 }
 
@@ -376,7 +383,7 @@ void Draw() {
 
 const char* About(Character who) {
     static std::string s_text;  // menu thread only
-    const char* what = who == Character::fragile    ? "jumps up to 30 m to where you look; again within 60 s: back to where you stood. Then 5 s of rest."
+    const char* what = who == Character::fragile    ? "jumps up to 30 m to where you look; again within 10 s: back to where you stood, once more: the jump before. Then 5 s of rest."
                        : who == Character::tomorrow ? "goes under the ground for up to 20 s; walk where you want, again: up. Then 5 s of rest."
                        : who == Character::rainy    ? "makes it rain within 80 m of this spot and mends your cases for 10 s. Then 60 s of rest."
                                                     : nullptr;

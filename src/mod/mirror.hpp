@@ -24,6 +24,8 @@ namespace ds2coop::game {
 // Game thread. A player's hood as the partner's copy needs it: up (going up, up, or requested) and its type byte
 // (Normal / Otter / Camel / mask suits, below 128). False before its ModelControl is ready.
 bool ReadHood(void* player, bool* up, std::uint8_t* type);
+// Whether any of the raised hood is still to be seen: as `up`, and also while it folds down.
+bool HoodSeen(void* player);
 // Game thread, every frame while the body lives and the world is ready: gives the body's hood the rain request (so
 // its own ModelControl plays the hood going up or down), the type, and the hood part bits from its own hood state.
 // Logs changes.

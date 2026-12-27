@@ -7,11 +7,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
+#include <map>
 #include <string>
 
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/mute.hpp"
 #include "mod/combatprobe.hpp"
 
 namespace ds2coop::featureprobe {
@@ -207,34 +210,36 @@ void SandTick(unsigned long long now) {
     g_sandstorm = in;
 }
 
-// #47, log only: what a chiral creature does to you. Your DSPlayerChiralCreatureComponent points at its states; a pointer that
-// changes from one state to another is the current one.
+// #47, log only: the chiral creatures that are on you, up to 8 entities in a list of their own; +0xF0 of the component is the
+// number of its state, in the order its init (0xF9D630) makes them.
 void CreatureTick(void* player, unsigned long long now) {
+    static const char* const kStates[] = {"none", "idle", "follows", "sticks to the camera", "sticks to you", "climbs up you",
+                                          "clings to you", "on your head", "on your face", "shaken off"};
     static unsigned long long s_ms = 0;
-    if (!player || now - s_ms < 200) return;
+    static int s_logs = 0;
+    static std::map<void*, std::uint8_t> s_on;
+    const char* code = static_cast<const char*>(game::Get().player_creatures);
+    if (!player || !code || now - s_ms < 200) return;
     s_ms = now;
-    static const void* s_comp = nullptr;
-    static std::string s_state[0x100];
-    const char* comp = static_cast<const char*>(game::FindComponent(player, "DSPlayerChiralCreatureComponent"));
-    if (!comp) return;
-    const void* at[0x100] = {};
-    if (!game::ReadMemory(comp, at, sizeof(at))) return;
-    const bool first = comp != s_comp;
-    s_comp = comp;
-    int states = 0;
-    for (std::size_t i = 8; i < 0x100; ++i) {
-        std::string name;
-        if (at[i]) {
-            name = game::ClassName(at[i]);
-            const auto k = name.find("ChiralCreatureState");
-            name = k == std::string::npos ? "" : name.substr(k + 19);
-        }
-        states += !name.empty();
-        if (!first && name != s_state[i])
-            LOG("[creature] on you, +%zX: %s -> %s", i * 8, s_state[i].empty() ? "none" : s_state[i].c_str(), name.empty() ? "none" : name.c_str());
-        s_state[i] = name;
+    std::int32_t rel = 0, count = 0;
+    const char* list = nullptr;
+    if (!game::ReadMemory(code + 17, &rel, sizeof(rel)) || !game::ReadMemory(code + 21 + rel, &list, sizeof(list)) || !list ||
+        !game::ReadMemory(list + 0x310, &count, sizeof(count)) || count < 0 || count > 8)
+        return;
+    std::map<void*, std::uint8_t> on;
+    for (int i = 0; i < count; ++i) {
+        void* e = nullptr;
+        std::uint8_t state = 0;
+        if (!game::ReadMemory(list + 0x2D0 + i * 8, &e, sizeof(e)) || !e) continue;
+        const char* comp = static_cast<const char*>(game::FindComponent(e, "DSPlayerChiralCreatureComponent"));
+        if (comp && game::ReadMemory(comp + 0xF0, &state, sizeof(state)) && state < std::size(kStates)) on[e] = state;
     }
-    if (first) LOG("[creature] watching what chiral creatures do to you: %d state(s) found", states);
+    for (const auto& [e, state] : on)
+        if (const auto was = s_on.find(e); (was == s_on.end() || was->second != state) && s_logs++ < 400)
+            LOG("[creature] %p on you: %s -> %s (%d in all)", e, was == s_on.end() ? "new" : kStates[was->second], kStates[state], count);
+    for (const auto& [e, state] : s_on)
+        if (!on.contains(e) && s_logs++ < 400) LOG("[creature] %p on you: %s -> gone (%d left)", e, kStates[state], count);
+    s_on.swap(on);
 }
 
 }  // namespace
@@ -342,6 +347,7 @@ void Tick(void* local_entity, unsigned long long now) {
     GearFlipTick(local_entity, now);
     if (local_entity) SandTick(now);
     CreatureTick(local_entity, now);
+    if (local_entity) game::HurtTick(local_entity, now);
 }
 
 }  // namespace ds2coop::featureprobe

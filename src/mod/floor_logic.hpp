@@ -295,11 +295,14 @@ struct Spot {
     std::uint32_t name = 0;
     bool mission = false;
     double pos[3] = {};
+    std::uint64_t order = 0;  // the story order's piece it is (its link), the same in every save; 0: another piece
 };
 struct Match {
     std::size_t entry, candidate;
     double distance;
+    bool same = false;  // the very same piece of an order: before any other, and from farther away
 };
+inline constexpr double kSameParcelM = 150;  // the host's list covers this much around a guest
 inline std::vector<Match> MatchPieces(const std::vector<Spot>& entries, const std::vector<Spot>& candidates,
                                       double max_m = kAdoptM) {
     std::vector<Match> all;
@@ -307,9 +310,12 @@ inline std::vector<Match> MatchPieces(const std::vector<Spot>& entries, const st
         for (std::size_t c = 0; c < candidates.size(); ++c) {
             if (entries[e].name != candidates[c].name || entries[e].mission != candidates[c].mission) continue;
             const double d = Distance(entries[e].pos, candidates[c].pos);
-            if (d <= max_m) all.push_back({e, c, d});
+            const bool same = entries[e].order && entries[e].order == candidates[c].order;
+            if (d <= (same ? kSameParcelM : max_m)) all.push_back({e, c, d, same});
         }
-    std::stable_sort(all.begin(), all.end(), [](const Match& a, const Match& b) { return a.distance < b.distance; });
+    std::stable_sort(all.begin(), all.end(), [](const Match& a, const Match& b) {
+        return a.same != b.same ? a.same : a.distance < b.distance;
+    });
     std::vector<bool> e_used(entries.size()), c_used(candidates.size());
     std::vector<Match> out;
     for (const Match& m : all) {

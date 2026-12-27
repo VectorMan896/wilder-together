@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "mod/castload.hpp"
+#include "mod/edition.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
@@ -1218,6 +1219,128 @@ int Flag(void* base, std::size_t off) {
     return base && game::ReadMemory(static_cast<char*>(base) + off, &value, 1) ? value : -1;
 }
 
+// ---- The boss's attacks (boss-sync.md, section 8) ----
+// Every attack is a "gesture" of its DSNpcGestureComponent, started in one place, asked for by its AI. Its name's hash is the same in
+// every game. Here: each one is logged, and a test alone (dev edition) refuses the AI's own for 10 s, then plays one we choose for 15 s.
+constexpr std::size_t kGestureSet = 0x50, kGestureNow = 0x58, kGestureHash = 0x20;
+constexpr unsigned long long kBossRefuseMs = 10000, kBossRepeatMs = 15000;
+using GestureStartFn = void(__fastcall*)(void* comp, void* set, void* gesture);
+GestureStartFn g_gesture_start = nullptr;
+std::atomic<bool> g_boss_probe_ask{false};
+std::atomic<void*> g_held_comp{nullptr};       // the boss's component while the test runs
+std::atomic<void*> g_play_set{nullptr}, g_play_gesture{nullptr};  // what it plays instead; none: its AI is refused
+std::atomic<unsigned> g_refused{0}, g_replaced{0}, g_asked_hash{0}, g_gesture_thread{0};
+
+// On the thread of the boss's AI, so the swap happens where the game expects a start.
+void __fastcall GestureStartDetour(void* comp, void* set, void* gesture) {
+    if (comp && comp == g_held_comp.load()) {
+        g_asked_hash = Rd<unsigned>(gesture, kGestureHash);
+        g_gesture_thread = GetCurrentThreadId();
+        void* play = g_play_gesture.load();
+        if (!play) {
+            ++g_refused;
+            return;
+        }
+        ++g_replaced;
+        set = g_play_set.load(), gesture = play;
+    }
+    g_gesture_start(comp, set, gesture);
+}
+
+struct SeenGesture { void* set; void* gesture; unsigned hash; int times; };
+struct BossMoves {
+    void* entity = nullptr;
+    std::uint64_t id = 0;
+    void* comp = nullptr;
+    void* now = nullptr;               // the gesture it plays
+    unsigned long long since = 0;      // when that began
+    std::vector<SeenGesture> seen;     // in the order last played
+    unsigned long long test = 0, line = 0;  // when the test began (0: none)
+    bool repeating = false;
+} g_moves;
+
+void BossMovesTick(bool cutscene, unsigned long long now) {
+    BossMoves& m = g_moves;
+    const bool alive = g_boss.bt.entity && BtAlive(g_boss.bt);
+    if (!alive || m.entity != g_boss.bt.entity || m.id != g_boss.id) {
+        if (m.test) LOG("[boss] test: the boss is gone, nothing more is done to it");
+        g_held_comp = nullptr;
+        m = {};
+        if (alive) {
+            m.entity = g_boss.bt.entity, m.id = g_boss.id, m.comp = ComponentLike(m.entity, "DSNpcGestureComponent");
+            std::string all;
+            int n = 0;
+            void* res = Rd<void*>(m.comp, 0x30);
+            for (int s = 0; s < std::min(Rd<int>(res, 0x20), 64); ++s) {
+                void* set = Rd<void*>(Rd<char*>(res, 0x28) + s * 8, 0);
+                for (int g = 0; g < std::min(Rd<int>(set, 0x20), 128); ++g, ++n) {
+                    char h[12];
+                    std::snprintf(h, sizeof h, " %08X", Rd<unsigned>(Rd<void*>(Rd<char*>(set, 0x28) + g * 8, 0), kGestureHash));
+                    if (n < 200) all += h;
+                }
+            }
+            LOG("[boss] its moves: %d:%s", n, all.c_str());
+        }
+    }
+    if (!m.comp) {
+        if (g_boss_probe_ask.exchange(false)) feed::Post("Boss test: only alone, in a boss fight, outside cutscenes");
+        return;
+    }
+    void* playing = Rd<void*>(m.comp, kGestureNow);
+    if (playing != m.now) {
+        game::WorldTransform at{};
+        game::GetWorldTransform(m.entity, &at);
+        if (m.now) LOG("[boss] move %08X ended after %.1f s", Rd<unsigned>(m.now, kGestureHash), (now - m.since) / 1000.0);
+        if (playing) {
+            const unsigned hash = Rd<unsigned>(playing, kGestureHash);
+            LOG("[boss] move %08X began, at %.1f %.1f %.1f%s", hash, at.pos[0], at.pos[1], at.pos[2], m.test ? " (test)" : "");
+            if (!m.test) {
+                SeenGesture s{Rd<void*>(m.comp, kGestureSet), playing, hash, 1};
+                const auto it = std::find_if(m.seen.begin(), m.seen.end(), [&](const SeenGesture& x) { return x.gesture == playing; });
+                if (it != m.seen.end()) s.times += it->times, m.seen.erase(it);
+                m.seen.push_back(s);
+            }
+        }
+        m.now = playing, m.since = now;
+    }
+    if (g_boss_probe_ask.exchange(false) && !m.test) {
+        if (!g_gesture_start || cutscene || session::PartnerConnected() || m.seen.size() < 2) {
+            LOG("[boss] test: not possible: hook %d, cutscene %d, partner %d, %zu moves seen", g_gesture_start != nullptr, cutscene,
+                session::PartnerConnected(), m.seen.size());
+            feed::Post(m.seen.size() < 2 ? "Boss test: let it attack a few times first" : "Boss test: only alone, outside cutscenes");
+            return;
+        }
+        g_refused = 0, g_replaced = 0, g_play_gesture = nullptr, g_held_comp = m.comp;
+        m.test = m.line = now, m.repeating = false;
+        LOG("[boss] test: its own moves are refused for %llu s", kBossRefuseMs / 1000);
+        feed::Post("Boss test: no new attacks for 10 seconds");
+    }
+    if (!m.test) return;
+    const auto ms = now - m.test;
+    if (cutscene || session::PartnerConnected() || ms >= kBossRefuseMs + kBossRepeatMs) {
+        g_held_comp = nullptr;
+        LOG("[boss] test over after %llu ms: refused %u, replaced %u, on thread %u (the game's %lu)", ms, g_refused.load(), g_replaced.load(),
+            g_gesture_thread.load(), GetCurrentThreadId());
+        feed::Post("Boss test over: it fights again");
+        m.test = 0;
+        return;
+    }
+    if (!m.repeating && ms >= kBossRefuseMs) {
+        // The last one it did, but not the one it does most (that may be its waiting).
+        const auto most = std::max_element(m.seen.begin(), m.seen.end(), [](const auto& a, const auto& b) { return a.times < b.times; });
+        const SeenGesture& pick = &*most == &m.seen.back() ? m.seen[m.seen.size() - 2] : m.seen.back();
+        g_play_set = pick.set, g_play_gesture = pick.gesture;
+        m.repeating = true;
+        LOG("[boss] test: refused %u; now it plays only %08X for %llu s", g_refused.load(), pick.hash, kBossRepeatMs / 1000);
+        feed::Post("Boss test: now the same attack again and again for 15 seconds");
+    }
+    if (now - m.line >= 1000) {
+        m.line = now;
+        LOG("[boss] test, %llu ms: plays %08X, its AI last asked for %08X, refused %u, replaced %u", ms,
+            m.now ? Rd<unsigned>(m.now, kGestureHash) : 0u, g_asked_hash.load(), g_refused.load(), g_replaced.load());
+    }
+}
+
 bool StillListed(const Probe& p) {
     void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
     const auto count = Rd<int>(mgr, kMuleCount);
@@ -1949,6 +2072,7 @@ bool Install(bool on, bool outcomes) {
                    "on Alert goes on Alert here when you are both within 150 m"
                  : "partners' knock-outs and camps are only logged here",
         outcomes && !a.cp_force_alert ? " (cp_force_alert not found: camp alerts only logged)" : "");
+    if (kDevTools && a.gesture_start) hooks::Create("gesture_start", a.gesture_start, &GestureStartDetour, &g_gesture_start);
     if (!a.npc_defeat || !a.bandit_manager || !a.ghostmech_manager) {
         LOG("[enemy] an address is missing: enemies are not logged");
         return false;
@@ -1957,6 +2081,7 @@ bool Install(bool on, bool outcomes) {
     return g_on;
 }
 
+void RequestBossProbe() { g_boss_probe_ask = true; }
 void RequestProbe(bool cancel) { g_probe_request.store(cancel ? 2 : 1); }
 
 void Tick(void* local_entity, unsigned long long now) {
@@ -2015,6 +2140,7 @@ void Tick(void* local_entity, unsigned long long now) {
     if (gs.lo & (1ull << 41 | 1ull << 42)) s_faint_ms = now, g_areas.Again();  // PlayerDied, PlayerFainted
     const unsigned long long since_faint = s_faint_ms ? now - s_faint_ms : ~0ull;
     AreaTick(me, gs, now, since_faint);
+    BossMovesTick(gs.cutscene, now);  // a cutscene ends the test
     if (gs.cutscene) {
         if (g_report_dirty) PublishReport();
         return;

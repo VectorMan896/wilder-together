@@ -20,6 +20,12 @@ and nothing of the game's files is in here.
 
 Still separate in each world: BTs, mechs, animals, sandstorms, floods and fires, mines, and most boss fights.
 
+## Credits
+
+**[Sam's Dooms - Teleportation and Tar transport](https://www.nexusmods.com/deathstranding2onthebeach/mods/123) by Osiyossmusic**
+([Osi & Yoss Music](https://osiyossmusic.com/)). Wilder Together uses knowledge from it, with the author's kind permission, for Tomorrow's travel under
+the ground: what keeps her on her feet there. Its powers for Sam himself are worth a look: visit the page.
+
 ## Before you play
 
 - **Game version:** 1.10.89.0 or 1.0.48.0. On any other version the mod says so and stays off.
@@ -34,6 +40,15 @@ With the launcher (`WilderTogether.exe`, one file, no installer): it finds the g
 
 By hand: unpack the release's zip and copy `version.dll` next to `DS2.exe`. The first start makes `ds2coop.ini` there. To remove the mod, delete `version.dll`,
 `ds2coop.ini` and the `ds2coop-logs` folder.
+
+**Linux and Steam Deck (Proton; one player has joined a session this way):**
+1. Install by hand as above, or with the Linux launcher when you have it. The Windows launcher needs Microsoft WebView2, which does not run well under Wine.
+2. In Steam, open the game's **Properties** and put this in **Launch options**:
+   ```
+   WINEDLLOVERRIDES="version=n,b" %command%
+   ```
+   Without it, Proton loads its own `version.dll` and the mod never starts.
+3. Start the game. If the mod does not load, look for a `ds2coop-logs` folder next to `DS2.exe`. If there is none, the DLL was not loaded: check the launch option.
 
 ## Play
 
@@ -114,7 +129,8 @@ With the game hosting (`role=host` in `ds2coop.ini`), the link test can play the
 build\Release\ds2coop-linktest.exe join 127.0.0.1 --echo
 ```
 
-`--echo` sends your own poses and animation back 1.5 s later, 2 m to your right. Add `--lag MS`, `--jitter MS` and
+`--echo` sends your own poses and animation back 1.5 s later, 2 m to your right. The game lets in only its own
+build, so the tool is refused once ("version mismatch") and joins again as the game's build. Add `--lag MS`, `--jitter MS` and
 `--loss PERCENT` to fake a bad connection: what the tool sends is held MS more (plus a random 0..jitter, so some
 arrive out of order) and PERCENT of it is dropped. For example, `--lag 150 --jitter 60 --loss 5`.
 With `--echo`, `--suit N` (0 Suit, 1 Porter, 2 PrivateRoom, 3 SkeletonOnly, 4 Apathetic, 5 Naked, 6 Jacket,

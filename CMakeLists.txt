@@ -97,12 +97,15 @@ add_library(ds2coop_net STATIC
   src/net/events.cpp
   src/net/structures.cpp
   src/net/worldlist.cpp
+  src/net/bulk.cpp
+  src/net/worldtable.cpp
+  src/net/worldcopy.cpp
   src/net/markers.cpp
   src/net/ordercargo.cpp
   src/net/recording.cpp
   src/net/roster.cpp)
 target_include_directories(ds2coop_net PUBLIC src)
-target_link_libraries(ds2coop_net PUBLIC ws2_32 bcrypt)
+target_link_libraries(ds2coop_net PUBLIC ws2_32 bcrypt cabinet)
 
 # Mod pieces that do not need the game, shared with the tests.
 add_library(ds2coop_core STATIC
@@ -141,6 +144,9 @@ add_library(ds2coop_mod SHARED
   src/mod/clock.cpp
   src/mod/envprobe.cpp
   src/mod/signprobe.cpp
+  src/mod/visit.cpp
+  src/mod/worldcheck.cpp
+  src/mod/worldslot.cpp
   src/mod/worldsync.cpp
   src/mod/weather.cpp
   src/mod/orderpicks.cpp
@@ -191,10 +197,12 @@ add_library(ds2coop_mod SHARED
   src/mod/voice.cpp
   src/mod/solid.cpp
   src/mod/motion.cpp
+  src/mod/underground.cpp
   src/mod/baggage.cpp
   src/mod/puppet.cpp
   src/mod/overlay.cpp
   src/mod/ingame.cpp
+  src/mod/menushaders.cpp
   src/mod/inspector.cpp
   src/mod/testlist.cpp
   src/mod/steam.cpp
@@ -207,13 +215,13 @@ if(DS2COOP_PUBLIC)
   target_compile_definitions(ds2coop_mod PRIVATE DS2COOP_PUBLIC)
 endif()
 target_link_libraries(ds2coop_mod PRIVATE ds2coop_core ds2coop_net minhook imgui iphlpapi shell32 ole32 dbghelp
-  dxgi d3dcompiler delayimp cabinet)
+  dxgi delayimp cabinet)
 set_target_properties(ds2coop_mod PROPERTIES OUTPUT_NAME ${DS2COOP_PROXY})
 target_link_options(ds2coop_mod PRIVATE /MAP /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO
   # loaded only when the menu in the game first draws: the proxy is loaded before the game and must not bring in
   # graphics DLLs of its own (docs/re/ingame-overlay-spec.md)
-  /DELAYLOAD:dxgi.dll /DELAYLOAD:d3dcompiler_47.dll
-  # the log transfer's compression: only when a file is sent or received
+  /DELAYLOAD:dxgi.dll
+  # packing a world for a guest: only then
   /DELAYLOAD:cabinet.dll)
 
 add_dependencies(ds2coop_mod ds2coop_build_id)

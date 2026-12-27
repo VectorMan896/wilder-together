@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -32,6 +33,7 @@ JobFn g_write = nullptr;
 JobFn g_delete = nullptr;
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_blocked{false};
+std::atomic<bool> g_held{false};  // Hold
 std::atomic<long> g_skipped{0};
 constexpr std::uint8_t kSaveOk = 2;
 
@@ -64,6 +66,10 @@ bool IsProfile(void* job) {
 // Skipped when blocked, unless it is the options file (it must still be saved). A path that cannot be read is skipped
 // too: a save written by mistake is the one thing this must not do.
 bool Skip(void* job, const char* what) {
+    if (g_held.load(std::memory_order_acquire) && !IsProfile(job)) {
+        LOG("[save] visiting the host's world: %s skipped (your save files stay as they were)", what);
+        return true;
+    }
     if (g_backup_started.load(std::memory_order_acquire)) {
         const HANDLE done = g_backup_done.load(std::memory_order_acquire);
         const bool host = g_backup_host.load(std::memory_order_acquire);
@@ -114,6 +120,18 @@ fs::path GameDocuments() {
         p = fs::path(docs) / L"DEATH STRANDING 2 - ON THE BEACH";
     CoTaskMemFree(docs);
     return p;
+}
+
+// Every save file of every account, but the options: size and time.
+std::map<fs::path, std::pair<std::uintmax_t, fs::file_time_type>> SaveFiles() {
+    std::map<fs::path, std::pair<std::uintmax_t, fs::file_time_type>> out;
+    std::error_code ec;
+    for (const auto& account : fs::directory_iterator(GameDocuments(), ec)) {
+        if (!account.is_directory(ec) || Lower(account.path().filename().wstring()) == L"ds2coop-backups") continue;
+        for (const auto& f : fs::directory_iterator(account, ec))
+            if (Lower(f.path().filename().wstring()) != L"profile.dat") out[f.path()] = {f.file_size(ec), f.last_write_time(ec)};
+    }
+    return out;
 }
 
 bool MakeBackup() {
@@ -212,6 +230,15 @@ void NoteSession(int my_player, int others, int bodies) {
     g_others.store(others, std::memory_order_relaxed);
     g_bodies.store(bodies, std::memory_order_relaxed);
     g_partner_body.store(bodies > 0, std::memory_order_relaxed);  // false again once the last body is gone
+}
+
+void Hold(bool on) {
+    static std::map<fs::path, std::pair<std::uintmax_t, fs::file_time_type>> s_files;
+    if (on == g_held.load()) return;
+    if (on) s_files = SaveFiles();
+    else LOG("[save] the visit is over: %zu save file(s), %s", s_files.size(), SaveFiles() == s_files ? "all as they were" : "NOT all as they were");
+    g_held.store(on, std::memory_order_release);
+    LOG("[save] save files are %s", on ? "closed: nothing is written until your own world stands again" : "written again");
 }
 
 bool Blocked() { return g_blocked.load(); }

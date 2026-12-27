@@ -56,6 +56,7 @@ const Row kRows[] = {
     // Entity_ExportedGetMaxHealth and Entity_ExportedGetHealth (script-exports.tsv).
     // The script exports Player.GetLastFrameCameraTransform (WorldTransform* out, Player*) and Player.GetCameraHorizontalFOV
     // (Player*, degrees): docs/re/scan-cargo.md.
+    {{"outline_draw", "4C 8B DC 45 89 4B 20 49 89 53 10 49 89 4B 08"}, &g_addr.outline_draw},
     {{"outline_add", "48 85 C0 75 0C 48 8B 53 28 48 8B CE E8 ?? ?? ?? ?? 8B 43 30", 13, scan::Read::rel32}, &g_addr.outline_add},
     {{"entity_remove_component", "4C 8B DC 55 41 56 41 57 48 83 EC 70 48 8B 81 98 00 00 00 45 0F B6 F8"}, &g_addr.entity_remove_component},
     {{"outline_config_global", "48 8B 0D ?? ?? ?? ?? 48 8B 51 18 4C 8B 42 38", 3, scan::Read::rel32}, &g_addr.outline_config_global},
@@ -168,6 +169,8 @@ const Row kRows[] = {
     {{"menu_session", "40 57 41 55 B8 08 2A 01 00 E8 ?? ?? ?? ??"}, &g_addr.menu_session},
     {{"menu_apply_move", "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 B8 80 20 01 00"},
      &g_addr.menu_apply_move},
+    // The chiral creatures that hang on you (#47): entities at +0x2D0 (count +0x310), each with a DSPlayerChiralCreatureComponent.
+    {{"player_creatures", "48 89 4C 24 08 55 56 48 8B EC 48 83 EC 68 48 8B 35 ?? ?? ?? ?? 48 83 3E 00"}, &g_addr.player_creatures},
     // Destructibility's MsgDamage worker (its table entry 0x1D58E0 is a jmp here), docs/re/enemy-sync-spec.md.
     {{"destructibility_damage", "40 55 56 57 41 54 41 55 48 81 EC 30 01 00 00 48 8B 41 30 48 8B EA C5 78 29 84 24 00 01 00 00 48 8B F9 C5 FA 10 40 24"},
      &g_addr.destructibility_damage},
@@ -544,6 +547,17 @@ const Row kRows[] = {
      &g_addr.mover_velocity},
     {{"mover_step", "48 8B C4 55 53 48 8D A8 48 FF FF FF 48 81 EC A8 01 00 00 48 89 70 08 48 8B D9 48 89 78 10 33 F6 49 8B F9 4C 89 60 18 4C 89 68 E8 4D 8B E8"},
      &g_addr.mover_step},
+    // Fragile's jump (powervisual.cpp, underground.cpp). The first: the call in a function that starts one effect.
+    {{"effect_create", "10 75 40 48 8B 51 28 48 8B 4B 48 48 89 7C 24 30 E8 ?? ?? ?? ??", 17, scan::Read::rel32}, &g_addr.effect_create},
+    {{"effect_end", "40 53 48 83 EC 30 C7 44 24 28 00 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 44 24 20 48 8D 54 24 20 C5 F8 10 44 24 20 C5 F9 7F 44 24 20 48 8B D9 E8 ?? ?? ?? ?? 80 7B 50 00"},
+     &g_addr.effect_end},
+    {{"fall_guard", "48 8B 41 38 F7 80 F4 05 00 00 00 00 00 20 75 44 48 8B 80 40 13 00 00 80 78 71 00"}, &g_addr.fall_guard},
+    // While Tomorrow is under the ground (underground.cpp)
+    {{"eye_test", "48 8B C4 53 56 57 41 54 41 56 41 57 48 81 EC D8 01 00 00 4C 8B BC 24 38 02 00 00"}, &g_addr.eye_test},
+    {{"hear_level", "48 89 5C 24 10 48 89 6C 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 30"}, &g_addr.hear_level},
+    {{"close_test", "40 55 56 57 41 56 48 8D AC 24 48 FF FF FF 48 81 EC B8 01 00 00 80 79 38 00"}, &g_addr.close_test},
+    {{"weight_sum", "48 83 EC 48 48 8B 51 30 48 63 41 28 4C 69 C0 D0 01 00 00 C5 F8 29 74 24 30"}, &g_addr.weight_sum},
+    {{"stumble", "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 40 4C 8B 49 30 33 FF C5 F8 29 74 24 30"}, &g_addr.stumble},
     {{"anim_tag_active", "48 89 6C 24 18 56 48 83 EC 20 48 8B 01 8B EA 48 8B F1 FF 90 A0 00 00 00 3D FF FF 00 00 75 0D 32 C0 48 8B 6C 24 40 48 83 C4 20 5E C3 48 89 5C 24 30 8B D5 48 89 7C 24 38 48 8B CE 48 8B BE A8 08 00 00 48 8B 07 48 8B 98 D8 00 00 00"},
      &g_addr.anim_tag_active},
     // DSPlayerState's animation request flush (docs/re/partner-actions-spec.md (3)): the partner's one-shot actions
@@ -591,6 +605,16 @@ const Row kRows[] = {
     {{"game_module_global", "48 83 EC 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75 ?? 48 8B 05 ?? ?? ?? ?? 8B 80 60 01 00 00 48 0F BA E0 1C",
       7, scan::Read::rel32},
      &g_addr.game_module_global},
+    // docs/re/join-leave.md: every load of a save; slot -2 is the save kept in memory
+    {{"request_load", "40 53 55 41 54 41 55 41 57 48 83 EC 30"}, &g_addr.request_load},
+    {{"start_save", "48 89 5C 24 10 48 89 74 24 18 55 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 60"}, &g_addr.start_save},
+    {{"save_exists", "48 89 4C 24 08 55 57 48 8B EC 48 83 EC 68"}, &g_addr.save_exists},
+    {{"reload_last_save", "40 55 53 48 8D 6C 24 B1 48 81 EC 88 00 00 00 48 8B 05"}, &g_addr.reload_last_save},
+    {{"return_to_title", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 48 8B 0D"}, &g_addr.return_to_title},
+    {{"save_refusal", "40 53 48 83 EC 60 48 8B 0D ?? ?? ?? ?? 48 8B DA 4C 89 64 24 50 4D 8B E0"}, &g_addr.save_refusal},
+    {{"save_title_text", "4C 8B DC 55 41 54 41 55 49 8D 6B A1 48 81 EC E0 00 00 00"}, &g_addr.save_title_text},
+    {{"empty_string", "48 8D 15 ?? ?? ?? ?? 48 89 0D", 3, scan::Read::rel32}, &g_addr.empty_string},
+    {{"save_coordinator_global", "48 8B 0D ?? ?? ?? ?? 48 83 C0 10 48 89 45 D0", 3, scan::Read::rel32}, &g_addr.save_coordinator_global},
     // DSPlayerStreamingControlComponent's update, state 0 (0xE56C4E): Assign(sc+0x80, def+0x18); mgr->request
     {{"streaming_manager_global", "48 8D 8E 80 00 00 00 E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 4C 8D 4E 50 48 8D 96 80 00 00 00 48 89 6C 24 20 41 B0 01 48 8B 01 FF 50 30", 15, scan::Read::rel32},
      &g_addr.streaming_manager_global},
@@ -668,6 +692,11 @@ const Row kRows[] = {
     {{"facility_add", "48 85 D2 0F 84 ?? ?? ?? ?? 48 89 74 24 18 48 89 4C 24 08 57 48 83 EC 20"}, &g_addr.facility_add},
     {{"facility_record", "48 89 4C 24 08 53 48 83 EC 20 8B 42 28 48 8D 54 24 30 48 8B 1D ?? ?? ?? ?? 89 44 24 30 48 8D 4B 78 E8 ?? ?? ?? ?? "
       "83 F8 FF 74 23"}, &g_addr.facility_record},
+    {{"facility_points", "48 8B C4 48 89 48 08 55 53 57 48 8D 68 A1 48 81 EC 00 01 00 00 48 63 1A"}, &g_addr.facility_points},
+    {{"facility_level_up", "4C 8B DC 49 89 5B 10 49 89 73 18 49 89 4B 08 57 48 81 EC A0 00 00 00 8B 42 28 48 8B FA 48 8B 35"}, &g_addr.facility_level_up},
+    {{"facility_manager_global", "4C 8B DC 49 89 5B 10 49 89 73 18 49 89 4B 08 57 48 81 EC A0 00 00 00 8B 42 28 48 8B FA 48 8B 35 ?? ?? ?? ??", 32, scan::Read::rel32},
+     &g_addr.facility_manager_global},
+    {{"facility_raise", "40 53 56 57 41 55 48 81 EC 88 00 00 00 48 8B 05"}, &g_addr.facility_raise},
     {{"add_likes", "4C 8B DC 41 56 48 83 EC 60 48 83 3D ?? ?? ?? ?? 00"}, &g_addr.add_likes},
     {{"likes_manager_global", "4C 8B 05 ?? ?? ?? ?? 0F B6 CA 84 D2 74 3C 83 E9 01 74 32", 3, scan::Read::rel32}, &g_addr.likes_manager_global},
     {{"set_record_likes", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B 3D ?? ?? ?? ?? 41 8B F0 8B EA 48 8D 5F 10"}, &g_addr.set_record_likes},
@@ -765,6 +794,8 @@ const Row kRows[] = {
     // LowComponent::SetActivityState sends these two messages. Only resolve their vtables.
     {{"mule_suspend_vtable", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 01 8B DA 48 8B F9 FF 90 68 01 00 00 89 9F 80 03 00 00 0F B6 F0 48 8B 57 48 4C 8B 82 98 00 00 00 49 C1 E8 09 41 F6 D0 41 F6 C0 01 0F 84 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 68 01 00 00 40 84 F6 74 ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B 5F 48 88 44 24 28 48 8D 05 ?? ?? ?? ??", 0x66, scan::Read::rel32}, &g_addr.mule_suspend_vtable},
     {{"mule_active_vtable", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 01 8B DA 48 8B F9 FF 90 68 01 00 00 89 9F 80 03 00 00 0F B6 F0 48 8B 57 48 4C 8B 82 98 00 00 00 49 C1 E8 09 41 F6 D0 41 F6 C0 01 0F 84 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 68 01 00 00 40 84 F6 74 ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B 5F 48 88 44 24 28 48 8D 05 ?? ?? ?? ?? 48 89 44 24 20 48 8B 4B 70 48 85 C9 0F 84 ?? ?? ?? ?? 8B 81 B0 01 00 00 C1 E8 1A A8 01 75 ?? 80 3D ?? ?? ?? ?? 00 74 ?? 4C 8D 05 ?? ?? ?? ?? EB ?? 84 C0 74 ?? 48 8B 5F 48 48 8D 05 ?? ?? ?? ??", 0xA6, scan::Read::rel32}, &g_addr.mule_active_vtable},
+    {{"gesture_start", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 40 48 8B 81 A0 04 00 00"},
+     &g_addr.gesture_start},
     {{"npc_defeat", "48 89 54 24 10 48 89 4C 24 08 53 57 48 81 EC C8 00 00 00 80 BA FA 00 00 00 00 48 8B FA 48 8B D9 0F 84"},
      &g_addr.npc_defeat},
     {{"gazer_manager", "48 89 5C 24 08 57 48 83 EC 20 48 8B 3D ?? ?? ?? ?? 48 8B DA 48 8B CF FF 15 ?? ?? ?? ?? 84 C0 75 09 48 8B CF FF 15 ?? ?? ?? ?? 48 8B 1B",
@@ -2630,6 +2661,28 @@ void* EntityFromId(std::uint64_t id) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
+}
+
+// The table EntityFromId reads (the same in both game versions): [global] +0x5570 i32 groups, 0xE8 bytes each, of which +0x21B8 i32 slots and
+// +0x21C0 their entities (null: free).
+void* FindEntityOfClass(const char* decorated) {
+    std::int32_t rel = 0, groups = 0;
+    const char* code = static_cast<const char*>(g_addr.entity_from_id);
+    void* table = nullptr;
+    if (!code || !ReadMemory(code + 3, &rel, sizeof(rel)) || !ReadPointer(code + 7 + rel, &table) || !table) return nullptr;
+    const char* at = static_cast<const char*>(table);
+    if (!ReadMemory(at + 0x5570, &groups, sizeof(groups))) return nullptr;
+    for (std::int32_t g = 0; g < groups && g < 0x39; ++g) {
+        std::int32_t slots = 0;
+        void* list = nullptr;
+        if (!ReadMemory(at + g * 0xE8 + 0x21B8, &slots, sizeof(slots)) || !ReadPointer(at + g * 0xE8 + 0x21C0, &list) || !list) continue;
+        for (std::int32_t i = 0; i < slots && i < 0x8000; ++i) {
+            void* e = nullptr;
+            if (!ReadPointer(static_cast<char*>(list) + i * 8, &e)) break;
+            if (e && IsA(e, decorated)) return e;
+        }
+    }
+    return nullptr;
 }
 
 void* PlayerResource() {

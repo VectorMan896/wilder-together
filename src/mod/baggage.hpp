@@ -15,6 +15,8 @@ bool InstallBaggageGuard();
 // While `thread` (a thread id, 0 = off) runs a carrier search, the filter turns around: only the bodies' nodes
 // qualify, the local player's and vehicles do not (the partner hand-in check, handinprobe.cpp).
 void SetPartnerHandIn(unsigned long thread);
+// The same, but the bodies' nodes besides the usual ones.
+void SetSharedHandIn(unsigned long thread);
 // Set around the body's removal (F9 until the game has removed it): drops recorded meanwhile are "at removal" (as are
 // those made inside its removal handlers, whoever removes it: InRemovalScope).
 // Per body slot (docs/three-player.md): each body's drops are its own.

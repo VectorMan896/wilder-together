@@ -25,6 +25,8 @@ std::vector<std::uint8_t> EncodeScore(const Score& s) {
     m[62] = s.carrier, m[63] = static_cast<std::uint8_t>(std::min(s.ranks.size(), kMaxRanks));
     for (std::size_t i = 0; i < m[63]; ++i) std::memcpy(&m[80 + i * 2], s.ranks[i].data(), 2);
     std::memcpy(&m[64], s.numbers.data(), 16);
+    std::memcpy(&m[92], &s.connection, 4);
+    std::memcpy(&m[96], &s.world, 4);
     if (!rows.empty()) std::memcpy(&m[kScoreHeader], rows.data(), rows.size() * sizeof(ScoreRow));
     return m;
 }
@@ -44,7 +46,11 @@ bool DecodeScore(std::span<const std::uint8_t> in, Score* out) {
     std::memcpy(&s.delivered, &in[60], 2);
     s.carrier = in[62];
     std::memcpy(s.numbers.data(), &in[64], 16);
-    if (!std::isfinite(s.points) || s.points < 0 || s.points > 1e6f || s.grade > 15 || s.damage > 100 || s.carrier > 3) return false;
+    std::memcpy(&s.connection, &in[92], 4);
+    std::memcpy(&s.world, &in[96], 4);
+    if (!std::isfinite(s.points) || s.points < 0 || s.points > 1e6f || s.grade > 15 || s.damage > 100 || s.carrier > 3 ||
+        s.connection > kMaxConnection)
+        return false;
     for (const std::uint32_t l : s.likes)
         if (l > kMaxScoreLikes) return false;
     s.ranks.resize(in[63]);
@@ -60,9 +66,13 @@ bool DecodeScore(std::span<const std::uint8_t> in, Score* out) {
     return true;
 }
 
-Score RaiseScore(Score* mine, const Score& theirs, bool* page) {
+bool BetterPage(const Score& theirs, const Score& mine) {
     const auto total = [](const Score& s) { return std::accumulate(s.likes.begin(), s.likes.end(), std::uint64_t{0}); };
-    *page = !theirs.rows.empty() && total(theirs) > total(*mine);
+    return theirs.grade != mine.grade ? theirs.grade > mine.grade : total(theirs) > total(mine);
+}
+
+Score RaiseScore(Score* mine, const Score& theirs, bool* page) {
+    *page = !theirs.rows.empty() && BetterPage(theirs, *mine);
     if (*page) mine->grade = theirs.grade, mine->damage = theirs.damage, mine->numbers = theirs.numbers, mine->rows = theirs.rows, mine->ranks = theirs.ranks;
     Score missing;
     for (std::size_t c = 0; c < mine->likes.size(); ++c) {
@@ -74,6 +84,7 @@ Score RaiseScore(Score* mine, const Score& theirs, bool* page) {
         missing.facility = theirs.facility;
         missing.points = std::max(0.0f, theirs.points - mine->points);
         missing.delivered = static_cast<std::uint16_t>(std::max(0, theirs.delivered - mine->delivered));
+        missing.connection = std::max(theirs.connection, mine->connection) - mine->connection, mine->connection += missing.connection;
         mine->points = std::max(mine->points, theirs.points), mine->delivered = std::max(mine->delivered, theirs.delivered);
     }
     return missing;
@@ -99,6 +110,10 @@ void ScoreBook::Add(const Score& s, std::uint64_t now) {
 
 void ScoreBook::Finished(const Score& s, std::uint64_t now) {
     if (s.uuid != std::array<std::uint8_t, 16>{}) Add(s, now);  // an order of this save only is never matched
+}
+
+void ScoreBook::Grew(const Score& s) {
+    if (Entry* e = Find(s); e && e->score.facility == s.facility) e->score.connection = std::max(e->score.connection, s.connection);
 }
 
 ScoreBook::Owed ScoreBook::Take(const Score& theirs, std::uint64_t told, std::uint64_t now, bool taken, bool near_by, int me) {

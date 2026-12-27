@@ -24,6 +24,7 @@
 #include "mod/sceneplay.hpp"
 #include "mod/qpid.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 
 namespace ds2coop::orderlog {
 namespace {
@@ -127,6 +128,19 @@ bool NotedTaken(std::uint64_t h) {
 }
 bool IsTaken(const Inst& in) {
     return in.state == 0x14 || (in.state == 0xA && (in.flags & 0x40000) && NotedTaken(in.handle));
+}
+bool StoryMain(std::uint64_t handle) { return ((handle >> 32) & 0x3F) == 1; }
+
+std::vector<net::TableRow> Orders() {
+    std::vector<net::TableRow> out;
+    ForEachInst([&](const Inst& in) {
+        if (!in.handle || (in.handle & 0x10000000)) return false;
+        // Any other order may be taken again after it is done: only whether it is in progress is the same in both games.
+        const std::int32_t v = (IsTaken(in) ? net::kInProgress : 0) | (StoryMain(in.handle) && (in.flags & 0x2) ? net::kDone : 0);
+        if (v) out.push_back({in.handle, v, 0});
+        return false;
+    });
+    return out;
 }
 bool Taken(std::uint64_t handle) {
     Inst in;
@@ -395,7 +409,6 @@ RecentStarts g_recent;
 std::uint64_t g_grades_due = 0;
 std::atomic<unsigned> g_logged{0};
 
-bool StoryMain(std::uint64_t handle) { return ((handle >> 32) & 0x3F) == 1; }
 std::atomic<std::uint64_t> g_story_done_ms{0};  // when a story order was last finished here
 
 // ---- The host's story on a guest (#99): orders the host finished or started, kept until they can be done here ----
@@ -418,22 +431,16 @@ void Keep(std::vector<HostStory>* list, std::uint64_t handle, std::uint64_t now)
 // ---- A story order's finish, shared (#99) ----
 using EventFn = std::uint64_t(__fastcall*)(const char*, const char*, std::uint32_t);
 EventFn g_event = nullptr;
-struct Held {
-    std::uint64_t handle = 0, since = 0, said = 0;
-    std::uint32_t arg = 0;
-    unsigned ready = 0;  // a bit per player
-};
 struct Asked {
     std::uint64_t handle = 0;
     int player = 0;
-    bool answered = false, go = false, told = false;
+    bool answered = false, go = false;
     bool terminal = false;  // handed in at a terminal: see kAtTerminal
     std::uint64_t since = 0, said = 0;  // when it was asked, and when this player was last told to come
 };
-std::mutex g_held_mu;
-Held g_held;                                                // handle 0: none
-std::uint64_t g_let_go = 0, g_let_go_ms = 0;                // the last one finished together: not held again
-std::vector<Asked> g_asked;                                 // game thread
+std::mutex g_finished_mu;
+std::uint64_t g_finished = 0, g_finished_ms = 0;  // the last story order finished here, whoever handed it in
+std::vector<Asked> g_asked;                       // game thread
 
 // 0x13E4380's last argument for a hand-in at a terminal. Its cutscene is the terminal's own, only for who stands there
 // (docs/re/party-vote.md, 2026-12-23). A "go" carries it in `state` (`event` is the session's own counter).
@@ -471,28 +478,25 @@ std::uint64_t __fastcall EventDetour(const char* list, const char* order, std::u
     const auto handle = Rd<std::uint64_t>(order, 0x28);
     const auto state = Rd<std::uint16_t>(order, 0x22);
     const auto now = GetTickCount64();
-    bool hold = false, first = false;
-    if (order && arg == kAtTerminal && SharesFinish(handle, state) && session::PartnerConnected()) {
-        // Not held: the page chooses what follows it 0.17 s later, and that may ask whether the order is done. The cutscene
+    // Never held: the script or page that asks goes on at once, as if it were done. A held boss order crashed the game on its
+    // result page (DS2.exe+0x180B0AA, 2026-12-27 13:58 and 14:10).
+    const bool shares = order && SharesFinish(handle, state) && session::PartnerConnected();
+    if (shares && arg == kAtTerminal) {
+        // The page chooses what follows it 0.17 s later, and that may ask whether the order is done. The cutscene
         // waits instead (HoldScene), and the others' finish with it.
         std::lock_guard<std::mutex> l(g_scene_mu);
         if (!g_hand_in.handle) {
             g_hand_in = {handle, now}, g_waits = true;
             Tell(net::kOrderAsk, handle, kAtTerminal);
         }
-    } else if (order && SharesFinish(handle, state) && session::PartnerConnected()) {
-        std::lock_guard<std::mutex> l(g_held_mu);
-        hold = g_held.handle == handle;
-        if (!hold && !g_held.handle && !(g_let_go == handle && now - g_let_go_ms < 10000))
-            hold = first = true, g_held = {handle, now, 0, arg, 0};
+    } else if (shares && !InBossFight(game::ReadGameState().lo)) {  // a boss order: everyone's own fight ends it
+        Tell(net::kOrderGo, handle);
     }
     static std::atomic<int> s_logged{0};
-    if ((first || !hold) && s_logged.fetch_add(1) < 400)
-        LOG("[orders] finish asked for: %016llX, state %X, arg %u, from DS2.exe+0x%llX%s", static_cast<unsigned long long>(handle),
-            state, arg, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - base),
-            hold ? "; held until the others are ready" : "");
-    if (first) Tell(net::kOrderAsk, handle);
-    return hold ? 1 : g_event(list, order, arg);  // 1: queued
+    if (s_logged.fetch_add(1) < 400)
+        LOG("[orders] finish asked for: %016llX, state %X, arg %u, from DS2.exe+0x%llX", static_cast<unsigned long long>(handle),
+            state, arg, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - base));
+    return g_event(list, order, arg);
 }
 
 // The game's own way to finish one, as a hand-in and its scripts do (0x13E4380: queued, done on its next update).
@@ -545,15 +549,15 @@ void NoteScene(int player, const net::OrderNotice& n) {
 }
 
 bool FinishedHere(const Joining& j, const Inst& in, std::uint64_t now) {
-    std::lock_guard<std::mutex> l(g_held_mu);
-    return in.state == 0x28 || (in.state != 0x14 && g_let_go == j.handle && now - g_let_go_ms < 30000);
+    std::lock_guard<std::mutex> l(g_finished_mu);
+    return in.state == 0x28 || (in.state != 0x14 && g_finished == j.handle && Age(now, g_finished_ms) < 30000);
 }
 
 // The areas another player's hand-in connected: before its cutscene is joined, as in their game, and also when it is not joined.
 void ConnectAreas(std::uint64_t now, std::uint64_t free_ms) {
     std::erase_if(g_connects, [&](const Joining& j) {
         Inst in;
-        if (now - j.since > 60000 || !FindByHandle(j.handle, &in)) return true;
+        if (Age(now, j.since) > 60000 || !FindByHandle(j.handle, &in)) return true;
         net::SceneSteps steps;
         if (free_ms < 500 || !FinishedHere(j, in, now) || !session::TakeSceneSteps(j.player, j.handle, &steps)) return false;
         qpid::Connect(steps.areas, j.player);
@@ -572,23 +576,23 @@ void JoinScene(std::uint64_t now, std::uint64_t free_ms) {
     bool here;
     {
         std::lock_guard<std::mutex> l(g_scene_mu);
-        here = g_scene_here_ms && g_scene_here == j.network && now - g_scene_here_ms < 30000;
+        here = g_scene_here_ms && g_scene_here == j.network && Age(now, g_scene_here_ms) < 30000;
     }
     if (here) return drop("it plays here already");
-    if (now - j.since > 25000) return drop("this game was not ready within 25 s");
+    if (Age(now, j.since) > 25000) return drop("this game was not ready within 25 s");
     Inst in;
     if (!FindByHandle(j.handle, &in)) return drop("the order is not in this game");
     if (!FinishedHere(j, in, now) || free_ms < 500) return;
     net::SceneSteps steps;
     if (!session::TakeSceneSteps(j.player, j.handle, &steps)) {
-        if (now - j.since < 4000) return;  // sent three times, a second apart
+        if (Age(now, j.since) < 4000) return;  // sent three times, a second apart
         LOG("[scene] what player %d's cutscene goes on to did not come: only the cutscene is joined", j.player + 1);
     }
     steps.facts = facts::NotSetHere(std::move(steps.facts));
     if (!qpid::AnyConnected(steps.areas)) steps.areas.clear();  // else the scene shows their connection
     if (!AddGraded(j.handle)) return drop("the order could not be put on the grading page");
     LOG("[scene] joining player %d's cutscene, %llu ms after it started there; %zu network(s) wait for its end there, %zu facts",
-        j.player + 1, static_cast<unsigned long long>(now - j.since), steps.callers.size(), steps.facts.size());
+        j.player + 1, static_cast<unsigned long long>(Age(now, j.since)), steps.callers.size(), steps.facts.size());
     feed::Post("Joining %s's cutscene", session::DisplayName(j.player).c_str());
     sceneplay::RequestJoin(j.network, j.node, steps);
     g_joining = {};
@@ -610,7 +614,7 @@ void ShareHandIn(std::uint64_t now, bool world) {
         if ((h.ready >> i & 1) && JoinsScene(MetresFrom(i))) there |= 1u << i;
         if (!(there >> i & 1)) names += (names.empty() ? "" : ", ") + session::DisplayName(i);
     }
-    const std::uint64_t ms = now - h.since;
+    const std::uint64_t ms = Age(now, h.since);
     if (world && !MayStartScene(others, there, h.ready, h.scene, ms)) {
         if (h.scene && ms >= 700 && now - h.said >= 7000) {
             feed::Post("Cutscene: waiting for %s to come here", names.c_str());
@@ -633,68 +637,27 @@ void ShareHandIn(std::uint64_t now, bool world) {
 void NoteSharedFinish(int player, const net::OrderNotice& n) {
     if (n.what == net::kOrderScene) return NoteScene(player, n);
     if (n.what == net::kOrderReady) {
-        {
-            std::lock_guard<std::mutex> l(g_scene_mu);
-            if (g_hand_in.handle == n.handle) {
-                g_hand_in.ready |= 1u << player;
-                if (n.state) g_hand_in.away |= 1u << player;
-            }
+        std::lock_guard<std::mutex> l(g_scene_mu);
+        if (g_hand_in.handle == n.handle) {
+            g_hand_in.ready |= 1u << player;
+            if (n.state) g_hand_in.away |= 1u << player;
         }
-        std::lock_guard<std::mutex> l(g_held_mu);
-        if (g_held.handle == n.handle) g_held.ready |= 1u << player;
         return;
-    }
-    if (n.what == net::kOrderGo) {
-        std::lock_guard<std::mutex> l(g_held_mu);
-        if (g_held.handle == n.handle) return void(g_held.ready = ~0u);  // both were about to finish it
     }
     const bool go = n.what == net::kOrderGo, terminal = n.state == kAtTerminal;
     for (Asked& a : g_asked)
         if (a.handle == n.handle) return void((a.go |= go, a.terminal |= terminal));
-    if (g_asked.size() < 16) g_asked.push_back({n.handle, player, false, go, false, terminal, GetTickCount64()});
+    if (g_asked.size() < 16) g_asked.push_back({n.handle, player, false, go, terminal, GetTickCount64()});
 }
 
 // Every frame, also in scenes and menus. `free_ms`: how long this player has been free of them, 0 while not.
 void ShareFinishes(std::uint64_t now, std::uint64_t free_ms, bool world) {
     const bool together = session::PartnerConnected();
-    Held h;
-    {
-        std::lock_guard<std::mutex> l(g_held_mu);
-        h = g_held;
-    }
-    if (h.handle) {
-        unsigned others = 0;
-        std::string names;
-        for (int i = 0; i < 4 && together; ++i)
-            if (i != session::MyPlayer() && session::PlayerConnected(i)) {
-                others |= 1u << i;
-                if (!(h.ready >> i & 1)) names += (names.empty() ? "" : ", ") + session::DisplayName(i);
-            }
-        Inst in;
-        if (!world) {  // the world went away with its orders
-            LOG("[orders] the held finish of %016llX is dropped: loading", static_cast<unsigned long long>(h.handle));
-            std::lock_guard<std::mutex> l(g_held_mu);
-            g_held = {};
-        } else if (MayFinish(others, h.ready, now - h.since)) {
-            {
-                std::lock_guard<std::mutex> l(g_held_mu);
-                g_held = {}, g_let_go = h.handle, g_let_go_ms = now;
-            }
-            const bool ok = FindByHandle(h.handle, &in) && in.state == 0x14 && RequestFinish(in.p, h.arg);
-            if (ok) Tell(net::kOrderGo, h.handle, h.arg);
-            LOG("[orders] %016llX %s after %llu ms, %s%s", static_cast<unsigned long long>(h.handle),
-                ok ? "finished" : "could NOT be finished", static_cast<unsigned long long>(now - h.since),
-                names.empty() || h.ready == ~0u ? "together" : "without ", h.ready == ~0u ? "" : names.c_str());
-        } else if (now - h.since >= 700 && now - h.said >= 7000) {
-            feed::Post("Cutscene: waiting for %s", names.c_str());
-            std::lock_guard<std::mutex> l(g_held_mu);
-            g_held.said = now;
-        }
-    }
     ShareHandIn(now, world);
     if (!together || !world) return void((g_asked.clear(), g_connects.clear(), g_joining = {}));
     ConnectAreas(now, free_ms);
     JoinScene(now, free_ms);
+    const bool boss = InBossFight(game::ReadGameState().lo);
     std::erase_if(g_asked, [&](Asked& a) {
         Inst in;
         if (!FindByHandle(a.handle, &in) || in.state != 0x14) {  // not the same story here: nobody waits for this player
@@ -702,7 +665,7 @@ void ShareFinishes(std::uint64_t now, std::uint64_t free_ms, bool world) {
             return true;
         }
         // A hand-in without a cutscene goes on within 2 s: nobody is called for one.
-        if (a.terminal && !a.go && now - a.since >= 3000 && now - a.said >= 20000) {
+        if (a.terminal && !a.go && Age(now, a.since) >= 3000 && now - a.said >= 20000) {
             const double metres = MetresFrom(a.player);
             if (!JoinsScene(metres)) {
                 a.said = now;
@@ -711,23 +674,14 @@ void ShareFinishes(std::uint64_t now, std::uint64_t free_ms, bool world) {
                 LOG("[scene] player %d waits for you with a cutscene, %.0f m from you", a.player + 1, metres);
             }
         }
-        if (free_ms < 500) {
-            if (!a.told && !a.go && !a.terminal) feed::Post("%s is waiting for you to start a cutscene", session::DisplayName(a.player).c_str());
-            a.told = true;
-            return false;
-        }
+        if (free_ms < 500) return false;
         if (!a.answered) {
             a.answered = true;
             Tell(net::kOrderReady, a.handle);
             LOG("[orders] player %d is about to finish %016llX: ready", a.player + 1, static_cast<unsigned long long>(a.handle));
         }
-        if (!a.go) return false;
-        {
-            std::lock_guard<std::mutex> l(g_held_mu);
-            g_let_go = a.handle, g_let_go_ms = now;
-        }
-        feed::Post(a.terminal ? "%s handed in the order" : "Joining %s's cutscene",
-                   session::DisplayName(a.player).c_str());
+        if (!a.go || !MayFinishFor(a.terminal, boss, Age(now, a.since))) return false;
+        feed::Post(a.terminal ? "%s handed in the order" : "%s finished the order", session::DisplayName(a.player).c_str());
         const bool ok = RequestFinish(in.p);
         LOG("[orders] %016llX %s here with player %d", static_cast<unsigned long long>(a.handle),
             ok ? "finished" : "could NOT be finished", a.player + 1);
@@ -735,7 +689,8 @@ void ShareFinishes(std::uint64_t now, std::uint64_t free_ms, bool world) {
     });
 }
 
-void FollowHostStory(std::uint64_t now, std::uint64_t free_ms) {
+// `quiet_ms`: since the last scene here.
+void FollowHostStory(std::uint64_t now, std::uint64_t free_ms, std::uint64_t quiet_ms) {
     std::erase_if(g_host_done, [&](HostStory& h) {
         for (const Asked& a : g_asked)
             if (a.handle == h.handle) return false;  // finished with the others, when they say so
@@ -755,7 +710,7 @@ void FollowHostStory(std::uint64_t now, std::uint64_t free_ms) {
                 return false;
             case HostDone::finish: break;
         }
-        if (free_ms < 3000) return false;
+        if (free_ms < 3000 || InBossFight(game::ReadGameState().lo)) return false;
         const bool ok = RequestFinish(in.p);
         LOG("[orders] %s finished %016llX with the only cargo: %s here", session::MyPlayer() == 0 ? "a guest" : "the host",
             static_cast<unsigned long long>(h.handle), ok ? "finished" : "could NOT be finished");
@@ -768,7 +723,7 @@ void FollowHostStory(std::uint64_t now, std::uint64_t free_ms) {
         Inst in;
         if (!FindByHandle(h.handle, &in) || in.state != 0xA) return true;  // started or finished here on its own
         const std::uint64_t done = g_story_done_ms.load();
-        if (!MayStartNext(in_progress != 0, free_ms, done && now - done < 600000)) {
+        if (!MayStartNext(in_progress != 0, free_ms, quiet_ms, done && now - done < 600000)) {
             if (!h.told) {
                 h.told = true;
                 LOG("[orders] %s order %016llX waits here: %s", session::MyPlayer() == 0 ? "a guest's" : "the host's",
@@ -791,6 +746,14 @@ void Notice(std::uint8_t what, const Inst& in) {
     session::QueueOrderNotice(n);
 }
 
+// Story orders finished here lately: a guest who loads a copy of this world from before has them in progress. Under g_taken_mu.
+constexpr std::uint64_t kDoneMs = 300000;
+struct DoneHere {
+    Inst order;
+    std::uint64_t at = 0;
+};
+std::vector<DoneHere> g_done;
+
 std::uint64_t __fastcall CompleteDetour(void* a, void* inst, void* entry, void* d) {
     Inst in;
     const bool have = inst && ReadInst(static_cast<const char*>(inst), &in);
@@ -801,9 +764,14 @@ std::uint64_t __fastcall CompleteDetour(void* a, void* inst, void* entry, void* 
         r = g_complete(a, inst, entry, d);
     }
     if (have) {
-        if (StoryMain(in.handle)) g_story_done_ms.store(GetTickCount64());
+        if (StoryMain(in.handle)) {
+            g_story_done_ms.store(GetTickCount64());
+            std::lock_guard<std::mutex> l(g_finished_mu);
+            g_finished = in.handle, g_finished_ms = GetTickCount64();
+        }
         std::lock_guard<std::mutex> l(g_taken_mu);
         std::erase(g_taken, in.handle);
+        if (StoryMain(in.handle) && g_done.size() < 32) g_done.push_back({in, GetTickCount64()});
     }
     if (have) {
         const auto output = OutputFor(g_logged.fetch_add(1), true);
@@ -821,6 +789,7 @@ std::uint64_t __fastcall LikesDetour(void* likes, void* b, void* c, void* d) {
     if (likes) game::ReadMemory(likes, in, sizeof(in));
     std::uint64_t none[5] = {};
     if (score::NoteLikes(in)) likes = none;  // a guest's lost cargo: theirs
+    else visit::NoteLikes(in);
     for (int i = 0; i < 5; ++i) Rec64(i, &before[i]);
     const std::uint64_t r = g_likes(likes, b, c, d);
     for (int i = 0; i < 5; ++i) Rec64(i, &after[i]);
@@ -942,19 +911,37 @@ void LogCatalog() {
 
 // The resend runs 5 s, 30 s and 90 s after a guest connects: a guest still loading its save has no instance to start
 // yet (Codex, Q4: one resend per connect could be lost). A guest that has the order skips it (StartShared).
-std::atomic<int> g_resend{0};  // 1: a guest connected (set from any thread)
+std::atomic<int> g_resend{0};  // 1: a guest connected, 2: one got a copy of this world (set from any thread)
 std::uint64_t g_resend_at[3] = {};
-void ResendActive() { g_resend.store(1); }
+void ResendActive(bool copied) { g_resend.store(copied ? 2 : 1); }
 
 void Tick(std::uint64_t now, bool ready, bool world) {
     if (!(game::ReadGameState().lo & 1)) g_terminal_ms = 0;  // bit 0: TerminalOperation
     else if (!g_terminal_ms) g_terminal_ms = now, qpid::TerminalOpened();
-    if (g_resend.exchange(0)) g_resend_at[0] = now + 5000, g_resend_at[1] = now + 30000, g_resend_at[2] = now + 90000;
+    static std::uint64_t s_scene = 0;  // when a scene last played here
+    if (game::ReadGameState().cutscene) s_scene = now;
+    static bool s_copied = false;
+    if (const int why = g_resend.exchange(0)) s_copied = why == 2, g_resend_at[0] = now + 5000, g_resend_at[1] = now + 30000, g_resend_at[2] = now + 90000;
     // Keep due resends and incoming notices queued. Resolve instances only in the loaded save.
     static bool waiting = false;
     static std::uint64_t s_free = 0, s_story = 0;  // since when the game is free: no scene, menu or loading
     static std::vector<session::PartnerOrder> partner;  // started and completed ones wait here for a playable save
     session::TakePartnerOrders(&partner);
+    static std::uint32_t s_world = 0;
+    const std::uint32_t world_now = session::World();
+    std::erase_if(partner, [&](const session::PartnerOrder& po) { return po.notice.world != world_now; });
+    if (world_now && world_now != s_world) {  // another save at the host: what its last world still asked for is over
+        if (s_world)
+            LOG("[orders] the host's world is another one now: %zu finish(es), %zu start(s) and %zu cutscene(s) of the last one dropped",
+                g_host_done.size(), g_host_next.size(), g_asked.size());
+        s_world = world_now;
+        g_host_done.clear(), g_host_next.clear(), g_asked.clear(), g_connects.clear(), g_joining = {};
+        {
+            std::lock_guard<std::mutex> l(g_taken_mu);
+            g_done.clear();
+        }
+        if (session::MyPlayer() == 0 && session::PartnerConnected()) ResendActive();
+    }
     std::erase_if(partner, [](const session::PartnerOrder& po) {
         return po.notice.what >= net::kOrderAsk ? (NoteSharedFinish(po.player, po.notice), true) : false;
     });
@@ -985,6 +972,13 @@ void Tick(std::uint64_t now, bool ready, bool world) {
             return false;
         });
         LOG("[orders] a guest joined: %d order(s) taken here told to the players again", n);
+        std::vector<DoneHere> done;
+        {
+            std::lock_guard<std::mutex> l(g_taken_mu);
+            std::erase_if(g_done, [&](const DoneHere& d) { return now - d.at > kDoneMs; });
+            if (s_copied) done = g_done;  // in the guest's copy they may still be in progress
+        }
+        for (const DoneHere& d : done) Notice(2, d.order);
     }
     static bool s_first = false;
     static std::uint64_t s_catalog_ms = 0;
@@ -1051,7 +1045,22 @@ void Tick(std::uint64_t now, bool ready, bool world) {
     }
     partner.clear();
     if (!session::PartnerConnected() || session::MyPlayer() < 0) g_host_done.clear(), g_host_next.clear();
-    else if (now - s_story >= 1000) s_story = now, FollowHostStory(now, now - s_free);
+    else if (now - s_story >= 1000) s_story = now, FollowHostStory(now, now - s_free, now - s_scene);
+}
+
+// By the same ways as the host's messages: they wait for a free moment, and know which starts and finishes are safe.
+bool Correct(const net::TableDiff& d, std::uint64_t now) {
+    Inst in;
+    if (!FindByHandle(d.key, &in)) return false;
+    const bool story = StoryMain(in.handle);
+    if ((d.host.value & net::kInProgress) && !(d.here.value & net::kInProgress)) {
+        if (story) return FollowsStart(in.state, in.flags) && (Keep(&g_host_next, in.handle, now), true);
+        if (!orders::StartShared(const_cast<char*>(in.p))) return false;
+        NoteStarted(in.handle, "started here: the host has it in progress", false);
+        return true;
+    }
+    if (story && d.host.value == net::kDone && (d.here.value & net::kInProgress)) return Keep(&g_host_done, in.handle, now), true;
+    return false;
 }
 
 }  // namespace ds2coop::orderlog

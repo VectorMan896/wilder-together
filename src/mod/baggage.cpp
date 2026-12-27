@@ -117,6 +117,7 @@ QualifiesFn g_qualifies = nullptr;
 std::atomic<int> g_refused_nodes{0};
 
 std::atomic<unsigned long> g_partner_handin{0};
+std::atomic<unsigned long> g_shared_handin{0};
 
 bool __fastcall QualifiesDetour(void* mgr, void* node, std::uint32_t flags) {
     if (g_partner_handin.load(std::memory_order_relaxed) == GetCurrentThreadId()) {  // only the bodies' nodes
@@ -125,7 +126,7 @@ bool __fastcall QualifiesDetour(void* mgr, void* node, std::uint32_t flags) {
         return body && g_qualifies(mgr, node, flags);
     }
     if (node && mgr && (Field<std::uint32_t>(node, 0x20) & kPartnerIdBit) && node != Field<void*>(mgr, 0x24288) &&
-        node != Field<void*>(mgr, 0x24290)) {
+        node != Field<void*>(mgr, 0x24290) && g_shared_handin.load(std::memory_order_relaxed) != GetCurrentThreadId()) {
         if (g_refused_nodes.fetch_add(1) < 5)
             LOG("[baggage] a carrier search skipped the body's node %p (flags %X)", node, flags);
         return false;
@@ -419,6 +420,7 @@ bool CallDelete(void* fn, void* manager, void* baggage) {
 }  // namespace
 
 void SetPartnerHandIn(unsigned long thread) { g_partner_handin.store(thread); }
+void SetSharedHandIn(unsigned long thread) { g_shared_handin.store(thread); }
 
 void LogWheelPages(const char* event) {
     auto* root = Field<void*>(Get().wheel_data_global, 0);

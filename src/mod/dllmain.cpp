@@ -42,7 +42,9 @@
 #include "mod/handprobe.hpp"
 #include "mod/scenelog.hpp"
 #include "mod/sceneplay.hpp"
+#include "mod/visit.hpp"
 #include "mod/worldlog.hpp"
+#include "mod/worldslot.hpp"
 #include "mod/shotprobe.hpp"
 #include "mod/shots.hpp"
 #include "mod/throws.hpp"
@@ -121,6 +123,8 @@ void LogGameExe() {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     LOG("[mod] process %s", Narrow(std::wstring(exe, n)).c_str());
     LOG("[mod] exe PE timestamp %lu, image size 0x%lX", nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage);
+    if (const auto wine = reinterpret_cast<const char*(*)()>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")))
+        LOG("[mod] running under Wine %s (Proton)", wine());
 }
 
 // Other programs in the game folder load this DLL too (the crash reporter crs-handler.exe imports version.dll):
@@ -203,6 +207,7 @@ DWORD WINAPI Init(LPVOID) {
     if (hooks_ready) {
         ds2coop::saves::Install();  // before any session: a guest's saves must be protected
         if (copy > 1) ds2coop::saves::BlockUntilExit();  // the same save files as copy 1: only copy 1 writes them
+        ds2coop::worldslot::Install();  // which world this is: a new number for every save loaded
         ds2coop::orders::Install(cfg.order_cargo);  // the host takes orders (acts only while a guest is connected)
         ds2coop::orderlog::Install();
         ds2coop::score::Install();                      // the same score and likes for everyone (#99)
@@ -251,6 +256,7 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::gfxlog::Install(cfg.overlay_log);  // focus and mouse handling also run without the overlay
         ds2coop::party::Install();
         ds2coop::music::SetTogether(cfg.listen_together);
+        ds2coop::visit::SetOn(cfg.visit_host);
         ds2coop::abilities::Install(cfg.power_key);  // the worn character's power on a key
         ds2coop::likes::Install(cfg.like_key);  // the likes board and the key that gives one
         ds2coop::voice::Install();      // Sam says nothing while you wear another character

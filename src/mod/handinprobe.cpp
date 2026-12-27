@@ -95,7 +95,13 @@ void LogList(const char* what, const void* list) {
 
 std::uint64_t __fastcall BuildDetour(void* a, std::uint32_t terminal, void* list, const std::uint8_t* opts,
                                      std::uint8_t a5, std::uint8_t a6) {
+    // The terminal's own menu: what guests carry beside you counts with yours, or the order is handed in short of it and
+    // everyone gets a C (2026-12-27 13:19:27: 1 of 2 pieces, the other on the guest's back).
+    const bool shared = g_probe_thread.load(std::memory_order_relaxed) != GetCurrentThreadId() && list && list == MenuList() &&
+                        floor::GuestsCarry();
+    if (shared) game::SetSharedHandIn(GetCurrentThreadId());
     const std::uint64_t r = g_build(a, terminal, list, opts, a5, a6);
+    if (shared) game::SetSharedHandIn(0);
     if (g_probe_thread.load(std::memory_order_relaxed) != GetCurrentThreadId() && list && list == MenuList()) {
         g_terminal = g_last_terminal = terminal, g_opened_ms = g_last_opened_ms = GetTickCount64();
         std::vector<HandedIn> here;
@@ -178,7 +184,9 @@ std::uint64_t __fastcall PutDetour(std::uint64_t a, std::uint64_t b, std::uint64
             for (const HandedIn& h : here)
                 if (g_handed.size() < 256) g_handed.push_back(h);
         }
-        for (const HandedIn& h : here) floor::NoteHandedIn(h.id, h.terminal);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pieces;
+        for (const HandedIn& h : here) floor::NoteHandedIn(h.id, h.terminal), pieces.push_back({h.id, h.handle});
+        floor::OwnHandIn(pieces);
     }
     const std::uint64_t r = g_put(a, b, c, d, e, f);
     trace::NotePut(self, f30, f34, f3f, r);

@@ -36,6 +36,7 @@ std::vector<std::uint8_t> EncodeRoster(const Roster& r) {
     out[4] = static_cast<std::uint8_t>(n);
     for (int i = 0; i < 4; ++i) out[5 + i] = static_cast<std::uint8_t>(r.seq >> (8 * i));
     out[9] = static_cast<std::uint8_t>(r.host_hour), out[10] = static_cast<std::uint8_t>(r.host_hour >> 8);
+    for (int i = 0; i < 4; ++i) out[11 + i] = static_cast<std::uint8_t>(r.world >> (8 * i));
     for (std::size_t i = 0; i < n; ++i) {
         std::uint8_t* e = out.data() + kRosterHeader + i * kRosterEntry;
         e[0] = r.guests[i].slot;
@@ -57,6 +58,8 @@ bool DecodeRoster(std::span<const std::uint8_t> in, Roster* out) {
     for (int i = 0; i < 4; ++i) r.seq |= static_cast<std::uint32_t>(in[5 + i]) << (8 * i);
     r.host_hour = static_cast<std::uint16_t>(in[9] | in[10] << 8);
     if (r.host_hour >= 2400 && r.host_hour != kRosterNoHour) return false;
+    for (int i = 0; i < 4; ++i) r.world |= static_cast<std::uint32_t>(in[11 + i]) << (8 * i);
+    if (!r.world) return false;
     unsigned seen = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const std::uint8_t* e = in.data() + kRosterHeader + i * kRosterEntry;

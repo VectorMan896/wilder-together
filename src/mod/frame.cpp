@@ -27,7 +27,10 @@
 #include "mod/worldsync.hpp"
 #include "mod/constructprobe.hpp"
 #include "mod/quakeprobe.hpp"
+#include "mod/visit.hpp"
+#include "mod/worldcheck.hpp"
 #include "mod/worldlog.hpp"
+#include "mod/worldslot.hpp"
 #include "mod/markers.hpp"
 #include "mod/signprobe.hpp"
 #include "mod/vehicleprobe.hpp"
@@ -480,6 +483,9 @@ void SyncPlayers(ULONGLONG now) {
         session::TakeRepairs(&repairs);
         if (entity && !repairs.empty()) game::ApplyRepairs(entity, repairs);
     }
+    worldslot::Tick();
+    Timed("visit", [&] { visit::Tick(now, ready, world.cutscene); });
+    Timed("worldcheck", [&] { worldcheck::Tick(now, ready); });
     Timed("orderlog", [&] { orderlog::Tick(now, orderlog::CanSync(ready, world.cutscene, world.lo), ready); });
     if (ready) Timed("score", [&] { score::Tick(now); });
     Timed("likes", [&] { likes::Tick(ready, ready && !world.cutscene, now); });

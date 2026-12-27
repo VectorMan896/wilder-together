@@ -8,6 +8,8 @@
 //   [60..61] pieces delivered u16  [62] carrier u8 (lost cargo: the guest who carried it, 1..3; 0: the sender)
 //   [63] ranks (0..6)  [80..91] a line of the page each: its kind u8, its rank u8 (0..4)
 //   [64..79] the record's bytes +0x30..+0x3F (time, two numbers)
+//   [92..95] connection u32: what the finish added to the facility's own points, which make its stars (0..1000000)
+//   [96..99] world u32: the host's world it was finished in (net/roster.hpp)
 //   then 36 bytes per row, as in the game: likes i32, category i32, count i32, flags u32 (bit 0: it counts),
 //   number i32, the rule's uuid
 #include <array>
@@ -18,8 +20,9 @@
 namespace ds2coop::net {
 
 inline constexpr std::uint8_t kMsgScore = 35;
-inline constexpr std::size_t kScoreHeader = 92, kMaxRanks = 6, kMaxScoreRows = 27;
+inline constexpr std::size_t kScoreHeader = 100, kMaxRanks = 6, kMaxScoreRows = 27;
 inline constexpr std::uint32_t kMaxScoreLikes = 1000000;  // per category; far above any order's
+inline constexpr std::uint32_t kMaxConnection = 1000000;
 
 // Lost cargo (a handle's type, bits 32..37): an extra of the player who brought it, never shared.
 inline bool LostCargo(std::uint64_t handle) { return ((handle >> 32) & 0x3F) == 7; }
@@ -40,20 +43,25 @@ struct Score {
     std::uint32_t facility = 0;
     float points = 0;
     std::uint16_t delivered = 0;
+    std::uint32_t connection = 0;  // added to the facility's points (record +8), which its level follows; not `points`, which only counts
     std::uint8_t carrier = 0;  // the guest whose lost cargo the sender's game handed in; 0: the sender's own
     std::uint8_t grade = 0, damage = 0;
     std::array<std::uint8_t, 16> numbers{};
     std::vector<std::array<std::uint8_t, 2>> ranks;  // of the page's lines (cargo delivered, damage, time...): kind, rank
     std::vector<ScoreRow> rows;
+    std::uint32_t world = 0;  // set by the session
 };
 
 // More rows than fit: those with the most likes.
 std::vector<std::uint8_t> EncodeScore(const Score& s);
 bool DecodeScore(std::span<const std::uint8_t> in, Score* out);
 
+// The better grade; with the same one, more likes in total (2026-12-27 13:46: a C with more likes replaced the host's S).
+bool BetterPage(const Score& theirs, const Score& mine);
+
 // Raises `mine` to `theirs`, never down, and returns what was missing: likes, and points and pieces for the same facility
-// (or for theirs, when mine had none). The grading page's part (grade, numbers, rows) goes over as a whole, when their
-// likes are more in total; `page` tells whether it did. The same score again: nothing is missing.
+// (or for theirs, when mine had none). The grading page's part (grade, numbers, rows) goes over as a whole, when theirs is
+// the better page; `page` tells whether it did. The same score again: nothing is missing.
 Score RaiseScore(Score* mine, const Score& theirs, bool* page);
 
 // The orders whose score this player has, and what another player's score still adds. What was added is remembered with
@@ -62,6 +70,8 @@ class ScoreBook {
 public:
     // The player finished `s` themself. A new finish of the same order takes the old one's place.
     void Finished(const Score& s, std::uint64_t now);
+    // This game added more connection to its own finish of `s` later (the results screen).
+    void Grew(const Score& s);
 
     enum class Step { wait, raised, given, in_progress, not_near, their_extra };
     struct Owed {

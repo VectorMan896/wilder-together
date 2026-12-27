@@ -14,6 +14,8 @@
 //   ... --lag MS --jitter MS --loss PERCENT       a bad network: what it sends is held MS (+ 0..jitter, so some
 //                                                 arrive out of order) and PERCENT of it is dropped
 //
+// A game host lets in only its own build: refused with OTHER BUILD, the tool joins again as the build the host named.
+//
 // --boots-swap: the stand-in partner wears the other side's boots, then none, switching every 5 s (tests boots
 // changes on the partner's body without equipping anything in the game).
 // --echo: every pose (and animation block) the other side sends comes back 1.5 s later, 2 m to its right, as if a
@@ -314,6 +316,17 @@ int main(int argc, char** argv) {
             if (echo) std::printf("  %llu messages echoed back so far\n", echoed);
             if (dropped) std::printf("  %llu of %llu messages dropped on purpose\n", dropped, dropped + sent + outbox.size());
             printed_seq = theirs.seq, last_print = now;
+        }
+        // A game host lets in only its own build, and this tool has none: it takes the build the host named and
+        // tries again, once (the refusal is signed with the code, so only a host we may join can name one).
+        if (link.state() == net::State::failed && !link.host_build().empty() && cfg.build_id != link.host_build()) {
+            cfg.build_id = link.host_build();
+            std::printf("joining again as the host's build %s\n", cfg.build_id.c_str());
+            if (!link.Start(cfg, &error)) {
+                std::printf("could not start: %s\n", error.c_str());
+                return 1;
+            }
+            continue;
         }
         if (link.state() == net::State::failed) {
             std::printf("failed: %s\n", link.fail_reason().c_str());

@@ -12,6 +12,7 @@ std::vector<std::uint8_t> EncodeOrder(const OrderNotice& n) {
     std::memcpy(&out[4], &n.event, 4);
     std::memcpy(&out[8], &n.handle, 8);
     std::memcpy(&out[16], n.uuid, 16);
+    std::memcpy(&out[32], &n.world, 4);
     return out;
 }
 
@@ -22,6 +23,7 @@ bool DecodeOrder(std::span<const std::uint8_t> in, OrderNotice* out) {
     std::memcpy(&out->event, &in[4], 4);
     std::memcpy(&out->handle, &in[8], 8);
     std::memcpy(out->uuid, &in[16], 16);
+    std::memcpy(&out->world, &in[32], 4);
     return true;
 }
 

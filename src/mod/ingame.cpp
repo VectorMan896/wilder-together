@@ -8,6 +8,7 @@
 #include "mod/bodies_logic.hpp"
 #include "mod/config.hpp"
 #include "mod/edition.hpp"
+#include "mod/enemies.hpp"
 #include "mod/bodyparts.hpp"
 #include "mod/suits.hpp"
 #include "mod/ingame.hpp"
@@ -39,6 +40,7 @@
 #include "mod/skinprobe.hpp"
 #include "mod/party.hpp"
 #include "mod/puppet.hpp"
+#include "mod/visit.hpp"
 #include "mod/overlay.hpp"
 
 namespace ds2coop::ingame {
@@ -393,6 +395,17 @@ void MainTab(const overlay::View& v, float wrap) {
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
     ImGui::InputText("Port", g_form.port, sizeof(g_form.port), ImGuiInputTextFlags_CharsDecimal);
     if (!g_form.join) ImGui::Checkbox("Friends can join over Steam", &g_form.steam);
+    if (g_form.join) {
+        bool visiting = v.visit;
+        if (ImGui::Checkbox("Visit the host's world (being tested)", &visiting)) overlay::Request(overlay::Action::visit, false, {}, {}, visiting);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+        const std::string now = visit::Status();
+        ImGui::TextDisabled("%s", !now.empty() ? now.c_str()
+                                  : v.visit    ? "Load your own save, then connect: the host's world loads. Your save is not touched, only likes come home. Disconnect: back to the title."
+                                               : "Off: you play in your own world, and what the players do goes into it.");
+        ImGui::PopTextWrapPos();
+        if (visit::Here() && ImGui::Button("Load the host's world again")) visit::RequestAgain();
+    }
     if (ImGui::Button(v.role == CoopRole::off ? "Connect" : "Reconnect"))
         overlay::Request(overlay::Action::connect, g_form.join, g_form.address, g_form.port, g_form.steam);
     ImGui::SameLine();
@@ -622,6 +635,11 @@ void DebugTab(const overlay::View& v, float wrap) {
             if (ImGui::SliderInt("Hide one piece (find the hair)", &piece, 0, count, piece ? "%d" : "none")) castload::RequestHidePiece(piece);
         }
         {
+            int layer = castload::HiddenHoodLayer();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+            if (ImGui::SliderInt("Hide one layer of the raised rain hood", &layer, 0, 4, layer ? "%d" : "none")) castload::RequestHideHoodLayer(layer);
+        }
+        {
             std::string name;
             int count = 0, at = abilities::fx::Tried(&name, &count);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
@@ -646,6 +664,18 @@ void DebugTab(const overlay::View& v, float wrap) {
         if (save) castload::RequestSaveGear();
     }
     (void)v;
+    ImGui::SeparatorText("Save kept in memory (test for visiting, play alone)");
+    if (ImGui::Button("1 Copy this world")) visit::RequestTest(visit::Test::copy);
+    ImGui::SameLine();
+    if (ImGui::Button("2 Load the copy")) visit::RequestTest(visit::Test::load);
+    ImGui::SameLine();
+    if (ImGui::Button("3 Back to the title")) visit::RequestTest(visit::Test::title);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    if (const std::string note = visit::TestNote(); !note.empty()) ImGui::TextUnformatted(note.c_str());
+    ImGui::TextDisabled("Your saves are backed up first, and no save file is written between 2 and the title screen.");
+    ImGui::PopTextWrapPos();
+    ImGui::SeparatorText("Boss (test for one shared boss, play alone)");
+    if (ImGui::Button("The boss obeys for 25 s")) enemies::RequestBossProbe();
     MusicTest(wrap);
     truckseats::Options();
     ImGui::SeparatorText("Places");

@@ -177,6 +177,7 @@ bool Link::Start(const LinkConfig& config, std::string* error) {
     my_slot_ = 0;
     other_version_note_.clear();
     fail_reason_.clear();
+    host_build_.clear();
     return true;
 }
 
@@ -505,6 +506,8 @@ void Link::OnOtherBuild(const Addr& from, const std::uint8_t* p, std::size_t n) 
     const std::string why = "version mismatch: the host at " + AddrText(from) + " runs build " +
                             BuildText(p + kHeader + kNonce) + ", this game " + BuildText(build_) +
                             ": both players need the same mod build and game version";
+    const std::uint8_t* b = p + kHeader + kNonce;
+    host_build_.assign(reinterpret_cast<const char*>(b), std::find(b, b + kBuildIdSize, 0) - b);
     events_.push_back(LinkEvent{LinkEvent::Kind::refused, why, {}, 0, 0});
     Fail(why);
 }

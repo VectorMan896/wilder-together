@@ -121,6 +121,27 @@ int Drain(char* comp) {
 
 }  // namespace
 
+// [R] 1.10.89, docs/re/suit-dirt.md: DSPlayerStreamingControlComponent (entity+0x5700) stays in state 3 (+0x68) until the paint
+// component's +0x153 is set. Its update (0xEB34C0) sets that when the layer is ready, or when the seconds it counts at +0x130
+// pass 60; both the suit's update and its own count, so 30 s. The count starts at 0 again with each suit.
+void EndSuitWait(void* player, unsigned long long now) {
+    static unsigned long long s_since = 0;
+    static int s_logs = 0;
+    const char* suit = Read<const char*>(player, 0x5700);
+    if (!suit || Read<std::uint32_t>(suit, 0x68) != 3) {
+        if (s_since && s_logs++ < 60) LOG("[dirt] your suit change was done %.1f s later", double(now - s_since) / 1000);
+        s_since = 0;
+        return;
+    }
+    char* comp = Read<char*>(suit, 0x60);
+    if (!comp || !IsClass(comp, "DSPlayerMeshPaintComponent") || comp[0x153]) return;
+    const float over = 61.f;
+    if (Read<float>(comp, 0x130) < over) std::memcpy(comp + 0x130, &over, sizeof(over));
+    if (s_since) return;
+    s_since = now;
+    if (s_logs < 60) LOG("[dirt] suit %u is on while you are hidden: its dirt layer is not waited for", Read<std::uint8_t>(suit, 0x6C));
+}
+
 bool ReadDirt(void* player, net::Dirt* out) {
     char* comp = nullptr;
     float max = 0;

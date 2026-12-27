@@ -27,6 +27,7 @@ struct Addresses {
     void* scene_network_update = nullptr;  // (SequenceNetworkInstance*) each frame: starts the network's next scene: 0x48A150
     void* scene_jump = nullptr;            // (sequence, frame or -1: its end, u8) a scene jumps there: 0x3F8480
     void* camera_transform = nullptr;  // (WorldTransform* out, Player*): 0x2680D0
+    void* outline_draw = nullptr;  // the outline of one part of a model, one of 3 passes: (?, ?, outline*, pass, part*, ?) (0x2213500)
     void* outline_add = nullptr;  // DSOutlineEffectComponent* (Entity*, its resource): 0xB44920
     void* entity_remove_component = nullptr;  // (Entity*, component, bool): 0x1360C0
     void* outline_config_global = nullptr;  // [+0x18] = DSBaggageOutlineConfig (docs/re/scan-cargo.md)
@@ -91,6 +92,7 @@ struct Addresses {
     void* destructibility_die = nullptr;         // Destructibility's MsgEntityDie handler (self, msg) (0x1D5770)
     // DSWeatherManager script natives (docs/re/weather.md): the manager global is read from reset_forecast's first
     // instruction (mov rax,[rip+disp]).
+    void* player_creatures = nullptr;            // the update of the chiral creatures that are on you; +0xE: mov rsi,[rip+their list]
     void* destructibility_damage = nullptr;      // Destructibility MsgDamage worker (this, msg): 0x1CA210 (#9)
     void* quake_start = nullptr;                 // StartEarthquake native (const GGUUID*, bool): 0x1EA21A0 (#14)
     void* sandstorm_query = nullptr;             // DSWeatherManager_sIsInSandStormWeather () -> bool: 0x1EFB8F0 (#44)
@@ -313,6 +315,14 @@ struct Addresses {
     void* baggage_set_parent = nullptr;          // (BaggageNode*, BaggageNode* parent or null): links / unlinks (0x118D130)
     void* component_send = nullptr;              // (component, msg): sends one message to one component (0x13C880)
     void* mover_velocity = nullptr;              // DSPlayerMover vfunc +0xD0: float4* (mover, float4* out), world m/s (0xEBC600)
+    void* effect_create = nullptr;               // EffectComponent* (Entity*, EffectComponentResource*): starts it (0x205E60)
+    void* effect_end = nullptr;                  // (EffectComponent*) (0x304310)
+    void* fall_guard = nullptr;                  // does a stabilizer catch this fall? callers keep rdx, r8 (0xFD5560)
+    void* eye_test = nullptr;                    // AIVisualSensor: is this stimulus seen? (0x5582D0)
+    void* hear_level = nullptr;                  // DSAIAuralSensor: how loud a stimulus is for it (0x4EEBC0)
+    void* close_test = nullptr;                  // DSAIProximitySensor: is the player close? (0x1B79CF0)
+    void* weight_sum = nullptr;                  // the weight of all on a carrier (0xDBEED0)
+    void* stumble = nullptr;                     // does the player keep their feet at this lean? (0x1120420)
     void* mover_step = nullptr;                  // DSPlayerMover: this frame's way (mover, dt, .., float4* way, ..), swept against the world (0xEC0510)
     void* anim_tag_active = nullptr;             // bool (Entity*, enum): entity vfunc +0xA0 maps it, AnimationManager vfunc +0xD8 (0xDB3470)
     void* anim_flush = nullptr;                  // DSPlayerState's request flush into the graph (state*): [state+0x2B0] the entity (0xDFC430)
@@ -340,6 +350,16 @@ struct Addresses {
     void* streaming_request_done = nullptr;      // StreamingManager: a request's file is in, call its callback (mgr, node) (0x26C81D0)
     void* save_write = nullptr;                  // SaveDataSystemPC write job (system, job) -> u8 result, 2 ok (0x2151880)
     void* save_delete = nullptr;                 // SaveDataSystemPC delete job, same (0x2152AE0)
+    void* request_load = nullptr;                // SaveGameSystem (sgs, u32 4, u8 type, i8 slot, u8 reason, u8 sub, u8 1, u32 -1) (0x6BA6B0)
+    // docs/re/join-leave.md, "A real attach"
+    void* start_save = nullptr;                  // SaveGameSystem (sgs, u8 type, i8 slot, u32 1, char 0, String* title, u64 id[2], null, char 3, null) (0x6BB130)
+    void* save_exists = nullptr;                 // (self, u8 mask, u8 type, i8 slot, u8) -> bool (0x678450)
+    void* reload_last_save = nullptr;            // (float fade, u8 reason): the save in memory, from a running world (0x67B1D0)
+    void* return_to_title = nullptr;             // (?, bool preload the newest file, bool unpause) (0x70A100)
+    void* save_refusal = nullptr;                // (null, u64* EDSUnsaveReason bits, 0x28 bytes of zeros): only looks (0xB689E0)
+    void* save_title_text = nullptr;             // (String*) (0xB65890)
+    void* empty_string = nullptr;                // the empty String's text (0x3B34CA0)
+    void* save_coordinator_global = nullptr;     // DSSaveCoordinator*: +0x130 i8 a save that waits, +0x220 u8 type and +0x221 i8 slot of the last (0x623E538)
     void* load_flags = nullptr;                  // GameModule (gm, ?) -> u32: what a load still waits for (0x70B260)
     // Cargo shown on the body: display copies from the baggage manager's copy pool (docs, "Carried cargo")
     void* wheel_primary = nullptr;
@@ -378,6 +398,11 @@ struct Addresses {
     void* order_rows_assign = nullptr;           // (list*, {rows*, count}*): copies its likes rows (0x13BEE40)
     void* facility_add = nullptr;                // (_, facility, instance, result): a delivery's connection points (0xB32C20)
     void* facility_record = nullptr;             // (_, facility): the save's record of it; reads only facility+0x28 (0xB33190)
+    // Its stars (docs/re/join-leave.md). The household manager's global is read by facility_level_up.
+    void* facility_points = nullptr;             // (_, {i32 points, facility* +8, i16 why +0x10}*): adds to the record's +8 (0x1E14C20)
+    void* facility_level_up = nullptr;           // (_, facility): the level its points give, with the notice (0xB34500)
+    void* facility_raise = nullptr;              // u8 (manager, facility, u8 results): the same as the results screen does it (0xB34710)
+    void* facility_manager_global = nullptr;     // -> the manager: map +0x38 terminal -> facility (0x623E4D8)
     void* likes_manager_global = nullptr;        // -> the likes received: +0x20 in the game, +0x28 online, +0x30/+0x38 only what was added (0x619D628)
     void* set_record_likes = nullptr;            // void (?, u32 record id, u32 likes): what a building's record has from others (0x1E05920)
     void* add_likes = nullptr;                   // (u64 likes[5]): a delivery's likes per category (0xC648D0)
@@ -440,6 +465,7 @@ struct Addresses {
     void* damage_info_init = nullptr;            // DSDamageInfo default constructor (0xBAC880)
     void* mule_suspend_vtable = nullptr;        // MsgDSAISuspend
     void* mule_active_vtable = nullptr;         // MsgDSAIActive
+    void* gesture_start = nullptr;               // DSNpcGestureComponent: starts an NPC's move: void (comp*, set*, gesture*) (0x18940D0)
     void* npc_defeat = nullptr;                  // DSNpcDamageComponent vfunc +0x308: void (comp*, DSDamageInfo*) (0x18A1640)
     void* gazer_manager = nullptr;               // the global holding the pool of gazers (0x619CCE0): +0x20 count, +0x28 live records
     void* catcher_manager = nullptr;             // the same for catchers (0x619CCA8): +0x88 count, +0x90 live records
@@ -493,6 +519,8 @@ void* FindComponentKindOf(void* entity, const char* decorated);
 int TakeNewNpcs(void** out, int max);
 // Game thread: the loaded entity with this id, or null.
 void* EntityFromId(std::uint64_t id);
+// Game thread: the first entity in the world of this class (RTTI name, derived classes too), or null. Looks at all of them.
+void* FindEntityOfClass(const char* decorated);
 // Game thread: `entity` stays visible whatever the game asks, one per slot (0, 1). Null lets go: it is then as the game last asked.
 void KeepVisible(int slot, void* entity);
 
@@ -739,7 +767,7 @@ void LogResourceRef(const void* entity);
 bool SetEntityHidden(void* entity, bool hidden);
 bool EntityHiddenOverride(const void* entity);
 bool FirstPersonView(const void* player);  // your view looks out of the player's own eyes or a scope: the game leaves out their head or all of them
-// Entity vtable +0x80 (0x134570), as DisableEntityCollisionEvent calls it; the state is flag bit 14 of +0x98.
+// Entity vtable +0x80 (0x135340), as DisableEntityCollisionEvent calls it; the state is flag bit 14 of +0x98.
 bool SetEntityCollision(void* entity, bool on);
 bool EntityCollision(const void* entity);
 // A player entity's equipment entity (EDSPlayerEquipmentEntityIndex: 0 backpack, 2 BB pod, 3 BB, 4 canteen, 11 cap,

@@ -21,6 +21,7 @@
 // The save view is in: the host's save writes a record the guest holds as a ground piece; the guest's save leaves
 // out the mirrors it made (unless it carries them), so the guest's game saves as usual (session.cpp).
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "mod/game.hpp"
@@ -44,6 +45,13 @@ void NoteGuestPose(int slot, const net::Pose& pose);
 // Whether the save view hook is in: then a guest's saves keep its world as its own (mirrors left out) and the guest
 // may save during a session. Without it, the guest's saves are blocked in floor mode.
 bool GuestSavesSafe();
+// Game thread. Which order pieces you hold for which host is kept in a file, for your own world. False while you visit the host's
+// (visit.cpp): what happens there is not written into it.
+void OwnReceipts(bool own);
+// Guest, game thread, on arrival in the host's world (visit.cpp): this game is the host's Sam there, with copies of what the host
+// carries. Its parcels and materials go: an order's out of sight, for the order still needs its own, the rest deleted. Weapons, tools,
+// clothes and the backpack stay, or a guest would stand there with nothing. True once done, else call it again next frame.
+bool LeaveCopies(void* player, unsigned long long now_ms);
 // Forgets every floor map without touching the game (a new connection does this by itself).
 void Reset();
 // Who put a loose piece down last, by this world's record id (B+0x18): 0 the host, 1..3 a guest (net::GroundOwner);
@@ -98,6 +106,11 @@ bool StowHeld(std::uint64_t host_id, int slot, void* node, std::uint8_t slot_typ
 // Host: your order piece `host_id` in a post is guest `slot`'s now: hidden, then on its body, as one taken from the floor.
 bool HoldFromPost(std::uint64_t host_id, int slot);
 bool IsHost();
+// Host, game thread: a guest carries cargo of your orders on its body now.
+bool GuestsCarry();
+// Host, game thread, right before your own hand-in: its pieces (record id, order). A guest's lost cargo among them is noted
+// as that guest's (score.hpp).
+void OwnHandIn(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& pieces);
 // Guest: your copy `local_id` in a MULE post follows the post from now on, not the floor.
 void ForgetStored(std::uint64_t local_id);
 // Guest: you took host order piece `host_id` out of a post; `local_id` is your copy of it.
