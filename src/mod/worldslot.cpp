@@ -1,8 +1,11 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the game functions for a save kept in memory and their order (native/mod/transfer.cpp). Details: THIRD-PARTY-NOTICES.txt.
 #include "mod/worldslot.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -42,6 +45,7 @@ ExistsFn g_exists = nullptr;
 bool g_works = false;
 
 bool g_ours = false;       // the save being started is a copy for a guest
+std::atomic<bool> g_copying{false};
 bool g_keep = false;       // KeepInMemory
 bool g_refuse = false;     // RefuseMemory
 std::shared_ptr<const Save> g_wanted, g_pour;  // Load's, until its load begins; then until the game takes it
@@ -215,22 +219,24 @@ bool StartCopy() {
     g_copy = {};
     if (!Holds(&g_copy.before)) return false;
     game::ReadMemory(c + kLastSave, g_copy.last, 2);
-    g_ours = true;
+    g_ours = g_copying = true;
     const bool called = CallCopy(sgs);
     g_ours = false;
-    if (!called || !Rd<std::uint32_t>(sgs, kCount)) return g_copy = {}, false;
+    if (!called || !Rd<std::uint32_t>(sgs, kCount)) return g_copy = {}, g_copying = false, false;
     const std::uint8_t none = 0;
     game::WriteMemory(sgs + kResult, &none, 1);
     g_copy.on = true, g_copy.since = GetTickCount64();
     return true;
 }
 
+bool Copying() { return g_copying.load(); }
+
 int PollCopy(Save* out) {
     if (!g_copy.on) return -1;
     if (Busy() && !g_copy.spoiled) {
         if (GetTickCount64() - g_copy.since < 30000) return 0;
         LOG("[visit] the copy of this world does not finish");
-        return g_copy = {}, -1;
+        return g_copy = {}, g_copying = false, -1;
     }
     const auto result = Rd<std::uint8_t>(Sgs(), kResult);
     int done = -1;
@@ -248,7 +254,7 @@ int PollCopy(Save* out) {
         game::WriteMemory(Buffer(), g_copy.before.data(), g_copy.before.size());
         if (char* c = Coordinator()) game::WriteMemory(c + kLastSave, g_copy.last, 2);
     }
-    g_copy = {};
+    g_copy = {}, g_copying = false;
     return done;
 }
 

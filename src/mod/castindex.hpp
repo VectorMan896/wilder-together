@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the names and files of 18 characters (players_bodies.cpp). Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -112,18 +114,23 @@ constexpr std::array<std::string_view, 2> CastFiles(std::string_view key) {
 }
 
 // What the Settings tab offers (the owner, 2026-12-25): each character once, then its looks. Named from the owner's own notes
-// on each model. Left out, still in the Debug tab: broken bodies (Fragile's porter suits and Rainy's raincoat: bent legs;
-// Fragile's gray top: a hole at the neck), Dollman (gear, not a person) and the samurai (too big), the same look twice, parts,
-// and people without a name. The looks of one character stand together; an empty key is yourself.
+// on each model. Left out, still in the Debug tab: Fragile's gray top (a hole at the neck), Dollman (gear, not a person), the
+// samurai (too big), the ghost mech (no head), the same look twice, parts, and people nobody has looked at. "Others": people with one look.
+// Fragile's porter suits and Rainy's hooded look since 2026-12-28: their legs are straight now. The looks of one character stand together; an empty key is yourself.
 struct Look {
     std::string_view key, who, look;
 };
 inline constexpr Look kLooks[] = {
     {"", "Sam", "Yourself"},
     {"48A477531D314300A14DD6422D7B0916", "Sam", "DHV clothes"},
+    {"F7F1AA61430C4C5995B4B47654F9846F", "Sam", "Casual clothes"},
+    {"F0F5EE0923D64152AA581084DA6B2DC0", "Sam", "Long coat"},
+    {"C00826D75BE1479C8C1A0B9D03695F15", "Sam", "At home"},
+    {"0337E4B2018948BD90DBD40B2BEF4619", "Sam", "Bridges uniform"},
     {"4327A3D692E545208FAB95DDD3CB54DD", "Fragile", "Coat and hat"},
     {"023D096EF3E347FDA46E5E1B97976235", "Fragile", "Yellow jacket"},
     {"A249EC328EE447188E7C6034568D1997", "Fragile", "Hurt"},
+    {"0CD8A21390A2477AADF9A33BABF5790E", "Fragile", "Porter suit"},
     {"9CB6593854824D7C91375F86CDD18FF3", "Tomorrow", "Gray top, white shorts"},
     {"0D1B229206FF4445A6EB695B8BA8045C", "Tomorrow", "Yellow jacket, white skirt"},
     {"EB190EF586E54DB8BCC6DCE7EAF517CC", "Tomorrow", "Yellow jacket, hood up"},
@@ -134,20 +141,32 @@ inline constexpr Look kLooks[] = {
     {"274AECAE4C6E487E96F3F1A4275DA35B", "Tomorrow", "Porter suit (spoiler)"},
     {"4300EE03119F469EB6ADE646D2F4AF34", "Rainy", "Yellow clothes"},
     {"085C24049A354D2A8EE30E351D7BD269", "Rainy", "Yellow jacket"},
+    {"1C98B3CD14514615B77D70DF8058CCA9", "Rainy", "Hooded"},
     {"4EE1C9B80E374DB99D3E08E0508643A9", "Deadman", "Lab coat"},
     {"43CE3DD9F69743CA803636BFC6773962", "Deadman", "Black suit"},
+    {"BD2F1C37E38C4108A8DC8C16424DDFED", "Die-Hardman", "Usual clothes"},
     {"20DC218FC35B45DFA4FFD6252B173E12", "Die-Hardman", "Yellow jacket"},
     {"FBD60D3F8B72445484FA95A3F731D7DE", "Heartman", "Usual clothes"},
     {"7F4012480A1740418492F9DD3F6B8846", "Heartman", "Yellow jacket"},
     {"720D3E6A66374323ABEAD20D720CEF8C", "Higgs", "Hooded and masked"},
+    {"A69BA39007CB4537B4FD27E73FF7A228", "Higgs", "Armor"},
     {"48D608879F514905828E6F7C9ED6A9E1", "Lucy", "Coat"},
     {"9C953BC527564A7E9B73862753DC3C7C", "Lucy", "Pregnant"},
+    {"931DA66DD1D14DC5A1DF39EEC5FDC980", "Lucy", "Usual clothes"},
     {"8C005513693C4296BC8F410158025EC6", "Lockne", "Usual clothes"},
     {"AC9EEFE673F24778AE6644D32BC9CA8A", "M\xC3\xA5lingen", "Usual clothes"},
     {"46A82508E4A24D5BAF58CF95A93AD4EC", "Neil Vana", "Usual clothes"},
     {"7F6F4A780BEB4BF3B0A5B98C073575AF", "Neil Vana", "Suit"},
     {"B9F51E5498534FEBB7AF37EE04BC2CEF", "Tarman", "Usual clothes"},
     {"C48C0D1DCD82440A8A00F5429569032A", "Tarman", "Yellow jacket"},
+    {"7F969FF04A024272A8BD64B98C97703F", "Amelie", "Usual clothes"},
+    {"619A36B2C81D475D903C370B0C4599C2", "Others", "Porter"},
+    {"A03CBD986DFB43189F18DE4CBD9F946F", "Others", "Pizza Chef"},
+    {"B732779298574D209AA7B76650A9D60C", "Others", "The Adventurer"},
+    {"3965F4355C71447488CC5FC98CC9FBEE", "Others", "The Doctor"},
+    {"4AA565F4F480462E9EE6BCD0655EEDDB", "Others", "Charlie"},
+    {"9BA92D4A0E2D4E3EA93F91AC72020E21", "Others", "Bandit"},
+    {"072FAB1377864DA2B67F2EAAD399EE85", "Others", "Bridges guard"},
 };
 // Sam's own things that stay on a character you wear, one bit each (docs/re/worn-looks.md).
 enum Piece : std::uint8_t { kGlasses = 1, kHat = 2, kGloves = 4, kExoskeleton = 8, kBoots = 16, kHood = 32 };
@@ -161,6 +180,13 @@ inline constexpr std::uint32_t kPicked = 128;
 constexpr std::uint32_t SavedPieces(std::uint8_t switched) { return (kKept ^ switched) | kPicked; }
 constexpr std::uint8_t SwitchedPieces(std::uint32_t saved) {
     return saved & kPicked ? static_cast<std::uint8_t>((saved ^ kKept) & (kKept | kBoots)) : std::uint8_t{0};
+}
+
+// What of it stays on this character: not the rain hood on Rainy, she needs none (the owner, 2026-12-27).
+constexpr std::uint32_t KeptOn(std::string_view key, std::uint32_t pieces) {
+    const bool rainy = key == "4300EE03119F469EB6ADE646D2F4AF34" || key == "085C24049A354D2A8EE30E351D7BD269" ||
+                       key == "1C98B3CD14514615B77D70DF8058CCA9";
+    return rainy ? pieces & ~std::uint32_t{kHood} : pieces;
 }
 
 // Which piece of a character is its hair, off under a hat or a raised hood: its number on the slider "Hide one piece", found by
@@ -178,6 +204,7 @@ constexpr int HairPiece(std::string_view key) {
         {"E58CE8C287C1439689D0A59EC725CA24", 1},   // dress, dirty
         {"3B888E9E18AB44A8965062C37D148865", 3},   // dress, tar stains
         {"274AECAE4C6E487E96F3F1A4275DA35B", 1},   // porter suit
+        {"0CD8A21390A2477AADF9A33BABF5790E", 4},   // Fragile, porter suit (2026-12-28)
     };
     for (const auto& [look, piece] : kHair)
         if (look == key) return piece;

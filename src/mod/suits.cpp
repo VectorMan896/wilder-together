@@ -2,10 +2,12 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
 
+#include "mod/castload.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 
@@ -15,7 +17,7 @@ namespace {
 // EDSPlayerModelType (docs/reverse-engineering.md, "The partner's suit and costume"); 9 = none.
 const char* const kNames[] = {"Suit", "Porter", "Private room", "Skeleton only", "Apathetic", "Naked", "Jacket",
                               "Naked top", "Dead-body bag"};
-constexpr int kNone = 9;
+constexpr int kNone = 9, kSuit = 0, kPorter = 1;
 
 std::mutex g_lock;  // everything below
 std::vector<Suit> g_available;
@@ -37,6 +39,31 @@ bool WriteByte(void* at, std::uint8_t v) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// The first suit of the game (Porter) has a hood of its own that stands off a worn character's shoulders like wings; the next one's
+// hangs right. So with a character on you wear that one under it, and get yours back with Sam (the owner, 2026-12-27).
+// The suit to ask for now, or -1.
+int SuitForCharacter(void* local_entity, int current, ULONGLONG now) {
+    static void* s_player = nullptr;
+    static bool s_swapped = false;
+    static int s_asked = 0;
+    static ULONGLONG s_ms = 0;
+    if (local_entity != s_player) s_player = local_entity, s_swapped = false, s_asked = 0;  // another world: its own suit
+    const game::GameState gs = game::ReadGameState();
+    if (!gs.known || gs.cutscene || gs.loading || game::PrivateRoom(gs) || now - s_ms < 5000) return -1;
+    std::array<std::uint8_t, 16> key;
+    std::uint8_t pieces = 0;
+    const bool worn = castload::WornCharacter(&key, &pieces);
+    if (worn && current == kPorter && s_asked < 5) {  // a game that wants it back keeps it
+        s_ms = now, s_swapped = true, ++s_asked;
+        return kSuit;
+    }
+    if (!worn && s_swapped) {
+        s_ms = now, s_swapped = false;
+        return current == kSuit ? kPorter : -1;
+    }
+    return -1;
 }
 
 }  // namespace
@@ -93,6 +120,7 @@ void Tick(void* local_entity) {
         std::lock_guard<std::mutex> l(g_lock);
         g_available = std::move(list);
         g_current = current < kNone ? current : -1;
+        if (request < 0) request = SuitForCharacter(local_entity, current, now);
     }
     if (request < 0 || request >= kNone) return;
     const int forced = Rd<std::uint8_t>(sc, 0x6E);

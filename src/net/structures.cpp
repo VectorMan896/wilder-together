@@ -51,6 +51,11 @@ bool Valid(Structure* s) {
     for (const RopePoint& p : s->points)
         for (int i = 0; i < 3; ++i)
             if (!(std::fabs(p.pos[i] - s->pos[i]) < 300.0)) return false;
+    if (s->rest) {
+        if (s->points.empty() || s->rest->end.type > 7 || s->rest->extra.type > kRopeJoint) return false;
+        for (int i = 0; i < 3; ++i)
+            if (!(std::fabs(s->rest->end.pos[i] - s->pos[i]) < 300.0) || !(std::fabs(s->rest->extra.pos[i]) < 1e5f)) return false;
+    }
     if (s->kind == kRope) {
         float length;
         std::memcpy(&length, s->state.data(), 4);
@@ -112,13 +117,20 @@ bool RopeMoved(const std::vector<RopePoint>& a, const std::vector<RopePoint>& b,
     return false;
 }
 
+std::vector<RopePoint> RopePath(const Structure& s) {
+    std::vector<RopePoint> path = s.points;
+    if (s.rest) path.push_back(s.rest->end);
+    return path;
+}
+
 bool Settled(const Structure& s) {
     return s.kind == kLadder ? s.state[3] != 0 : s.kind != kRope || !s.points.empty();
 }
 
 bool NeedsRemake(const Structure& known, const Structure& now) {
     if (known.kind != now.kind || !Settled(now)) return false;
-    return !Settled(known) || RopeMoved(known.points, now.points, 0.5f);
+    if (!Settled(known) || RopeMoved(known.points, now.points, 0.5f)) return true;
+    return now.rest && RopeMoved(RopePath(known), RopePath(now), 0.5f);
 }
 
 bool Outdated(const Structure& here, const Structure& owners) {
@@ -136,9 +148,26 @@ bool WearChanged(float known, float now, bool hosting) {
 }
 
 namespace {
-std::uint8_t PointsSum(const Structure& s) {
+constexpr std::uint8_t kHasRest = 2;  // in the points' flag, on the wire and in the file; the game's own is 0 or 1
+// The points as they are sent and kept: with the rest as two more.
+std::vector<RopePoint> SentPoints(const Structure& s) {
+    std::vector<RopePoint> all = s.points;
+    if (s.rest) all.push_back(s.rest->end), all.push_back(s.rest->extra);
+    return all;
+}
+std::uint8_t SentFlag(const Structure& s) { return static_cast<std::uint8_t>((s.points_flag ? 1 : 0) | (s.rest ? kHasRest : 0)); }
+// `s->points` and the flag as they came in. False: a rest without its two.
+bool TakeRest(Structure* s, std::uint8_t flag) {
+    s->points_flag = flag & 1;
+    if (!(flag & kHasRest)) return true;
+    if (s->points.size() < 2) return false;
+    s->rest = RopeRest{s->points[s->points.size() - 2], s->points.back()};
+    s->points.resize(s->points.size() - 2);
+    return true;
+}
+std::uint8_t PointsSum(const std::vector<RopePoint>& points) {
     unsigned h = 17;
-    for (const RopePoint& p : s.points) {
+    for (const RopePoint& p : points) {
         std::uint8_t b[12];
         std::memcpy(b, p.pos, 12);
         for (std::uint8_t v : b) h = h * 31 + v;
@@ -148,6 +177,7 @@ std::uint8_t PointsSum(const Structure& s) {
 }
 constexpr std::size_t kPerEvent = 4, kInfoName = 33;  // 4 points an event (protocol 44; 5 before)
 static_assert(kNameMax <= kInfoName);
+static_assert((kRopePoints + 2 + kPerEvent - 1) / kPerEvent + 2 <= kEventsMax);  // else the host's list leaves it out
 }  // namespace
 
 bool Any(const Materials& m) {
@@ -284,14 +314,15 @@ int SavedLevel(int level, int base, const Materials& in, const Materials& brough
 std::vector<WorldEvent> ToEvents(const Structure& s) {
     std::vector<WorldEvent> out{ToEvent(s, false)};
     WorldEvent& head = out[0];
-    head.guid[2] = PointsSum(s), head.guid[3] = s.points_flag, head.guid[9] = static_cast<std::uint8_t>(s.points.size());
-    for (std::size_t at = 0; at < s.points.size(); at += kPerEvent) {
+    const std::vector<RopePoint> points = SentPoints(s);
+    head.guid[2] = PointsSum(points), head.guid[3] = SentFlag(s), head.guid[9] = static_cast<std::uint8_t>(s.points.size());
+    for (std::size_t at = 0; at < points.size(); at += kPerEvent) {
         WorldEvent e = out[0];
         e.flag = 2, e.guid[8] = static_cast<std::uint8_t>(at / kPerEvent + 1);
         float f[15] = {};
-        for (std::size_t i = 0; i < kPerEvent && at + i < s.points.size(); ++i) {
-            std::memcpy(f + i * 3, s.points[at + i].pos, 12);
-            const std::uint16_t type = s.points[at + i].type;  // low byte, then 4 bits in guid[10] (0, 1) or guid[15] (2, 3)
+        for (std::size_t i = 0; i < kPerEvent && at + i < points.size(); ++i) {
+            std::memcpy(f + i * 3, points[at + i].pos, 12);
+            const std::uint16_t type = points[at + i].type;  // low byte, then 4 bits in guid[10] (0, 1) or guid[15] (2, 3)
             e.guid[11 + i] = static_cast<std::uint8_t>(type);
             e.guid[i < 2 ? 10 : 15] |= static_cast<std::uint8_t>((type >> 8 & 15) << (i % 2 * 4));
         }
@@ -324,10 +355,10 @@ std::vector<WorldEvent> ToEvents(const Structure& s) {
 
 std::optional<Structure> StructureInbox::Add(const WorldEvent& e, bool* removed, bool* bad) {
     *removed = *bad = false;
-    const std::size_t total = e.guid[9], events = (total + kPerEvent - 1) / kPerEvent;
+    const std::size_t count = e.guid[9], total = count + (e.guid[3] & kHasRest ? 2 : 0), events = (total + kPerEvent - 1) / kPerEvent;
     std::optional<Structure> head;
     if (e.kind == EventKind::structure && e.flag == 2) {
-        if (total > kRopePoints || !e.guid[8] || e.guid[8] > events) return *bad = true, std::nullopt;
+        if (count > kRopePoints || !e.guid[8] || e.guid[8] > events) return *bad = true, std::nullopt;
     } else if (e.kind == EventKind::structure && e.flag == 3) {
         if (e.guid[8] || e.guid[11] > kNameMax) return *bad = true, std::nullopt;
     } else if (e.kind == EventKind::structure && e.flag == 4) {
@@ -336,7 +367,7 @@ std::optional<Structure> StructureInbox::Add(const WorldEvent& e, bool* removed,
         Structure s;
         if (!FromEvent(e, &s, removed)) return *bad = true, std::nullopt;
         if (*removed) return s;
-        if (total > kRopePoints) return *bad = true, std::nullopt;
+        if (count > kRopePoints) return *bad = true, std::nullopt;
         head = s;
     }
     auto it = std::find_if(parts_.begin(), parts_.end(), [&](const Part& p) {
@@ -366,7 +397,10 @@ std::optional<Structure> StructureInbox::Add(const WorldEvent& e, bool* removed,
             s.points.push_back(q);
         }
     }
-    s.points_flag = e.guid[3];
+    if (!TakeRest(&s, e.guid[3])) {
+        parts_.erase(it);
+        return *bad = true, std::nullopt;
+    }
     const WorldEvent& info = *it->info;
     s.wear = info.rot[0];
     std::memcpy(&s.area, info.guid.data() + 12, 2);
@@ -425,8 +459,8 @@ std::string StructureLine(const Structure& s, const std::string& owner) {
     for (std::uint8_t v : s.state) std::snprintf(b, sizeof(b), "%02X", v), line += b;
     if (s.area != kAreaUnknown) line += '@' + std::to_string(s.area);
     if (!s.points.empty()) {
-        line += ':' + std::to_string(s.points_flag);
-        for (const RopePoint& p : s.points)
+        line += ':' + std::to_string(SentFlag(s));
+        for (const RopePoint& p : SentPoints(s))
             std::snprintf(b, sizeof(b), ";%.9g,%.9g,%.9g,%u", p.pos[0], p.pos[1], p.pos[2], p.type), line += b;
     }
     line += ' ';
@@ -448,7 +482,7 @@ bool ParseStructureLine(const std::string& line, Structure* out, std::string* ow
         hex.resize(colon);
         std::string one;
         std::getline(points, one, ';');
-        s.points_flag = static_cast<std::uint8_t>(std::atoi(one.c_str()));
+        const auto flag = static_cast<std::uint8_t>(std::atoi(one.c_str()));
         while (std::getline(points, one, ';')) {
             RopePoint p;
             unsigned type = 0;
@@ -456,6 +490,7 @@ bool ParseStructureLine(const std::string& line, Structure* out, std::string* ow
             p.type = static_cast<std::uint16_t>(type);
             s.points.push_back(p);
         }
+        if (!TakeRest(&s, flag)) return false;
     }
     if (const std::size_t at = hex.find('@'); at != std::string::npos) {
         s.area = static_cast<std::uint16_t>(std::atoi(hex.c_str() + at + 1));

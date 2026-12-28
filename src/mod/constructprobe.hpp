@@ -23,7 +23,7 @@ void Apply(int player, const net::WorldEvent& e, bool add);
 // What is paid into one of the game's own postboxes or safehouses: a guest's payment, or the host's total.
 void ApplyStation(int player, const net::WorldEvent& e);
 // Guest: another host's list begins: what stands in your world is your own until that list has it.
-void NewHost();
+void NewHost(bool world_goes = false);  // world_goes: another world is loaded, nothing is left to take down in this one
 
 // The Post Boxes and safehouses players built that stand in this world, for their cargo (posts.cpp). Any thread.
 struct BuiltBox {

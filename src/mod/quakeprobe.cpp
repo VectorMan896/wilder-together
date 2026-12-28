@@ -51,7 +51,9 @@ void __fastcall QuakeDetour(const void* guid, bool flag) {
     g_quake(guid, flag);
 }
 thread_local bool t_applying = false;  // starting the host's quake here
+thread_local bool t_guests = false;    // on the host: starting a guest's quake
 RepeatFilter g_recent;  // the host's: game thread
+MainShock g_main;       // the same
 
 bool Connected() { return session::Active() && session::PartnerConnected() && session::MyPlayer() >= 0; }
 
@@ -76,6 +78,7 @@ void __fastcall PlayDetour(void* self, const void* guid, bool flag) {
                 static_cast<unsigned long long>(kQuakeRepeatMs / 1000));
             return;
         }
+        g_main.Played(e.guid, e.flag, t_guests, GetTickCount64());
         session::QueueEvent(e);
         LOG("[quake] sent to the guests");
     }
@@ -87,7 +90,22 @@ void __fastcall FarDetour(const void* guid) {
     g_far(guid);
 }
 
+void Start(const void* guid, bool flag) {
+    __try {
+        reinterpret_cast<QuakeFn>(g_quake ? reinterpret_cast<void*>(g_quake) : game::Get().quake_start)(guid, flag);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG("[quake] a fault starting a quake");
+    }
+}
+
 }  // namespace
+
+void Tick(std::uint64_t now) {
+    const auto state = game::ReadGameState();
+    if (state.loading || state.cutscene || !g_main.Due(now) || !Connected() || session::MyPlayer() != 0) return;
+    LOG("[quake] no main shock 15 s after a guest's warning: played now");
+    Start(g_main.guid.data(), false);
+}
 
 void Apply(int player, const net::WorldEvent& e) {
     if (e.kind != net::EventKind::quake) return;
@@ -105,13 +123,9 @@ void Apply(int player, const net::WorldEvent& e) {
     }
     if (host) LOG("[quake] guest %d's quake: played here and sent to everyone, unless a repeat", player);
     // On the host it goes through PlayDetour as the host's own (the repeat check, then sent to all, the guest too).
-    t_applying = !host;
-    __try {
-        reinterpret_cast<QuakeFn>(start)(e.guid.data(), e.flag != 0);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        LOG("[quake] a fault starting %s quake", whose);
-    }
-    t_applying = false;
+    t_applying = !host, t_guests = host;
+    Start(e.guid.data(), e.flag != 0);
+    t_applying = t_guests = false;
     Note(host ? "a guest's quake started here" : "the host's quake played here", e.guid.data(), e.flag);
 }
 

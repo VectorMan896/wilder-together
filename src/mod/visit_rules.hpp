@@ -37,7 +37,7 @@ struct Visit {
     std::uint64_t since = 0, unlinked = 0, quiet = 0, asked = 0;
     std::uint32_t loaded = 0;  // the world that stands here, 0: the player's own
     bool held = false;
-    bool left = false;         // by the player's own choice: not asked again until they choose anew
+    bool left = false;         // it could not be loaded: not asked again until they join anew
     bool gone = false;         // leaving: the visited world was seen to go
     int tries = 0;
 
@@ -47,8 +47,9 @@ struct Visit {
         else if (!unlinked) unlinked = s.now;
         const bool over = !s.want || (unlinked && s.now - unlinked >= kLinkMs);
         if (held && state != State::leaving) {
-            // Their own save, or the title from the game's menu. The title says nothing while the host's world loads.
-            if (s.file || (s.title && state != State::loading)) return left = s.want, Leave(s, true);
+            // Their own save, or the title from the game's menu. The title says nothing while the host's world loads. Still joined, they
+            // come back from there: two joined games in two worlds share nothing right (2026-12-28 18:46). Home is by leaving the session.
+            if (s.file || (s.title && state != State::loading)) return Leave(s, true);
             if (over && state != State::loading) return Leave(s, false);
             if (state == State::here && ((s.linked && s.host && s.host != loaded) || s.again)) return Go(State::asking, s), Action::ask;
         }

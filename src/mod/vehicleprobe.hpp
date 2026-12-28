@@ -24,6 +24,13 @@ void Install();
 // Any thread: a partner's vehicle event (the newest per player is kept).
 void Apply(int player, const net::WorldEvent& e);
 
+// Game thread, after Tick: the vehicle nearest to `pos` that somebody drives here, you or another player. Null: none within 30 m.
+void* DrivenNear(const double* pos);
+
+// Dev edition, alone, any thread: a copy of your truck waits where your last ride began, and drives it again once you sit in it, as
+// if a partner drove. Pressed again: the driver gets out, and an empty copy goes.
+void RequestRideAgain();
+
 // Game thread, each frame (the player entity, or null).
 void Tick(void* local_entity, unsigned long long now_ms);
 

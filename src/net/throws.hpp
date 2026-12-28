@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the throw message's fields (throw_rules.hpp). Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 // Throws (docs/link-protocol.md type 41; public issue 30): a grenade or rocket a player launched, and later where it
 // ended, so the other games make the same one with that player's copy as its thrower (mod/throws.cpp,

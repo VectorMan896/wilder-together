@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: players on the map as icons and their routes (native/mod/features/map.cpp). Details: THIRD-PARTY-NOTICES.txt.
 // Adapted from Stranded Together 2 v0.3.0 (native/mod/features/map.cpp), Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0: see
 // THIRD-PARTY-NOTICES.txt. From there: icons without a marker behind them, where the picture and the title of one are answered, and the
 // free line slots for routes. Changed 2026-12-27: our session, marker message, address search and log; one continent only.

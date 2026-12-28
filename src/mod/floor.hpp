@@ -89,6 +89,8 @@ bool MovePiece(void* b, PieceMove how, const game::WorldTransform* t, void* node
 // Host: a host piece a guest holds (key: the low 32 bits of its id) is in that guest's body's slot now (real cargo on
 // the body, stage 1): the body shows no display copy of it. The slot's type, or -1 when it is not there. Game thread.
 int HostPieceSlot(std::uint32_t key);
+// The piece's record while it is there, or null. Game thread.
+void* HostPieceOnBody(std::uint32_t key);
 // Host: record `record_id` is a host piece the floor keeps (a guest holds it, or it waits hidden for an order): never
 // deleted by a body's removal (baggage.cpp DeleteBodyDrops). Game thread.
 bool HostTracks(std::uint64_t record_id);

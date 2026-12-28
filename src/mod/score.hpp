@@ -31,7 +31,7 @@ bool NoteLikes(const std::uint64_t (&likes)[5]);
 // Game thread: the facilities' points and stars, for the comparison with the host's world (worldcheck.cpp). Correct: the host's points here,
 // and the game raises the stars from them. Never fewer stars. False: not now, or not in this world.
 std::vector<net::TableRow> Facilities();
-void CheckLevels();  // soon: raise every facility whose points already give a higher level (after an area was connected here)
+void CheckLevels(std::uint64_t in_ms = 5000);  // soon: raise every facility whose points already give a higher level (after an area was connected here)
 bool Correct(const net::TableDiff& d, std::uint64_t now);
 
 // Game thread, in a loaded world.

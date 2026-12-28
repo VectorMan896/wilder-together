@@ -353,4 +353,36 @@ void SetBackpackLight(void* body, const float colour[4]) {
 
 void ForgetBackpack() { St() = Applied{}; }
 
+void LogBackpackPlace(void* player, unsigned long long now) {
+    static unsigned long long s_ms = 0;
+    static int s_logs = 0;
+    static void* s_parent = nullptr;
+    static void* s_mover_vt = nullptr;
+    static double s_pos[3] = {};
+    static bool s_known = false;
+    if (!player || now - s_ms < 250 || s_logs >= 300) return;
+    s_ms = now;
+    void* entity = nullptr;
+    if (!Component(player, &entity)) return;
+    void* parent = Read<void*>(entity, 0x80);
+    void* mover = Read<void*>(entity, 0xC0);
+    void* mover_vt = Read<void*>(mover, 0);
+    WorldTransform t{};
+    if (!GetWorldTransform(entity, &t)) return;
+    const bool on = parent == player;
+    const double moved = std::hypot(t.pos[0] - s_pos[0], t.pos[1] - s_pos[1], t.pos[2] - s_pos[2]);
+    if (s_known && parent == s_parent && mover_vt == s_mover_vt && (on || moved < 0.5)) return;
+    s_known = true, s_parent = parent, s_mover_vt = mover_vt;
+    std::memcpy(s_pos, t.pos, sizeof(s_pos));
+    WorldTransform me{};
+    const bool have_me = GetWorldTransform(player, &me);
+    ++s_logs;
+    if (on)
+        LOG("[backpack] yours: on your back (mover %s)", mover ? ClassName(mover) : "-");
+    else
+        LOG("[backpack] yours: off: at %.2f %.2f %.2f, %.2f m from you, parent %s (mover %s)", t.pos[0], t.pos[1], t.pos[2],
+            have_me ? std::hypot(t.pos[0] - me.pos[0], t.pos[1] - me.pos[1], t.pos[2] - me.pos[2]) : -1.0,
+            parent ? ClassName(parent) : "none", mover ? ClassName(mover) : "-");
+}
+
 }  // namespace ds2coop::game

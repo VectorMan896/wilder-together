@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: a BT's kept name and its deadly hit (KillBt, SpawnGuid), boss areas by name (AreaTick, StartArea), the suspend check (BossProbeTick). Details: THIRD-PARTY-NOTICES.txt.
 #include "mod/enemies.hpp"
 #include "mod/enemy_rules.hpp"
 #include "mod/perks.hpp"

@@ -12,6 +12,7 @@
 #include "mod/score.hpp"
 #include "mod/session.hpp"
 #include "mod/visit.hpp"
+#include "mod/worldshare.hpp"
 #include "net/worldtable.hpp"
 
 namespace ds2coop::worldcheck {
@@ -20,7 +21,9 @@ namespace {
 using net::Table;
 
 constexpr const char* Name(Table t) { return t == Table::orders ? "orders" : "facilities"; }
-std::vector<net::TableRow> Here(Table t) { return t == Table::orders ? orderlog::Orders() : score::Facilities(); }
+std::vector<net::TableRow> Here(Table t) {
+    return t == Table::orders ? orderlog::Orders() : t == Table::facilities ? score::Facilities() : t == Table::corpus ? worldshare::Corpus() : worldshare::Tracks();
+}
 
 void Host(unsigned long long now) {
     static unsigned long long s_next = 0;
@@ -29,7 +32,7 @@ void Host(unsigned long long now) {
     s_next = now + net::kTableEveryMs;
     ++s_round;
     std::vector<std::vector<std::uint8_t>> out;
-    for (const Table t : {Table::orders, Table::facilities})
+    for (const Table t : {Table::orders, Table::facilities, Table::corpus, Table::tracks})
         for (auto& m : net::EncodeTable(t, session::World(), s_round, Here(t))) out.push_back(std::move(m));
     session::QueueTables(std::move(out));
 }
@@ -42,6 +45,7 @@ std::array<Side, 2> g_sides;
 bool g_told = false;  // the player was told that something stays different
 
 void Check(const net::WholeTable& host, unsigned long long now) {
+    if (host.kind == Table::corpus || host.kind == Table::tracks) return worldshare::Take(host, now);
     Side& side = g_sides[static_cast<int>(host.kind) - 1];
     const auto here = Here(host.kind);
     const auto differ = net::Compare(here, host.rows);
@@ -67,6 +71,7 @@ void Guest(unsigned long long now, bool settled) {
     session::TakeTables(&in);
     const std::uint32_t world = visit::Here() ? session::World() : 0;
     if (world != s_world) s_world = world, s_inbox = {}, g_sides = {}, g_told = false;
+    worldshare::Tick(world != 0, settled, now);
     if (!world) return;
     for (const auto& m : in) {
         std::optional<net::WholeTable> whole;

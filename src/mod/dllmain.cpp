@@ -13,6 +13,8 @@
 #include "mod/saves.hpp"
 #include "mod/config.hpp"
 #include "mod/edition.hpp"
+#include "mod/passenger.hpp"
+#include "mod/prompts.hpp"
 #include "mod/facts.hpp"
 #include "mod/floor.hpp"
 #include "mod/crashlog.hpp"
@@ -65,6 +67,7 @@
 #include "mod/skinprobe.hpp"
 #include "mod/vehicleprobe.hpp"
 #include "mod/voice.hpp"
+#include "mod/faces.hpp"
 #include "mod/orders.hpp"
 #include "mod/overlay.hpp"
 #include "mod/session.hpp"
@@ -203,6 +206,7 @@ DWORD WINAPI Init(LPVOID) {
     ds2coop::crashlog::Install(ModDir() + L"\\ds2coop-logs");
     const bool hooks_ready = ds2coop::hooks::Init();
     if (hooks_ready) ds2coop::notice::Install(cfg.block_online, cfg.welcome);  // before the 18 s scan: the first error comes during it
+    if (hooks_ready) ds2coop::gfxlog::WatchSwapchains();
     ds2coop::game::Resolve();
     if (hooks_ready) {
         ds2coop::saves::Install();  // before any session: a guest's saves must be protected
@@ -256,12 +260,14 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::gfxlog::Install(cfg.overlay_log);  // focus and mouse handling also run without the overlay
         ds2coop::party::Install();
         ds2coop::music::SetTogether(cfg.listen_together);
-        ds2coop::visit::SetOn(cfg.visit_host);
         ds2coop::abilities::Install(cfg.power_key);  // the worn character's power on a key
         ds2coop::likes::Install(cfg.like_key);  // the likes board and the key that gives one
         ds2coop::voice::Install();      // Sam says nothing while you wear another character
+        ds2coop::faces::Install();      // a worn character's face moves with Sam's
         ds2coop::skinprobe::Install();  // log what Sam's body has that a worn character lacks (log only)
         ds2coop::vehicleprobe::Install();
+        ds2coop::passenger::InstallSave();
+        ds2coop::passenger::Install(), ds2coop::prompts::Install();
         ds2coop::hooks::EnableAll();
     }
     if (!ds2coop::session::Start(cfg, dir)) LOG("[mod] co-op is off (role=off in ds2coop.ini)");

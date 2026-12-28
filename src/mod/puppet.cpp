@@ -34,6 +34,7 @@
 #include "mod/probe.hpp"
 #include "mod/saves.hpp"
 #include "mod/session.hpp"
+#include "mod/vehicleprobe.hpp"
 #include "mod/weapons.hpp"
 #include "net/interp.hpp"
 #include "net/pulses.hpp"
@@ -140,6 +141,7 @@ struct Body {
     bool room_parts_logged = false;         // the parts the room keeps shown, logged once per visit
     ULONGLONG parts_checked_ms = 0;
     double room[2] = {0, 0};  // MakeRoom
+    bool walk_through = false;  // it sits in a vehicle: not solid
     ULONGLONG room_ms = 0;
     bool room_logged = false;
     double drawn[3] = {0, 0, 0};  // where it was drawn, and on which frame (later slots keep away from it)
@@ -727,7 +729,7 @@ bool Make(Body& b, void* local_entity, const net::Pose* at_pose = nullptr) {
     b.made_order = ++g_made_counter;
     b.checkpoint = 0;
     b.moves = 0;
-    b.solid = false;
+    b.solid = b.walk_through = false;
     b.partner_anim = {};
     b.partner_anim_logged = false;
     b.partner_anim_mismatch = false;
@@ -1165,7 +1167,7 @@ void ForgetBody(Body& b) {
     b.room_hidden.clear();
     b.baggage.clear();
     ResetPlayback(b);
-    b.solid = false;
+    b.solid = b.walk_through = false;
     b.partner_anim = {};
     b.partner_anim_mismatch = false;
     if (!CountBodies()) g_trail.clear();
@@ -1600,7 +1602,7 @@ std::vector<MeshView> MeshViews(void* root, const std::vector<void*>& parts) {
 
 void SampleMeshes(void* me, const std::vector<void*>& parts, net::MeshSet& out) {
     out.clear();
-    if (game::FirstPersonView(me)) return;  // your own screen leaves your head or body out then: the others keep what they last had
+    if (game::FirstPersonView(me) != game::EyeView::none) return;  // your own screen leaves your head or body out then: the others keep what they last had
     for (auto& v : MeshViews(me, parts)) {
         if (!v.controllers) continue;
         bool any = false;
@@ -1646,7 +1648,7 @@ void ApplyPartnerMeshes(Body& b, const net::MeshSet& meshes, ULONGLONG now) {
 }
 
 void SyncMeshSwitches(Body& b, void* me, ULONGLONG now) {
-    if (!me || !game::Get().art_controller_visible || now - b.mesh_sync_ms < 200 || game::FirstPersonView(me)) return;
+    if (!me || !game::Get().art_controller_visible || now - b.mesh_sync_ms < 200 || game::FirstPersonView(me) != game::EyeView::none) return;
     b.mesh_sync_ms = now;
     std::vector<void*> mine{me}, theirs{b.body};
     CollectChildren(me, 0, mine);
@@ -1690,7 +1692,32 @@ void SyncMeshSwitches(Body& b, void* me, ULONGLONG now) {
     }
 }
 
+// The body of a player who sits in a vehicle is put on their chair: their own place comes later than the vehicle here has moved. It
+// is not solid then: it stood in the way of the camera, and beside you on the truck (the owner, 2026-12-28).
+bool SitBody(Body& b, const net::Pose& shown, void* local, game::WorldTransform* at) {
+    void* const vehicle = shown.flags & net::Pose::kSeated ? vehicleprobe::DrivenNear(shown.pos) : nullptr;
+    game::SeatBody(b.slot, vehicle, local, shown.seat);
+    if (vehicle) {
+        game::UpdateAfter(vehicle, b.body), game::UpdateAfter(local, b.body);
+        game::SeatPlace(b.slot, at);
+        b.room[0] = b.room[1] = 0;
+    }
+    if (vehicle && !b.walk_through) {
+        b.walk_through = game::SetEntityCollision(b.body, false);
+        LOG("[puppet] body %d sits on a vehicle at %.2f %.2f %.2f (right, forward, up), solid %d", b.slot, shown.seat.at[0], shown.seat.at[1], shown.seat.at[2],
+            game::EntityCollision(b.body));
+    } else if (!vehicle && b.walk_through) {
+        game::WorldTransform me{};
+        if (local && game::GetWorldTransform(local, &me) && std::hypot(at->pos[0] - me.pos[0], at->pos[1] - me.pos[1], at->pos[2] - me.pos[2]) < 1) return false;  // inside you: it would shove you
+        game::SetEntityCollision(b.body, true);
+        b.walk_through = false;
+        LOG("[puppet] body %d left the vehicle, solid %d", b.slot, game::EntityCollision(b.body));
+    }
+    return vehicle != nullptr;
+}
+
 void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pulses_in) {
+    game::SeatBody(b.slot, nullptr, nullptr, {});
     const ULONGLONG now = in.now;
     void* const local_entity = in.local;
     const bool follow = Follows(b);
@@ -1946,7 +1973,7 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
         game::StopMirror(b.body, true);
         game::ApplyFlashlight(b.body, false);
     }
-    if (!b.solid && local_entity) b.solid = game::MakeSolid(b.body, local_entity);
+    if (!b.solid && !b.walk_through && local_entity) b.solid = game::MakeSolid(b.body, local_entity);
     // Every frame: your pose (following), or the partner's played back between the received ones.
     net::Pose shown;
     std::uint32_t shown_seq = 0;
@@ -1965,7 +1992,8 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
         game::WorldTransform at{};
         for (int i = 0; i < 3; ++i) at.pos[i] = shown.pos[i];
         for (int i = 0; i < 9; ++i) at.rot[i] = shown.rot[i];
-        if (!following) MakeRoom(b, local_entity, in.host, now, &at);
+        const bool seated = !following && SitBody(b, shown, local_entity, &at);
+        if (!following && !seated) MakeRoom(b, local_entity, in.host, now, &at);
         LARGE_INTEGER t0, t1, t2;
         QueryPerformanceCounter(&t0);
         if (game::PlaceEntity(b.body, at)) {
@@ -1973,7 +2001,7 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
                 LOG("[puppet] moving body %d to %s", b.slot, following ? "your pose (following)" : "the partner's pose");
             for (int i = 0; i < 3; ++i) b.drawn[i] = at.pos[i];
             b.drawn_frame = g_frame;
-            game::TrackBodyMotion(b.slot, at.pos);
+            game::TrackBodyMotion(b.slot, seated ? nullptr : at.pos);
             QueryPerformanceCounter(&t1);
             if (anim) game::ApplyAnimVars(b.body, *anim);
             if (anim && !following) FirePulses(b, shown_seq, now);  // after the pose's own values (Pickup_Type, ...)

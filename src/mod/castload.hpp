@@ -73,5 +73,7 @@ bool WornCharacter(std::array<std::uint8_t, 16>* key, std::uint8_t* pieces);
 void DressBodies(void* local_entity);
 // Game thread: the character drawn over the body in this slot, or null.
 void* DressedEntity(int slot);
+// Game thread: the character worn over this body (yours, `local_entity`, or a partner's copy), or null.
+void* WornOver(const void* body, const void* local_entity);
 
 }  // namespace ds2coop::castload

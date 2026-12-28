@@ -296,11 +296,13 @@ struct Spot {
     bool mission = false;
     double pos[3] = {};
     std::uint64_t order = 0;  // the story order's piece it is (its link), the same in every save; 0: another piece
+    std::uint64_t id = 0;     // in a copy of the host's world: the number a piece had when it was copied, the same in both games
 };
 struct Match {
     std::size_t entry, candidate;
     double distance;
     bool same = false;  // the very same piece of an order: before any other, and from farther away
+    bool copied = false;  // the same number in a copied world: before those, from anywhere
 };
 inline constexpr double kSameParcelM = 150;  // the host's list covers this much around a guest
 inline std::vector<Match> MatchPieces(const std::vector<Spot>& entries, const std::vector<Spot>& candidates,
@@ -310,11 +312,12 @@ inline std::vector<Match> MatchPieces(const std::vector<Spot>& entries, const st
         for (std::size_t c = 0; c < candidates.size(); ++c) {
             if (entries[e].name != candidates[c].name || entries[e].mission != candidates[c].mission) continue;
             const double d = Distance(entries[e].pos, candidates[c].pos);
-            const bool same = entries[e].order && entries[e].order == candidates[c].order;
-            if (d <= (same ? kSameParcelM : max_m)) all.push_back({e, c, d, same});
+            const bool copied = entries[e].id && entries[e].id == candidates[c].id;
+            const bool same = copied || (entries[e].order && entries[e].order == candidates[c].order);
+            if (copied || d <= (same ? kSameParcelM : max_m)) all.push_back({e, c, d, same, copied});
         }
     std::stable_sort(all.begin(), all.end(), [](const Match& a, const Match& b) {
-        return a.same != b.same ? a.same : a.distance < b.distance;
+        return a.copied != b.copied ? a.copied : a.same != b.same ? a.same : a.distance < b.distance;
     });
     std::vector<bool> e_used(entries.size()), c_used(candidates.size());
     std::vector<Match> out;

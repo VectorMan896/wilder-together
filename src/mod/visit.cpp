@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the steps of visiting a copied world (native/mod/transfer.cpp). Details: THIRD-PARTY-NOTICES.txt.
 #include "mod/visit.hpp"
 
 #include <windows.h>
@@ -15,6 +17,7 @@
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/saves.hpp"
+#include "mod/ownlook.hpp"
 #include "mod/session.hpp"
 #include "mod/visit_rules.hpp"
 #include "mod/worldslot.hpp"
@@ -31,9 +34,8 @@ constexpr unsigned long long kWaitMs = 20000;   // for a good moment: a host in 
 constexpr unsigned long long kFreshMs = 15000;  // a copy this new serves the next guest too
 constexpr const char* kStates[] = {"off", "asking", "unpacking", "ready", "loading", "here", "leaving"};
 
-std::atomic<bool> g_on{false};
 std::atomic<bool> g_visiting{false};
-std::atomic<bool> g_here{false}, g_again{false};
+std::atomic<bool> g_here{false}, g_again{false}, g_apart{false};
 std::atomic<State> g_state{State::off};
 std::atomic<Test> g_ask{Test::none};
 std::mutex g_mutex;
@@ -223,8 +225,6 @@ void LikesTick(unsigned long long now, bool ready, bool cutscene) {
 
 }  // namespace
 
-void SetOn(bool on) { g_on = on; }
-
 std::string Status() {
     switch (g_state.load()) {
         case State::asking: return "Waiting for the host's world: " + std::to_string(session::WorldPercent()) + " %";
@@ -246,6 +246,7 @@ void NoteLikes(const std::uint64_t (&likes)[5]) {
 
 bool Visiting() { return g_visiting.load(); }
 bool Here() { return g_here.load(); }
+bool Apart() { return g_apart.load(); }
 void RequestAgain() { g_again = true; }
 void RequestTest(Test t) { g_ask = t; }
 std::string TestNote() {
@@ -259,7 +260,8 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
     LikesTick(now, ready, cutscene);
     Seen s;
     s.now = now;
-    s.want = g_testing || (g_on.load() && worldslot::Works() && session::Active() && session::MyPlayer() > 0);
+    // By the role: the player number is gone during a short drop, which must not end the visit.
+    s.want = g_testing || (worldslot::Works() && session::Active() && session::GetStatus().role == CoopRole::guest);
     s.linked = g_testing || session::PlayerConnected(0);
     s.host = g_testing ? kTestWorld : session::HostWorld();
     s.copy = g_testing ? kTestWorld : g_copy_world;
@@ -295,6 +297,7 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
             break;
         case Action::stop_asking: session::AskWorld(false); break;
         case Action::load:
+            if (!g_testing) ownlook::Remember(ready ? game::LocalPlayerEntity() : nullptr);
             if (!held) {  // from their own world
                 worldslot::RememberOwn();
                 worldslot::KeepInMemory(true);
@@ -325,12 +328,21 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
             feed::Post("The host's world could not be loaded: you play in your own");
             break;
     }
-    if (g_visit.state == State::leaving && before != State::leaving) session::AskWorld(false), session::SetVisited(kNowhere);
+    if (g_visit.state == State::leaving && before != State::leaving) {
+        session::AskWorld(false), session::SetVisited(kNowhere);
+        if (s.want && s.linked && !g_testing && !g_visit.left) feed::Post("Still joined: the host's world comes back. Disconnect to play in your own");
+    }
     if (g_visit.state == State::here || g_visit.state == State::off) g_world.reset();
     if (g_visit.state != State::here) g_unload = false;
     if (g_unload && ready && !cutscene) g_unload = !floor::LeaveCopies(game::LocalPlayerEntity(), now);
     g_here = g_visit.state == State::here && !g_testing && !g_unload && session::PlayerConnected(0) && session::HostWorld() == g_visit.loaded;
     worldslot::RefuseMemory(g_visit.state == State::here && !g_testing && session::PlayerConnected(0));
+    // Before the first load too: what the host shares must not go into the player's own world while the copy is on its way.
+    const bool coming = g_visit.state == State::off && s.want && s.linked && !g_visit.left;
+    g_apart = !g_testing && (coming || (g_visit.state != State::off && g_visit.state != State::here) ||
+                             (g_visit.state == State::here && session::PlayerConnected(0) && !g_here));
+    if (!g_visit.held) session::SetVisited(g_apart ? kNowhere : 0);
+    ownlook::Tick(game::LocalPlayerEntity(), g_visit.state == State::here && !g_testing && ready && !cutscene, now);
     g_state = g_visit.state;
     if (g_visit.state != before) LOG("[visit] %s -> %s", kStates[static_cast<int>(before)], kStates[static_cast<int>(g_visit.state)]);
 }

@@ -47,8 +47,27 @@ struct RepeatFilter {
     }
 };
 
+// The main shock after a guest's warning: that guest's script may never ask for it (logs 2026-12-24 and 12-26). It comes 4.9 to 13.3 s
+// after the warning (15 pairs, docs/re/world-events.md), so after 15 s without one the host plays it.
+inline constexpr std::uint64_t kMainShockMs = 15 * 1000;
+struct MainShock {
+    std::array<std::uint8_t, 16> guid{};
+    std::uint64_t due = 0;
+    void Played(const std::array<std::uint8_t, 16>& g, std::uint8_t flag, bool guests, std::uint64_t now) {
+        if (flag && guests) guid = g, due = now + kMainShockMs;
+        else if (!flag && g == guid) due = 0;
+    }
+    bool Due(std::uint64_t now) {
+        if (!due || now < due) return false;
+        due = 0;
+        return true;
+    }
+};
+
 // Start-up thread, before hooks::EnableAll.
 void Install();
+// Game thread, each frame.
+void Tick(std::uint64_t now);
 // Game thread: a partner's earthquake event: on a guest the host's are played; on the host a guest's is played (and so
 // sent to everyone) unless it is a repeat.
 void Apply(int player, const net::WorldEvent& e);

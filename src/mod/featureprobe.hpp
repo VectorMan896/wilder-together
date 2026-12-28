@@ -6,6 +6,7 @@
 //   [sandstorm] your world entering or leaving sandstorm weather (the weather manager's +0x6B54): #44.
 //   [decoy]     each thrown hologram device the game makes (three component constructors): #50.
 //   [act]       your melee strikes, kicks and throws (#55); the AED revive, rescue, death and drag states (#57).
+//   [swarm]     every 10 s: the chiral creatures within 80 m of you, to compare between the players (#47).
 //   [blood] blood-grenade explosives (#56); [flood] structure flooding checks (#52); [fire] damage areas dealing
 //   damage and burning gimmicks (#51); [wind] wind volumes (#54). Each logs at most once per its gap.
 // docs/re/world-features.md.
@@ -14,6 +15,9 @@ namespace ds2coop::featureprobe {
 
 // Start-up thread, before hooks::EnableAll: the hologram constructors.
 void Install();
+
+// Game thread: an entity the game just built.
+void NoteEntity(void* entity);
 
 // Game thread, each frame (the player entity, or null).
 void Tick(void* local_entity, unsigned long long now_ms);

@@ -210,7 +210,7 @@ void Tick(unsigned long long now_ms, const void* entity) {
     static unsigned long long next = 0;
     const int player = session::MyPlayer();
     const bool active = !g_off && session::Active() && game::Get().qpid_by_id && entity &&
-                        (player == 0 || (player > 0 && session::PlayerConnected(0)));
+                        (player == 0 || (player > 0 && session::PlayerConnected(0) && !visit::Apart()));
     const auto gs = active ? game::ReadGameState() : game::GameState{};
     void* mgr = active && !gs.loading ? Manager() : nullptr;
     // Check every frame, even between polls. Also discard packets received

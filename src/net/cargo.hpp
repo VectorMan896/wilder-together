@@ -33,6 +33,7 @@ inline constexpr std::uint8_t kCargoWeaponHidden = 4;
 // The guest's copy of a host floor piece (protocol 19): its key is the low 32 bits of the HOST's record id, and the
 // host's game shows its own record on the guest's body instead of a display copy.
 inline constexpr std::uint8_t kCargoHostPiece = 8;
+inline constexpr bool HandSlot(std::uint8_t slot) { return slot == 8 || slot == 9; }  // the right hand, the left
 inline constexpr std::uint8_t kCargoFlags = kCargoGlow | kCargoInHand | kCargoWeaponHidden | kCargoHostPiece;
 
 struct CargoPiece {

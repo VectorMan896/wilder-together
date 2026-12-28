@@ -10,6 +10,8 @@
 #include "mod/log.hpp"
 #include "mod/session.hpp"
 #include "mod/signprobe.hpp"
+#include "mod/visit.hpp"
+#include "mod/worldshare.hpp"
 
 namespace ds2coop::worldsync {
 namespace {
@@ -37,6 +39,7 @@ void Give(int player, const net::WorldEvent& e, bool add) {
     if (e.kind == net::EventKind::structure) constructprobe::Apply(player, e, add);
     else if (e.kind == net::EventKind::sign) signprobe::Apply(player, e);
     else if (e.kind == net::EventKind::station) constructprobe::ApplyStation(player, e);
+    else if (e.kind == net::EventKind::world) worldshare::Asked(player, e);
 }
 
 void GiveChanges(std::vector<net::ListGuest::Change>* changes) {
@@ -59,6 +62,22 @@ void Leave(const char* why) {
     g_in = false, g_away_ms = 0;
     LOG("[world] you left the host's world (%s): its %zu item(s) go, yours come back", why, changes.size());
     GiveChanges(&changes);
+}
+
+// Another world comes in this one's place: what stands here goes with it, and the host's whole list is asked for again there.
+void Restart() {
+    std::vector<net::ListGuest::Change> changes;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        if (!g_guest) return;
+        g_guest->Forget(&changes);
+        g_guest.reset();
+    }
+    g_in = false, g_away_ms = g_differs_ms = 0;
+    LOG("[world] a copy of the host's world comes: its list starts over");
+    std::erase_if(changes, [](const net::ListGuest::Change& c) { return c.events.empty() || c.events[0].kind == net::EventKind::structure; });
+    GiveChanges(&changes);
+    constructprobe::NewHost(true);
 }
 
 void HostTick(unsigned long long now) {
@@ -84,6 +103,11 @@ void HostTick(unsigned long long now) {
 }
 
 void GuestTick(unsigned long long now) {
+    if (visit::Apart()) {
+        Restart();
+        session::TakeList();
+        return;
+    }
     if (!session::PlayerConnected(0)) {
         if (!g_away_ms) g_away_ms = now;
         else if (now - g_away_ms > kAwayMs) Leave("not connected for 30 s");
@@ -133,6 +157,7 @@ void Publish(Source source, const std::vector<net::ListItem>& items) {
 }
 
 void Ask(net::AskOp op, std::vector<net::WorldEvent> events) {
+    if (visit::Apart()) return;  // what you do in your own world until the host's stands
     std::lock_guard<std::mutex> l(g_lock);
     if (g_guest) g_guest->Add(op, std::move(events));
 }

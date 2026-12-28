@@ -9,6 +9,8 @@
 // 7 the case a gun is drawn out of (mod/gunbox.cpp): flag 0 built, 1 shown, 2 broken open, 3 cleared away; guid byte 0 its size (0..3).
 // 8 a worn character's power (mod/abilities.cpp): flag 0 jumps, 1 has arrived, 2 dives, 3 is under, 4 comes up, 5 Rainy's rain (guid
 // bytes 0, 1: the weather region and map); its place.
+// 9 a guest asks the host (mod/worldshare.cpp): flag 1 it found a corpus entry (state u32 its number), 2 it repaired a road or monorail
+//   section (state u64 its key, f32 by how much of 100).
 //   per event 104 bytes: id u16 (the sender's counter), kind u8, flag u8, guid 16 bytes (a structure: its kind in
 //   byte 0, the sender's construction id in bytes 4..7), position f64 x3, rotation f32 x9 (the world transform's),
 //   (a sign: its type in byte 0, its area in bytes 1..2; flag 0 placed, 1 removed)
@@ -26,7 +28,7 @@ inline constexpr std::uint8_t kMsgEvents = 22;
 inline constexpr std::size_t kEventSize = 104, kEventsMax = 10;
 inline constexpr unsigned kEventSends = 4;
 
-enum class EventKind : std::uint8_t { quake = 1, far_quake = 2, structure = 3, vehicle = 4, sign = 5, station = 6, gun_case = 7, power = 8 };
+enum class EventKind : std::uint8_t { quake = 1, far_quake = 2, structure = 3, vehicle = 4, sign = 5, station = 6, gun_case = 7, power = 8, world = 9 };
 
 struct WorldEvent {
     std::uint16_t id = 0;

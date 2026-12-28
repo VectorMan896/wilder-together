@@ -445,9 +445,9 @@ std::vector<net::TableRow> Facilities() {
     return rows;
 }
 
-void CheckLevels() {
+void CheckLevels(std::uint64_t in_ms) {
     std::lock_guard<std::mutex> l(g_mutex);
-    g_check = GetTickCount64() + kRaiseMs;
+    g_check = GetTickCount64() + in_ms;
 }
 
 bool Correct(const net::TableDiff& d, std::uint64_t now) {
@@ -463,7 +463,7 @@ bool Correct(const net::TableDiff& d, std::uint64_t now) {
 
 void Tick(std::uint64_t now) {
     static std::uint64_t s_last = 0;  // called only in a playable world: a gap is a load
-    if (now - std::exchange(s_last, now) > 1000) CheckLevels();  // a load can take less than 4 s (2026-12-27 20:08:18)
+    if (now - std::exchange(s_last, now) > 1000) CheckLevels(1000);  // a load can take less than 4 s (2026-12-27 20:08:18), and a save can start beside its terminal, opened 3 s later (21:37:05)
     std::vector<session::PartnerScore> in;
     session::TakePartnerScores(&in);
     for (session::PartnerScore& p : in) {

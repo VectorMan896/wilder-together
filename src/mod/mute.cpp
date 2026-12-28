@@ -18,6 +18,7 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/passenger.hpp"
 
 namespace ds2coop::game {
 
@@ -43,8 +44,17 @@ using SendFn = void(__fastcall*)(void* component, void* msg);
 // body's graph has run (puppet.cpp EndPulses), not any body's. Job threads: atomics only.
 std::atomic<std::uint64_t> g_model_updates[bodies::kSlots];
 
+struct Seated {
+    SRWLOCK lock = SRWLOCK_INIT;
+    void* vehicle = nullptr;
+    void* local = nullptr;
+    net::Seat seat;
+};
+Seated g_seated[bodies::kSlots];
+
 void __fastcall BodyEntityUpdate(void* entity, void* msg) {
     char* e = static_cast<char*>(entity);
+    if (WorldTransform at{}; SeatPlace(SlotOfBody(entity), &at)) PlaceEntity(entity, at);
     _InterlockedOr64(reinterpret_cast<volatile long long*>(e + 0x98), 0x2000000);
     void* model = *reinterpret_cast<void**>(e + 0xC8);
     if (model) reinterpret_cast<SendFn>(game::Get().component_send)(model, msg);
@@ -800,6 +810,31 @@ void SetSoundListener(const double pos[3]) {
 unsigned SoundsDropped() { return g_sounds_dropped.load(); }
 unsigned SoundsPlayed() { return g_sounds_played.load(); }
 unsigned GodModeDropped() { return g_god_dropped.load(); }
+
+void SeatBody(int slot, void* vehicle, void* local, const net::Seat& seat) {
+    if (!bodies::ValidSlot(slot)) return;
+    Seated& s = g_seated[slot];
+    AcquireSRWLockExclusive(&s.lock);
+    s.vehicle = vehicle, s.local = local, s.seat = seat;
+    ReleaseSRWLockExclusive(&s.lock);
+}
+
+bool SeatPlace(int slot, WorldTransform* at) {
+    if (!bodies::ValidSlot(slot)) return false;
+    Seated& s = g_seated[slot];
+    AcquireSRWLockShared(&s.lock);
+    void *const vehicle = s.vehicle, *const local = s.local;
+    net::Seat seat = s.seat;
+    ReleaseSRWLockShared(&s.lock);
+    WorldTransform v{};
+    if (!vehicle) return false;
+    std::array<float, 3> sway{};
+    if (passenger::Sits(local, &v, &sway) == vehicle)
+        for (int k = 0; k < 3; ++k) seat.at[k] += sway[k];
+    else if (!GetWorldTransform(vehicle, &v)) return false;
+    passenger::FromTruck(v.pos, v.rot, seat, at->pos, at->rot);
+    return true;
+}
 
 unsigned long long BodyModelUpdates(int slot) {
     return bodies::ValidSlot(slot) ? g_model_updates[slot].load(std::memory_order_relaxed) : 0;

@@ -32,6 +32,15 @@ inline bool WorldChanged(bool known, bool loading, const void* previous, const v
     return !known || loading || (previous && current && previous != current);
 }
 
+// A copy's engine as its sound wants it, from its driver's wheels (rad/s, their mean). The throttle is not sent: a truck that moves is
+// taken to be driven, harder the faster it goes. The engine turns as at 0x247A402: wheel speed x gear x 60 / 2 pi.
+struct EngineSound { float speed, throttle, rpm; };
+inline EngineSound EngineOf(float wheels, float radius, float gear) {
+    const float speed = wheels * radius, fast = std::fabs(speed);
+    const float push = fast < 0.5f ? 0.0f : std::min(1.0f, 0.3f + fast / 25.0f);
+    return {speed, speed < 0 ? -push : push, std::fabs(wheels * (gear != 0 ? gear : 1.0f)) * 9.5493f};
+}
+
 enum class CopyAction { keep_local, remove, display };
 inline CopyAction DecideCopy(bool occupiedHere, bool driverConnected, bool staleRide) {
     if (occupiedHere) return CopyAction::keep_local;

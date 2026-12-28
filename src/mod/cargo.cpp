@@ -155,6 +155,7 @@ struct Shown {
 struct ShownSet {
     std::vector<Shown> shown;             // what is on the body now
     std::vector<net::CargoPiece> layout;  // the layout last built (or tried)
+    std::vector<net::CargoPiece> real;    // the host's own pieces its player carries, as the newest message has them
     unsigned on_body = 0;  // how many of its host pieces were on the body then (floor::HostPieceSlot), and in which slots
     void* mgr = nullptr;
     void* body = nullptr;
@@ -594,6 +595,9 @@ void ShowCargo(void* body, const net::Cargo& cargo, int owner) {
     // The host's own records on the body change what needs a copy: rebuilt when that count changes (a copy made
     // while the record was not there yet would stay beside it: doubled).
     unsigned on_body_now = 0;
+    St().real.clear();
+    for (const net::CargoPiece& p : cargo.pieces)
+        if (p.flags & net::kCargoHostPiece) St().real.push_back(p);
     for (const net::CargoPiece& p : cargo.pieces)
         if (const int s = p.flags & net::kCargoHostPiece ? floor::HostPieceSlot(p.key) : -1; s >= 0)
             on_body_now = on_body_now * 31 + s + 1;
@@ -643,8 +647,9 @@ void ShowCargo(void* body, const net::Cargo& cargo, int owner) {
             ++never;
             continue;
         }
-        // The host's own record of this piece is on the body (real cargo on the body, stage 1): no copy.
-        if ((p.flags & net::kCargoHostPiece) && floor::HostPieceSlot(p.key) >= 0) {
+        // The host's own record of this piece is on the body (real cargo on the body, stage 1): no copy, but for one in a hand
+        // (floor.cpp HostBodies: the real one is unseen on the back meanwhile).
+        if ((p.flags & net::kCargoHostPiece) && !net::HandSlot(p.slot) && floor::HostPieceSlot(p.key) >= 0) {
             ++on_body;
             continue;
         }
@@ -749,10 +754,12 @@ void ShowCargo(void* body, const net::Cargo& cargo, int owner) {
 void ShownPieces(std::vector<std::pair<void*, net::CargoPiece>>* out) {
     out->clear();
     for (const Shown& s : St().shown) out->emplace_back(s.copy, s.piece);
+    for (const net::CargoPiece& p : St().real)
+        if (void* b = floor::HostPieceOnBody(p.key)) out->emplace_back(b, p);
 }
 
 void ForgetShownCargo(bool body_alive) {
-    St().layout.clear();
+    St().layout.clear(), St().real.clear();
     if (St().shown.empty()) return;
     void* mgr = Manager();
     if (!mgr || mgr != St().mgr) {

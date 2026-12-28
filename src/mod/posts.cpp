@@ -25,6 +25,7 @@
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 #include "net/posts.hpp"
 
 namespace ds2coop::posts {
@@ -1146,7 +1147,7 @@ void Tick(void* local_entity, unsigned long long now) {
         !a.baggage_slot_by_type || !a.baggage_item_by_name || !a.baggage_manager || !a.menu_work_global)
         return;
     if (game::InPartnerScope()) return;
-    const bool wanted = session::Active() && session::PartnerConnected() && session::MyPlayer() >= 0;
+    const bool wanted = session::Active() && session::PartnerConnected() && session::MyPlayer() >= 0 && !visit::Apart();
     if (!wanted) {
         if (g_active) {
             LOG("[posts] off (not connected)");

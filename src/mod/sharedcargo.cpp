@@ -15,6 +15,7 @@
 #include "mod/log.hpp"
 #include "mod/orders.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 #include "net/ordercargo.hpp"
 
 namespace ds2coop::sharedcargo {
@@ -313,7 +314,7 @@ void Publish() {
 }  // namespace
 
 void Tick(void* entity, std::uint64_t now) {
-    const bool on = orders::OrderCargoOn() && session::Active() && session::PartnerConnected();
+    const bool on = orders::OrderCargoOn() && session::Active() && session::PartnerConnected() && !visit::Apart();
     if (!on) {
         if (g_was_on) {
             g_was_on = false;

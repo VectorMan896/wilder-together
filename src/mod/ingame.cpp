@@ -39,6 +39,8 @@
 #include "mod/truckseats.hpp"
 #include "mod/skinprobe.hpp"
 #include "mod/party.hpp"
+#include "mod/passenger.hpp"
+#include "mod/vehicleprobe.hpp"
 #include "mod/puppet.hpp"
 #include "mod/visit.hpp"
 #include "mod/overlay.hpp"
@@ -396,13 +398,10 @@ void MainTab(const overlay::View& v, float wrap) {
     ImGui::InputText("Port", g_form.port, sizeof(g_form.port), ImGuiInputTextFlags_CharsDecimal);
     if (!g_form.join) ImGui::Checkbox("Friends can join over Steam", &g_form.steam);
     if (g_form.join) {
-        bool visiting = v.visit;
-        if (ImGui::Checkbox("Visit the host's world (being tested)", &visiting)) overlay::Request(overlay::Action::visit, false, {}, {}, visiting);
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
         const std::string now = visit::Status();
         ImGui::TextDisabled("%s", !now.empty() ? now.c_str()
-                                  : v.visit    ? "Load your own save, then connect: the host's world loads. Your save is not touched, only likes come home. Disconnect: back to the title."
-                                               : "Off: you play in your own world, and what the players do goes into it.");
+                                               : "Load your own save, then connect: you play in a copy of the host's world. Your save is not touched, only likes come home. Disconnect: back to the title.");
         ImGui::PopTextWrapPos();
         if (visit::Here() && ImGui::Button("Load the host's world again")) visit::RequestAgain();
     }
@@ -678,6 +677,18 @@ void DebugTab(const overlay::View& v, float wrap) {
     if (ImGui::Button("The boss obeys for 25 s")) enemies::RequestBossProbe();
     MusicTest(wrap);
     truckseats::Options();
+    ImGui::SeparatorText("Passenger's place on the truck (test, play alone)");
+    {
+        float at[3];
+        passenger::Shift(&at[0], &at[1], &at[2]);
+        bool changed = ImGui::SliderFloat("Right", &at[0], -2, 2, "%.2f m");
+        changed |= ImGui::SliderFloat("Forward", &at[1], -2, 2, "%.2f m");
+        changed |= ImGui::SliderFloat("Up", &at[2], -2, 2, "%.2f m");
+        if (ImGui::Button("Back to the driver's place")) at[0] = at[1] = at[2] = 0, changed = true;
+        if (changed) passenger::SetShift(at[0], at[1], at[2]);
+        ImGui::TextDisabled("While you drive a truck: moves where you sit.");
+        if (ImGui::Button("A copy of my truck drives my last ride again")) vehicleprobe::RequestRideAgain();
+    }
     ImGui::SeparatorText("Places");
     {
         // A name for the next saved spot, or for Rename (the owner, 2026-12-14: delete spots and give them a name).

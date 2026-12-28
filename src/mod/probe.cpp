@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/posescale.hpp"
 
 namespace ds2coop::probe {
 
@@ -939,10 +941,85 @@ SkeletonSummary SummarizeSkeleton(void* entity) {
     return s;
 }
 
-bool SameJoints(const void* a, const void* b) {
-    if (a == b) return a != nullptr;
+bool SameJoints(const void* a, const void* b, int (*b_of_a)(int)) {
+    if (a == b && !b_of_a) return a != nullptr;
     SkeletonInfo x, y;
-    return ReadSkeleton(a, &x) && ReadSkeleton(b, &y) && !x.joints.empty() && x.joints == y.joints;
+    if (!ReadSkeleton(a, &x) || !ReadSkeleton(b, &y) || x.joints.empty() || x.joints.size() != y.joints.size()) return false;
+    if (!b_of_a) return x.joints == y.joints;
+    for (std::size_t k = 0; k < x.joints.size(); ++k) {
+        const std::size_t at = std::size_t(b_of_a(int(k)));
+        if (at >= y.joints.size() || x.joints[k] != y.joints[at]) return false;
+    }
+    return true;
+}
+
+namespace {
+// The names, parents and joints of the skeleton read last: a character's meshes share it.
+struct Bones {
+    const void* of = nullptr;
+    std::vector<std::string> names;
+    std::vector<std::int16_t> parents;
+};
+
+// OnHead of the mesh, -1 if not read. The offsets are the game's own (docs/re/hair-and-hidden-parts.md).
+int MeshOnHead(const void* mesh, Bones& bones, int depth = 0) {
+    if (!mesh || depth > 4) return -1;
+    if (game::IsClass(mesh, "LodMeshResource")) return Read<std::uint32_t>(mesh, 0x68) ? MeshOnHead(Ptr(Ptr(mesh, 0x70), 0), bones, depth + 1) : -1;
+    if (game::IsClass(mesh, "MultiMeshResource")) {
+        const auto n = Read<std::uint32_t>(mesh, 0x60);
+        const void* list = Ptr(mesh, 0x68);
+        int all = -1;
+        for (std::uint32_t i = 0; list && i < n && i < 64; ++i) {
+            const int one = MeshOnHead(Ptr(list, i * 8), bones, depth + 1);
+            if (one == 0) return 0;
+            all = (std::max)(all, one);
+        }
+        return all;
+    }
+    if (!game::IsClass(mesh, "RegularSkinnedMeshResource")) return -1;
+    const void *skeleton = Ptr(mesh, 0x60), *binding = Ptr(mesh, 0x78);
+    const auto joints = Read<std::uint32_t>(skeleton, 0x30), n = Read<std::uint32_t>(binding, 0x20);
+    const void *joint = Ptr(skeleton, 0x38), *list = Ptr(binding, 0x28);
+    if (!joint || !list || !joints || joints > 4096 || !n || n > joints) return -1;
+    if (bones.of != skeleton) {
+        bones = {skeleton, {}, {}};
+        for (std::uint32_t k = 0; k < joints; ++k)
+            bones.names.push_back(ReadName(Ptr(joint, k * 0x20 + 0x10))), bones.parents.push_back(Read<std::int16_t>(joint, k * 0x20 + 0x1C, -1));
+    }
+    std::vector<std::uint16_t> bound(n);
+    if (!game::ReadMemory(list, bound.data(), n * sizeof(bound[0]))) return -1;
+    return game::OnHead(bones.names, bones.parents, bound);
+}
+}  // namespace
+
+std::vector<std::pair<int, int>> HeadSwitches(const void* art_resource, int* unread) {
+    std::map<std::uint32_t, int> on_head;  // by the part's name hash
+    Bones bones;
+    const auto part = [&](auto&& self, const void* p, int depth) -> void {
+        if (!p || depth > 4) return;
+        if (const auto name = Read<std::uint32_t>(p, 0xD0); name && !on_head.contains(name)) on_head[name] = MeshOnHead(Ptr(p, 0x20), bones);
+        const void* more = Ptr(p, 0x88);
+        for (std::uint32_t i = 0, n = Read<std::uint32_t>(p, 0x80); more && i < n && i < 512; ++i) self(self, Ptr(more, i * 8), depth + 1);
+    };
+    const auto model = [&](const void* m) {
+        for (const std::size_t at : {std::size_t(0x20), std::size_t(0x38)})  // its parts, and those made of them
+            if (const void* list = Ptr(m, at + 8))
+                for (std::uint32_t i = 0, n = Read<std::uint32_t>(m, at); i < n && i < 1024; ++i) part(part, Ptr(list, i * 8), 0);
+    };
+    model(Ptr(art_resource, 0x20));
+    if (const void* covers = Ptr(art_resource, 0x30))
+        for (std::uint32_t i = 0, n = Read<std::uint32_t>(art_resource, 0x28); i < n && i < 256; ++i) model(Ptr(Ptr(covers, i * 8), 0x28));
+    for (const std::size_t at : {0x38, 0x40, 0x48, 0x50, 0x58}) model(Ptr(Ptr(art_resource, at), 0x28));  // face, hair, cloths
+    std::vector<std::pair<int, int>> found;
+    int not_read = 0;
+    const void* names = Ptr(art_resource, 0x90);
+    for (int i = 0, n = Read<int>(art_resource, 0x88); names && i < n && i < 1024; ++i) {
+        const auto it = on_head.find(Read<std::uint32_t>(names, std::size_t(i) * 4));
+        if (it == on_head.end() || it->second < 0) ++not_read;
+        else if (it->second) found.emplace_back(i, it->second - 1);
+    }
+    if (unread) *unread = not_read;
+    return found;
 }
 
 }  // namespace ds2coop::probe

@@ -1,5 +1,8 @@
 #pragma once
 #include <cstdint>
+
+#include "mod/game.hpp"
+#include "net/pose.hpp"
 // Stops the game logic of the partner's body, keeping only what draws and animates it.
 //
 // The body is a full DSPlayerEntity, but the player logic of its parts (controller, life, param, use-location, model
@@ -33,6 +36,11 @@ void SetGodMode(bool on);       // any thread
 bool GodMode();
 // Game thread, each frame: logs what the last damage did to your life.
 void HurtTick(void* player, unsigned long long now);
+
+// Game thread, each frame: the body in `slot` sits on `vehicle` at `seat` (null: on none). It is put there again in its own update, after
+// the vehicle has moved in that frame. `local`: you, whose vehicle's sway it shares.
+void SeatBody(int slot, void* vehicle, void* local, const net::Seat& seat);
+bool SeatPlace(int slot, WorldTransform* at);  // where that is now
 unsigned GodModeDropped();      // damage messages dropped so far
 
 // The copies' sounds (#60): MuteBodyLogic also wraps the body's sound-starting handlers (SoundComponent,

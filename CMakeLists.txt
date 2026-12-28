@@ -146,6 +146,8 @@ add_library(ds2coop_mod SHARED
   src/mod/signprobe.cpp
   src/mod/visit.cpp
   src/mod/worldcheck.cpp
+  src/mod/worldshare.cpp
+  src/mod/ownlook.cpp
   src/mod/worldslot.cpp
   src/mod/worldsync.cpp
   src/mod/weather.cpp
@@ -160,6 +162,10 @@ add_library(ds2coop_mod SHARED
   src/mod/truckseats.cpp
   src/mod/featureprobe.cpp
   src/mod/party.cpp
+  src/mod/passenger.cpp
+  src/mod/tomorrowsuit.cpp
+  src/mod/prompts.cpp
+  src/mod/truckbones.cpp
   src/mod/nametag.cpp
   src/mod/teleport.cpp
   src/mod/powers.cpp
@@ -195,6 +201,7 @@ add_library(ds2coop_mod SHARED
   src/mod/likes.cpp
   src/mod/skinprobe.cpp
   src/mod/voice.cpp
+  src/mod/faces.cpp
   src/mod/solid.cpp
   src/mod/motion.cpp
   src/mod/underground.cpp

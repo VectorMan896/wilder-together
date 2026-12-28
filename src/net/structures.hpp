@@ -6,6 +6,8 @@
 //   an anchor's rope lies along points: the event above has guid[2] their checksum, guid[3] their flag, guid[9] their
 //   count; then events with flag 2, the same guid[0..9] but guid[8] = 1, 2, ..., each with 5 points: x y z as 15 f32s
 //   in rot and state, types in guid[11..15]
+//   with bit 1 of the flag set, two more follow the points (not in the count): where the rope ends, its type the still byte and the
+//   two after it as bits 0 to 2; then the place and joint of RopeRest::extra
 //   every placed one also has an event with flag 3, the same guid[0..9] but guid[8] = 0: rot[0] its wear, guid[11] the
 //   length of its owner's name, the name's bytes in state (24) and rot[1..3] (3 in each, as a whole number)
 //   one that takes materials (HasMaterials) also has an event with flag 4 and guid[8] = 0: state = the 6 amounts put into
@@ -35,6 +37,12 @@ struct RopePoint {
     std::uint16_t type = 0;  // the joint of the simulated rope it is at, 0..kRopeJoint
 };
 inline constexpr int kRopeJoint = 4095;  // the most the wire carries
+// What a save keeps of a rope besides its points (0x125E1F5; docs/re/anchor-rope.md). Without the end the game lays the last
+// piece towards 0, 0, 0.
+struct RopeRest {
+    RopePoint end;    // its last joint. type: the object's +0x748 (it lies still), +0x74A and +0x74B, as bits 0 to 2
+    RopePoint extra;  // the object's +0x730 (a place or a direction: not known) and +0x740, a joint
+};
 
 using Materials = std::array<std::int32_t, 6>;  // amounts by the game's material index
 
@@ -47,6 +55,7 @@ struct Structure {
     std::array<std::uint8_t, 24> state{};
     std::vector<RopePoint> points;  // an anchor's rope, in the world; empty: not known
     std::uint8_t points_flag = 0;
+    std::optional<RopeRest> rest;  // an anchor's; none: from an older build, or its rope was never seen moving here
     float wear = 0;     // what is left of it (DSConstructionPointComponent +0x218); 0: not known
     std::string owner;  // who placed it
     std::int32_t likes = 0;  // all it got, whoever gave them
@@ -72,6 +81,7 @@ bool SameStructure(const Structure& a, const Structure& b);
 
 // Whether two ropes lie apart somewhere by more than `by` metres (or have another number of points).
 bool RopeMoved(const std::vector<RopePoint>& a, const std::vector<RopePoint>& b, float by);
+std::vector<RopePoint> RopePath(const Structure& s);  // its points, then its end if known
 // `now` is worth making a known structure again: its ladder has come to rest, its rope lies elsewhere.
 bool Settled(const Structure& s);  // a ladder that lies, an anchor with its rope; any other kind at once
 bool NeedsRemake(const Structure& known, const Structure& now);

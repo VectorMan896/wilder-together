@@ -29,7 +29,7 @@ bool DecodeEvents(std::span<const std::uint8_t> in, std::vector<WorldEvent>* out
     std::vector<WorldEvent> v;
     for (std::size_t k = 0; k < n; ++k) {
         const std::uint8_t* e = in.data() + 4 + k * kEventSize;
-        if (e[2] < 1 || e[2] > 8) return false;
+        if (e[2] < 1 || e[2] > 9) return false;
         WorldEvent w;
         std::memcpy(&w.id, e, 2);
         w.kind = static_cast<EventKind>(e[2]), w.flag = e[3];

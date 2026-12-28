@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: making the others' grenades and rockets (native/mod/features/throws.cpp). Details: THIRD-PARTY-NOTICES.txt.
 // The others' grenades and rockets (public issue 30). Research: docs/re/throws.md.
 //
 // Everything that is thrown or launched as an object is made by one function of the game (0x1FF17D0). What this

@@ -128,6 +128,7 @@ struct Addresses {
     void* online_sign_in = nullptr;              // DSNetLoginManager: every sign-in starts here (mgr, bool): 0xB832B0
     void* network_error_update = nullptr;        // DSUINetworkErrorController's update (this, float dt): 0x145BCA0
     void* field_rope_refresh = nullptr;          // DSFieldRope (this): its length and ends from the physics rope: 0x12DFE90
+    void* field_rope_start = nullptr;            // DSFieldRope (this): starts its physics rope: 0x12EBFD0
     void* field_rope_points = nullptr;           // DSFieldRope (this, f32* out): its points from the physics rope: 0x12DF980
     void* online_can_sign_in = nullptr;          // the menu's check () -> bool: 0x14C9580
     void* construction_fill = nullptr;           // a structure's own part of its save record (component, record 0x190, out): 0x1273F90
@@ -414,9 +415,35 @@ struct Addresses {
     void* animation_sound = nullptr;  // void (SoundComponent*, MsgAnimationSoundEvent*) (0x1EEBE0)
     void* footstep_event = nullptr;   // void (DSPlayerFootstepImpactComponentRep*, MsgAnimationTextEvent*) (0xE80050)
     void* vehicle_wheel_poses = nullptr;  // void (physics instance, positions, rotations): the wheels as drawn (0x246A470)
+    void* mover_attach_step = nullptr;       // void (player mover, dt, ctx): works out its place on what it is attached to (0xED2EA0)
+    void* vehicle_driving_update = nullptr;  // void (driving object, dt): what the driver's buttons ask, vehicle +0x30 (0x1F4E8B0)
+    void* prompt_lines_build = nullptr;   // void (the player's actions): fills the 8 lines of the list of prompts (0xEDE9E0)
+    void* prompt_line_text = nullptr;     // String* (drawn line, String* out, int line): a line's words (0x15BD470)
+    void* player_keys_step = nullptr;     // void (player, held keys before): what was pressed and let go, one bit per action (0xF689B0)
+    void* vehicle_driving_reset = nullptr;  // void (driving object): asks nothing of the vehicle, as when nobody sits in it (0x1F50340)
+    void* ride_on_side = nullptr;   // char (state, vehicle): the side you get in from: 0 left, 1 right, 2 front (0xF9B4C0)
+    void* ride_off_side = nullptr;  // char (ride plugin): the side you get out to, the same numbers; -1 no room (0x100FF80)
+    void* player_write_save = nullptr;  // void (player system, record): your place +0x28 (WorldTransform), vehicle +0x620 (-1 none) into a save (0xD86990)
+    void* mover_matrix = nullptr;  // float* (PhysicsCharacterMoverRigidBody*, float out[16]): reads its body +0xD8 unchecked (0x2481AD0)
+    void* section_run = nullptr;   // u8 (order step, u8 on, info*, u8 done): a step of an order begins or ends; +0x10 its resource (0x13BB280)
+    void* parts_set_variable = nullptr;      // void (ArtPartsDataComponent*, u32* variable, float[4]*, 1, u32* part, 0 all) (0x33BD40)
+    void* parts_replace_textures = nullptr;  // void (null, ArtPartsDataComponent*, parts, node, texture set) (0x349AB0)
+    void* parts_restore_textures = nullptr;  // void (null, ArtPartsDataComponent*, parts, node): undoes it (0x349950)
+    void* find_object = nullptr;             // object* (null, GUID*): a loaded object, null if not loaded; no reference added (0x26DB800)
+    void* look_to_block = nullptr;       // void (look state, [player+0x56D0]): what Sam has on, into the Customize Look page's block (0xEA6830)
+    void* look_from_block = nullptr;     // void (look state): the block onto him: pattern, colours, hat, glasses, mask (0xEA6B40)
+    void* look_block_pattern = nullptr;  // the pattern in that block, +0x26 (0x436C196)
+    void* corpus_global = nullptr;       // holds the corpus' manager (0x623E568)
+    void* corpus_unlock = nullptr;       // void (manager, entry, unused, u16 flags): opens an entry with the game's notice; takes its lock (0xB7BC60)
+    void* roads_global = nullptr;        // holds the roads' manager (0x623F9F8)
+    void* rails_global = nullptr;        // holds the monorails' manager (0x623F9C8)
+    void* rail_add_condition = nullptr;  // void (unused, u32 section, float by, 1 all of it): kept within 0..100, and shown (0x1E6DEF0)
+    void* vehicle_truck_sound = nullptr;  // void (DSVehicleTruckSound*, dt, vehicle, driving object, truck instance), each frame (0x1F943F0)
     void* vehicle_lights = nullptr;       // void (vehicle +0xCF0, dt): headlights and battery lights, each frame (0x1F151A0)
     void* vehicle_manager_global = nullptr;  // -> DSVehicleManager: +0x30 records of 0x110 (+8 id, +0xA0 the vehicle), +0x7950 their count (0x619D690)
     void* locate_socket = nullptr;    // (Entity*, 0, const {GUID, float[16]}*, WorldTransform* out) (0x13F280)
+    void* facial_play = nullptr;      // bool (ArtPartsDataComponent*, DSFacialAnimationResource*, float blend, float weight): plays a
+                                      // facial clip on the entity's face model; 0 if the clip's skeleton is not the face's (0x33A9B0)
     void* sound_owner_flags = nullptr;           // u32 (Entity*, bool): a sound's owner flags (2 "caused by the player",
                                                  // 4 "by its entity", 8 "the local player") (0x1EB8B0)
     void* dollman_link_global = nullptr;         // the global holding the object whose +0x88 / +0xA8 weak links are "the
@@ -530,11 +557,15 @@ void KeepVisible(int slot, void* entity);
 // Game thread, every frame: your SkinnedModel's last finished local pose becomes the source; returns its joints
 // (0 if there is none).
 int CapturePoseSource(void* local_entity);
-// Game thread: the entities that copy a player's pose from now on (at most 8; the rest are ignored).
+// Game thread, each frame: your hands from the wheel onto your thighs, as far as `weight` says (a passenger). 0: the game's own pose.
+void SetRestHands(void* entity, float weight);
+// Game thread: the entities that copy a player's pose from now on (at most kPoseFollowers; the rest are ignored).
+inline constexpr int kPoseFollowers = 12;  // four players and the menu's figure, each with a strap, and a few previews
 struct PoseFollow {
     void* entity;
     void* source;  // the player entity it copies: you, or a partner's body
     bool worn;     // on the source: the source takes its bone lengths too, so backpack, cargo and guns sit on it
+    void* strap = nullptr;  // this is Lou's strap on a worn character: Sam's own, which it stands for (posescale.hpp, StrapPose)
 };
 void SetPoseFollowers(const PoseFollow* list, int n);
 // How far under its place the character worn by `source` stands (0: on it), and a worn character put there. Any thread.
@@ -556,7 +587,7 @@ std::uint64_t TakePoseFollowCalls(bool* off);
 // Any thread: since the last call, how far worn followers were from their wearers when their pose was given, in our
 // updates and in the game's own (a log line's text).
 std::string TakeWornGaps();
-// Any thread: poses given so far to follower `index` (0..7, as passed to SetPoseFollowers).
+// Any thread: poses given so far to follower `index` (as passed to SetPoseFollowers).
 std::uint64_t PoseFollowHits(int index);
 // Game thread: runs the entity's SkinnedModel update once (0x289880, under the entity lock, `dt` seconds), as the
 // game would. A made cutscene body is updated only once or twice by the game (test 19:32, as Stranded Together saw
@@ -766,7 +797,10 @@ void LogResourceRef(const void* entity);
 // updates (equipment, backpack options) do not show it again; false undoes it. False if the address is missing.
 bool SetEntityHidden(void* entity, bool hidden);
 bool EntityHiddenOverride(const void* entity);
-bool FirstPersonView(const void* player);  // your view looks out of the player's own eyes or a scope: the game leaves out their head or all of them
+// Your view looks out of the player's own eyes (the game leaves out their head: X, Lou in the arms) or a scope (all of them).
+enum class EyeView { none, head, all };
+EyeView FirstPersonView(const void* player);
+void SetHeadless(void* entity);  // the pose follower drawn without its head; null: none
 // Entity vtable +0x80 (0x135340), as DisableEntityCollisionEvent calls it; the state is flag bit 14 of +0x98.
 bool SetEntityCollision(void* entity, bool on);
 bool EntityCollision(const void* entity);

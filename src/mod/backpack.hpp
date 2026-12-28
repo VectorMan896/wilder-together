@@ -19,5 +19,8 @@ void ForgetBackpack();
 // +0x57E0 intensity (and their twins +0x5600 / +0x5610), which the backpack's own rebuild (kept on the body) puts on
 // the option parts every frame. The local player's inventory update writes them (muted on the body). Game thread.
 void SetBackpackLight(void* body, const float colour[4]);
+// Public #53, log only (docs/re/backpack-drop.md): whether your backpack hangs on you (entity +0x80 parent), its mover
+// (+0xC0) and, while off, where it is. Every 250 ms; a line when the parent or mover changes, or it moves 0.5 m off you.
+void LogBackpackPlace(void* player, unsigned long long now);
 
 }  // namespace ds2coop::game

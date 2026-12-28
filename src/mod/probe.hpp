@@ -1,5 +1,7 @@
 #pragma once
 #include <string>
+#include <utility>
+#include <vector>
 // Read-only look at the local player's objects, for choosing how to show the partner's body (docs/reverse-engineering.md,
 // "Creating an entity"). Only memory reads, each guarded: no game code runs, so it cannot leave the game half done.
 
@@ -48,7 +50,12 @@ void LogLoadGates(const char* why);
 
 // Whether two Skeleton objects have the same joints, by name and in the same order (each game copy of the 80-joint
 // base rig is its own object: test 19:27). Reads only; false if either cannot be read.
-bool SameJoints(const void* a, const void* b);
+bool SameJoints(const void* a, const void* b, int (*b_of_a)(int) = nullptr);  // b_of_a: which of b's joints a's k-th is
+
+// The mesh switches (their numbers) of an entity's art parts (ArtPartsDataResource) whose mesh hangs on the head: hair, eyes, a hood
+// (OnHead, posescale.hpp), and how many hair joints it hangs on. `unread` (may be null): how many of its switches had no mesh we could
+// read. Reads only.
+std::vector<std::pair<int, int>> HeadSwitches(const void* art_resource, int* unread);
 
 // What an entity's skeleton is ([SkinnedModel+0x30]+0x68): its joints, how many are hair (a name with "Hair": hair
 // rigs are mostly HairA/Haira/Hairb chains, docs/re/playable-characters.md), and a few names past the body chain.

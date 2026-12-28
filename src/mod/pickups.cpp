@@ -16,6 +16,7 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 #include "net/pickups.hpp"
 #include "net/savedpicks.hpp"
 
@@ -101,7 +102,7 @@ float __fastcall CollectDetour(void* record) {
         game::ReadMemory(static_cast<const char*>(record) + kPos, pos, sizeof(pos));
         for (int i = 0; i < 3; ++i) p.pos[i] = static_cast<float>(pos[i]);
         const bool shared = p.id && p.type < net::kPickupTypes && Shared(p.type, p.kind);
-        if (shared) session::QueuePickup(p);
+        if (shared && !visit::Apart()) session::QueuePickup(p);
         if (g_sent_logs++ < 100)
             LOG("[pickups] you picked up id %08X (type %u, kind %u) at %.1f %.1f %.1f: %s (thread %lu)", p.id, p.type,
                 p.kind, pos[0], pos[1], pos[2], shared ? "sent" : "not shared", GetCurrentThreadId());
@@ -319,6 +320,7 @@ void __fastcall UpdateDetour(void* arg) {
         g_remote.push_back({p, now});
         g_new_remote = true;
     }
+    if (visit::Apart()) return;  // kept for the host's world
     unsigned long long ready;
     {
         std::lock_guard<std::mutex> l(g_mutex);

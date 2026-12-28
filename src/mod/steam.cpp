@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the Steam transport and the join address (native/net). Details: THIRD-PARTY-NOTICES.txt.
 // Adapted from Stranded Together 2 (native/net/steam_transport.cpp at 284ff4d), Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0.
 // Changed 2026-12-26 for this mod: see THIRD-PARTY-NOTICES.txt.
 // The code never goes into the friends list (rich presence): every friend could join with it.

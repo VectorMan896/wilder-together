@@ -27,6 +27,7 @@
 #include "mod/cargotable.hpp"
 #include "mod/clock.hpp"
 #include "mod/config.hpp"
+#include "mod/worldshare_logic.hpp"
 #include "mod/visit_rules.hpp"
 #include "mod/ability_rules.hpp"
 #include "mod/perks.hpp"
@@ -65,6 +66,7 @@
 #include "net/events.hpp"
 #include "net/path.hpp"
 #include "mod/truckdisplay.hpp"
+#include "mod/passenger.hpp"
 #include "mod/truckseats.hpp"
 #include "net/structures.hpp"
 #include "net/worldlist.hpp"
@@ -81,6 +83,7 @@
 #include "net/backpack.hpp"
 #include "net/dirt.hpp"
 #include "net/worn.hpp"
+#include "net/flight.hpp"
 #include "net/floor.hpp"
 #include "mod/dropper.hpp"
 #include "net/name.hpp"
@@ -191,6 +194,22 @@ void TestPose() {
         b[1] = 0xFF;
         CHECK(net::DecodePose(b, &q) && !(q.flags & net::Pose::kElsewhere));
         CHECK(net::OtherMap(100, 200) && !net::OtherMap(100, 100) && !net::OtherMap(100, net::kAreaUnknown) && !net::OtherMap(net::kAreaUnknown, 200));
+    }
+    {  // where they sit on a vehicle; without the flag nothing of it goes
+        net::Pose a = p;
+        const float turned[9] = {0, -1, 0, 1, 0, 0, 0, 0, 1};
+        a.seat.at[0] = -0.39f, a.seat.at[2] = 2.361f;
+        std::memcpy(a.seat.rot, turned, sizeof(turned));
+        std::uint8_t b[net::kPoseSize];
+        net::EncodePose(a, b);
+        CHECK(net::DecodePose(b, &q) && !(q.flags & net::Pose::kSeated) && q.seat.at[2] == 0 && b[74] == 0);
+        a.flags |= net::Pose::kSeated;
+        net::EncodePose(a, b);
+        CHECK(net::DecodePose(b, &q) && (q.flags & net::Pose::kSeated));
+        for (int i = 0; i < 3; ++i) CHECK(std::fabs(q.seat.at[i] - a.seat.at[i]) < 1e-3f);
+        for (int i = 0; i < 9; ++i) CHECK(std::fabs(q.seat.rot[i] - turned[i]) < 1e-3f);
+        std::memset(b + 76, 0, 18);  // no rotation: not seated, still a pose
+        CHECK(net::DecodePose(b, &q) && q.flags == net::Pose::kHasEntity);
     }
     CHECK(!net::DecodePose(crypto::Bytes(buf, net::kPoseSize - 1), &q));  // short
     buf[0] = 9;
@@ -821,7 +840,7 @@ void TestMusic() {
 
     std::string warn;
     CHECK(!ParseConfig("", &warn).listen_together && ParseConfig("listen_together=1\n", &warn).listen_together && warn.empty());
-    CHECK(!ParseConfig("", &warn).visit_host && ParseConfig("visit_host=1\n", &warn).visit_host && warn.empty());
+    CHECK((ParseConfig("visit_host=0\n", &warn), warn.empty()));  // an older file's: every guest visits now
 }
 
 void TestScore() {
@@ -2634,6 +2653,43 @@ void TestPath() {
 }
 
 void TestTruckSeats() {
+    {  // A copy's engine: still at a stop, the wheels' own speed when it moves, backwards with the throttle back.
+        using ds2coop::vehicleprobe::EngineOf;
+        const auto still = EngineOf(0, 0.6f, 3), on = EngineOf(20, 0.6f, 3), back = EngineOf(-5, 0.6f, 3);
+        CHECK(still.speed == 0 && still.throttle == 0 && still.rpm == 0);
+        CHECK(std::abs(on.speed - 12) < 1e-3 && on.throttle > 0.7f && on.throttle <= 1 && std::abs(on.rpm - 573) < 1);
+        CHECK(back.speed < 0 && back.throttle < 0 && back.rpm > 0);
+    }
+    {  // The passenger's seat: a metre to the truck's right, in a helper that is turned and twice as large.
+        const float truck[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1}, helper[9] = {0, 0, 2, 0, 2, 0, -2, 0, 0};
+        const auto m = ds2coop::passenger::SeatMove(helper, truck, 1, 0.5f, 0.25f);
+        double world[3] = {};
+        for (int k = 0; k < 3; ++k) world[k] = m[0] * helper[k] + m[1] * helper[3 + k] + m[2] * helper[6 + k];
+        CHECK(std::abs(world[0] + 0.5) < 1e-6 && std::abs(world[1] - 1) < 1e-6 && std::abs(world[2] - 0.25) < 1e-6);
+    }
+    {  // A passenger's way across the seats: none of the shift outside, all of it at the driver's place, never backwards.
+        using namespace ds2coop::passenger;
+        {  // a body on a truck and back; the cabin's sway is left out, a lowered seat is not
+            using namespace ds2coop::passenger;
+            const double truck[3] = {-1439.8, 1555.0, 117.7}, body[3] = {-1438.1, 1556.2, 120.0};
+            const float axes[9] = {0, -1, 0, 0.8f, 0, 0.6f, -0.6f, 0, 0.8f}, rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            const net::Seat s = OnTruck(truck, axes, body, rot);
+            double p[3];
+            float r[9];
+            FromTruck(truck, axes, s, p, r);
+            for (int k = 0; k < 3; ++k) CHECK(std::fabs(p[k] - body[k]) < 1e-5);
+            for (int k = 0; k < 9; ++k) CHECK(std::fabs(r[k] - rot[k]) < 1e-5f);
+            const float rest[3] = {0.40f, 1.69f, 2.36f}, left[3] = {0.17f, 1.74f, 2.34f}, low[3] = {0.43f, 1.60f, 1.70f};
+            CHECK(Sway(rest)[0] == 0 && std::fabs(Sway(left)[0] + 0.23f) < 1e-5f && Sway(low)[2] == 0);
+        }
+        CHECK(PassengerShift(-2.6f) == 0 && PassengerShift(-1.6f) == 0 && PassengerShift(0) == kBesideDriver && PassengerShift(0.1f) == kBesideDriver);
+        for (float x = -2; x < 0.2f; x += 0.01f) CHECK(x + 0.01f + PassengerShift(x + 0.01f) > x + PassengerShift(x));
+        for (int late = 0; late < 4; ++late) {  // the body shows the shift of `late` frames ago: it still comes to rest
+            float shift[200] = {};
+            for (int i = 4; i < 200; ++i) shift[i] = NextShift(-0.8f + shift[i - 1 - late < 0 ? 0 : i - 1 - late], shift[i - 1]);
+            CHECK(std::abs(shift[199] - PassengerShift(-0.8f)) < 1e-3f);
+        }
+    }
     using namespace ds2coop::truckseats;
     const Id id1{1}, id2{2};
     CHECK(SameJoint(id1, id1, false));
@@ -2717,7 +2773,7 @@ void TestEvents() {
     CHECK(net::DecodeEvents(buf, &out) && out.size() == 2 && out[0].id == 7 && out[0].flag == 1 && out[0].guid[15] == 0xCD);
     CHECK(out[1].kind == net::EventKind::vehicle && out[1].pos[0] == 171.25 && out[1].rot[8] == 1.f);
     auto bad = buf;
-    bad[4 + 2] = 9;  // unknown kind
+    bad[4 + 2] = 10;  // unknown kind
     CHECK(!net::DecodeEvents(bad, &out));
     bad = buf;
     bad[1] = 1;
@@ -2738,7 +2794,7 @@ void TestEvents() {
     CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::gun_case && out[1].flag == 2 && out[1].guid[0] == 3);
     ev[1].kind = net::EventKind::power, ev[1].flag = 5;
     CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::power && out[1].flag == 5);
-    bad = net::EncodeEvents(ev), bad[4 + 2] = 9;
+    bad = net::EncodeEvents(ev), bad[4 + 2] = 10;
     CHECK(!net::DecodeEvents(bad, &out));
     std::vector<net::WorldEvent> many(20);
     CHECK(net::EncodeEvents(many).size() == 4 + net::kEventsMax * net::kEventSize);
@@ -2824,7 +2880,7 @@ void TestWorldTable() {
     const auto none = net::EncodeTable(net::Table::facilities, 5, 1, {});
     CHECK(none.size() == 1 && in.Add(none[0], &whole) && whole && whole->rows.empty() && whole->kind == net::Table::facilities);
     auto bad = msgs[0];
-    bad[1] = 3;
+    bad[1] = 5;
     CHECK(!in.Add(bad, &whole));
     bad = msgs[0], bad.pop_back();
     CHECK(!in.Add(bad, &whole));
@@ -2832,6 +2888,19 @@ void TestWorldTable() {
     CHECK(!in.Add(bad, &whole));
     bad = msgs[0], bad[net::kTableHeader + 8] = 4;
     CHECK(!in.Add(bad, &whole));
+
+    // The corpus as bits (the 32nd is the sign), and worn sections within 0..100.
+    const std::vector<TableRow> open{{1, -1, 0}, {9, 4, 0}}, worn{{1ull << 50 | 3, 9950, 0}, {0x5000012345, 0, 0}};
+    CHECK(in.Add(net::EncodeTable(net::Table::corpus, 5, 1, open)[0], &whole) && whole && whole->rows == open);
+    CHECK(in.Add(net::EncodeTable(net::Table::tracks, 5, 1, worn)[0], &whole) && whole && whole->rows == worn);
+    CHECK(!in.Add(net::EncodeTable(net::Table::tracks, 5, 1, std::vector<TableRow>{{1, 10001, 0}})[0], &whole));
+    {   // a guest's road: only its own repair goes to the host, wear follows the host
+        using worldshare::GuestTrack, worldshare::Track;
+        CHECK(GuestTrack(80, 80, 80, false) == Track::nothing && GuestTrack(79.5f, 80, 80, false) == Track::nothing);
+        CHECK(GuestTrack(75, 75, 80, false) == Track::set && GuestTrack(80, 80, 60, false) == Track::set);
+        CHECK(GuestTrack(90, 80, 80, false) == Track::tell && GuestTrack(90, 80, 80, true) == Track::tell);
+        CHECK(GuestTrack(90, 90, 80, true) == Track::nothing && GuestTrack(80.4f, 80, 80, false) == Track::nothing);
+    }
 
     const std::vector<TableRow> here{{1, 1, 0}, {2, 2, 0}, {3, 1, 0}}, host{{1, 1, 0}, {2, 3, 0}, {4, 1, 0}};
     const auto d = net::Compare(here, host);
@@ -2854,6 +2923,44 @@ void TestWorldTable() {
     moved[0].host.value = 1;  // the host went on: its time starts again
     due = drift.Step(moved, t + net::kDriftMs);
     CHECK(due.size() == 2 && due[0].diff.key == 3);
+}
+
+void TestFlight() {
+    net::Flight f, out;
+    f.id = 0x1234567890;
+    for (int k = 0; k < 7; ++k) {
+        net::PathPoint p;
+        p.ms = 1000 + k * 30, p.pos[2] = 10 - k, p.rot[0] = p.rot[4] = p.rot[8] = 1;
+        f.way.push_back(p);
+    }
+    auto m = net::EncodeFlight(f);
+    CHECK(!net::Relayed(net::kMsgFlight) && m.size() <= net::kMaxPayload);
+    CHECK(net::DecodeFlight(m, &out) && out.id == f.id && !out.ended && out.way.size() == net::kFlightMoments && out.way.back().ms == 1180 && out.way[0].pos[2] == 8);
+    auto bad = m;
+    bad[1] = 6;
+    CHECK(!net::DecodeFlight(bad, &out));
+    bad = m, bad.pop_back();
+    CHECK(!net::DecodeFlight(bad, &out));
+    f.way.back().pos[0] = NAN;
+    CHECK(!net::DecodeFlight(net::EncodeFlight(f), &out));
+    // Up and down again: still only at the end, and never longer than kLongestMs.
+    net::FlightRest rest;
+    std::uint64_t t = 5000;
+    double at[3] = {};
+    for (int k = 0; k <= 40; ++k, t += 25) {
+        at[2] = 5.0 * k * 0.025 - 4.9 * k * 0.025 * k * 0.025;
+        CHECK(!rest.Step(t, at));
+    }
+    std::uint64_t still = 0;
+    while (!rest.Step(t, at)) t += 25, still += 25;
+    CHECK(still >= 300 && still <= net::FlightRest::kStillMs);
+    net::FlightRest rolls;
+    for (t = 1000; t < 1000 + net::FlightRest::kLongestMs; t += 100) {
+        at[0] += 1;
+        CHECK(!rolls.Step(t, at));
+    }
+    at[0] += 1;
+    CHECK(rolls.Step(t, at));
 }
 
 // The block arrives whole whatever the line does to the messages: lost, twice, late.
@@ -3018,23 +3125,26 @@ void TestVisit() {
         g.s.again = false, g.s.block = true, g.step(), g.s.block = false, g.s.unpacked = 1, g.step(), g.s.unpacked = 0;
         CHECK(g.step() == Action::none && g.step(kBeginMs) == Action::load);
     }
-    {   // the player loads a save of their own from the visit: closed until it stands, and no new visit
+    {   // the player loads a save of their own from the visit: closed until it stands; still joined, so the host's world comes again
         Game g;
         g.visit();
         g.s.file = g.s.busy = true;
-        CHECK(g.step() == Action::none && g.v.state == State::leaving && g.v.left);
+        CHECK(g.step() == Action::none && g.v.state == State::leaving && !g.v.left);
         g.s.busy = false;
         CHECK(g.step(5000) == Action::none && g.step(5000) == Action::none && g.v.held);  // the visited world still stands
         g.s.world = false, g.step(5000), g.s.world = true;
         CHECK(g.step() == Action::none && g.step(kQuietMs) == Action::release && !g.v.held);
         g.s.file = false;
-        CHECK(g.step(100000) == Action::none);
+        CHECK(g.step() == Action::ask);
     }
     {   // the title from the game's own menu
         Game g;
         g.visit();
         g.s.title = true, g.s.world = false;
-        CHECK(g.step() == Action::none && g.v.state == State::leaving && g.step() == Action::none && g.step(kQuietMs) == Action::release && g.v.left);
+        CHECK(g.step() == Action::none && g.v.state == State::leaving && g.step() == Action::none && g.step(kQuietMs) == Action::release);
+        CHECK(g.step() == Action::none);  // at the title: once they continued
+        g.s.title = false, g.s.world = true;
+        CHECK(g.step() == Action::ask);
     }
     {   // damaged three times: given up, the own world was never touched
         Game g;
@@ -3275,6 +3385,33 @@ void TestStructures() {
     CHECK(net::NeedsRemake(s, f));
     f.points.clear();
     CHECK(!net::Settled(f) && net::NeedsRemake(f, s) && !net::NeedsRemake(s, f));
+    {  // where it ends and the rest a save keeps, at the most points too: 10 events, the most the host's list takes for one
+        net::Structure r = s, back;
+        r.points.resize(net::kRopePoints, s.points.back());
+        r.rest = net::RopeRest{{{1790.f, -9.f, 4.f}, 5}, {{0.5f, -0.25f, 1.f}, 1100}};
+        const std::vector<net::WorldEvent> sent = net::ToEvents(r);
+        CHECK(sent.size() == net::kEventsMax);
+        const auto same = [&](const net::Structure& x) {
+            return x.points.size() == net::kRopePoints && x.points_flag == 1 && x.rest && x.rest->end.pos[0] == 1790.f && x.rest->end.type == 5 &&
+                   x.rest->extra.pos[1] == -0.25f && x.rest->extra.type == 1100 && !net::RopeMoved(net::RopePath(x), net::RopePath(r), 0.f);
+        };
+        std::optional<net::Structure> in;
+        for (const net::WorldEvent& one : sent) in = inbox.Add(one, &removed, &wrong);
+        CHECK(in && !wrong && same(*in));
+        CHECK(net::ParseStructureLine(net::StructureLine(r, "Two Words"), &back, &owner) && same(back));
+        // One whose end is not known (an older build's) is made again once it is; not the other way round.
+        net::Structure without = r;
+        without.rest.reset();
+        CHECK(net::NeedsRemake(without, r) && !net::NeedsRemake(r, without) && !net::NeedsRemake(r, r));
+        back.rest->end.pos[1] -= 1.f;
+        CHECK(net::NeedsRemake(r, back));
+        back.rest->end.pos[0] = 0.f;  // the middle of the map: not an end
+        for (const net::WorldEvent& one : net::ToEvents(back)) in = inbox.Add(one, &removed, &wrong);
+        CHECK(!in && wrong);
+        std::string cut = net::StructureLine(s, "x");
+        cut.replace(cut.find(":1;"), 3, ":3;");  // the bit without the two: they are taken from the points, and an end has bits 0 to 2 only
+        CHECK(!net::ParseStructureLine(cut, &back, &owner));
+    }
     net::Structure far_rope = s;
     far_rope.points[0].pos[0] += 500.f;
     for (const net::WorldEvent& one : net::ToEvents(far_rope)) CHECK(!inbox.Add(one, &removed, &wrong));
@@ -3709,6 +3846,38 @@ void TestHipScale() {
     CHECK(game::Lower(you.data(), rest.data(), -2.f) && close(you[1 * 12 + 6], once[1 * 12 + 6]));
     rest[1 * 12 + 6] = 0;
     CHECK(!game::Lower(you.data(), rest.data(), 2.f) && close(you[1 * 12 + 6], once[1 * 12 + 6]));
+    {   // A view out of its own eyes: only the head's scale changes
+        auto seen = rainy;
+        game::ShrinkHead(seen.data(), 80);
+        int changed = 0;
+        for (std::size_t i = 0; i < seen.size(); ++i) changed += seen[i] != rainy[i];
+        CHECK(changed <= 3 && seen[32 * 12 + 8] == 0.001f && seen[32 * 12 + 10] == 0.001f && seen[32 * 12 + 4] == rainy[32 * 12 + 4]);
+        game::ShrinkHead(seen.data(), 44);
+    }
+    {   // Which meshes go off with it: hair hangs on joints of its own without a parent, a jacket on a few near the neck
+        const std::vector<std::string> names{"JNT_C_B_005_Spine", "JNT_C_B_006_Neck", "JNT_C_B_008_Head", "JNT_C_B_009_Head_a", "JNT_C_B_010_Hair_PBD",
+                                             "JNT_C_B_011_Haira_PBD", "JNT_L_B_001_Arm", "JNT_L_B_002_Arm", "JNT_C_B_020_Hood_PBD"};
+        const std::vector<std::int16_t> parents{-1, 0, 1, 2, -1, -1, 0, 6, -1};
+        CHECK(game::OnHead(names, parents, {2, 4, 5}) && game::OnHead(names, parents, {3}) && game::OnHead(names, parents, {1, 2, 8, 0}));
+        CHECK(!game::OnHead(names, parents, {1}) && !game::OnHead(names, parents, {0, 6, 7, 1, 2}) && !game::OnHead(names, parents, {6, 7}));
+        CHECK(game::OnHead(names, parents, {2, 4, 5}) == 3 && game::OnHead(names, parents, {3}) == 1);  // two hair joints; none
+        CHECK(!game::OnHead(names, parents, {}) && !game::OnHead(names, parents, {2, 40}));
+    }
+    {   // Lou's strap on a person: the body's joints are the person's, the sling's its own
+        std::array<float, game::kPersonJoints * 12> person;
+        std::array<float, game::kStrapJoints * 12> sling, out;
+        for (std::size_t i = 0; i < person.size(); ++i) person[i] = 1000.f + i;
+        for (std::size_t i = 0; i < sling.size(); ++i) sling[i] = float(i);
+        game::StrapPose(out.data(), person.data(), sling.data(), nullptr);
+        CHECK(out[0] == 1000 && out[8 * 12] == 1000 + 30 * 12 && out[36 * 12 + 11] == 1000 + 68 * 12 + 11 && out[43 * 12] == 1000 + 79 * 12);
+        CHECK(out[14 * 12] == 3 * 12 && out[29 * 12] == 18 * 12 && out[34 * 12 + 11] == 34 * 12 + 11);  // Sam's strap has another order
+        int taken = 0;
+        for (int k = 0; k < game::kStrapJoints; ++k)
+            for (int o = 0; o < game::kStrapJoints; ++o) taken += game::StrapOnSams(o) == k;
+        CHECK(taken == game::kStrapJoints && game::StrapOnSams(3) == 19 && game::StrapOnSams(13) == 29);
+        game::StrapPose(out.data(), person.data(), nullptr, sling.data());
+        CHECK(out[14 * 12] == 14 * 12 && out[34 * 12 + 11] == 34 * 12 + 11);
+    }
     // How wide its upper body is against yours: a spine up from the hips with two shoulders out to the sides, turned a
     // quarter round the spine by your rotation; out of reason or another rig is 1.
     std::vector<std::int16_t> parents(80, 1);
@@ -4946,7 +5115,7 @@ void TestConfig() {
     CHECK(t.find("; off | host | guest") != std::string::npos && t.find("role=guest") != std::string::npos);
     t = UpdateConfigText("debug_keys=1\r\nrole = host ; old\r\nrole=guest\r\n# end", u);
     CHECK(t == "debug_keys=1\r\nrole=guest\r\n# end\r\nport=5001\r\nhost_address=100.64.1.2\r\n"
-               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nlisten_together=0\r\nvisit_host=0\r\nsuit_colour=0\r\npower_key=F\r\n");
+               "join_code=ABCDE-FGHJK-MNPQR-STVWX\r\nsteam=0\r\nsteam_code=\r\nfriendly_fire=0\r\nwelcome=1\r\nlisten_together=0\r\nsuit_colour=0\r\npower_key=F\r\n");
     u.suit_colour = 10;  // the Settings tab's suit colour is saved and read back; out of range warns
     CHECK(ParseConfig(UpdateConfigText(kDefaultConfigText, u), &warn).suit_colour == 10);
     warn.clear();
@@ -5374,6 +5543,12 @@ void TestFloorLogic() {
         CHECK(pairs.size() == 2 && pairs[0].entry == 1 && pairs[0].candidate == 0 && pairs[1].entry == 0 && pairs[1].candidate == 1);
         CHECK(floor::MatchPieces({{7, true, {0, 0, 0}, 0x10}}, {{7, true, {20, 0, 0}, 0x20}}).empty());
     }
+    {   // in a copy of the host's world: the piece with the same number, from anywhere, before the order's and the nearest
+        const std::vector<floor::Spot> host{{7, true, {0, 0, 0}, 0x10, 5}, {7, true, {1, 0, 0}, 0, 6}};
+        const std::vector<floor::Spot> yours{{7, true, {0, 0, 0}, 0x10, 9}, {7, true, {900, 0, 0}, 0, 5}, {8, true, {1, 0, 0}, 0, 6}};
+        const auto pairs = floor::MatchPieces(host, yours);
+        CHECK(pairs.size() == 2 && pairs[0].entry == 0 && pairs[0].candidate == 1 && pairs[0].copied && pairs[1].entry == 1 && pairs[1].candidate == 0);
+    }
     CHECK(floor::MatchPieces({}, cands).empty() && floor::MatchPieces(entries, {}).empty());
 }
 
@@ -5393,6 +5568,8 @@ void TestBodies() {
     CHECK(castload::SwitchedPieces(2) == 0 && castload::SwitchedPieces(31) == 0);  // an older build's numbers
     CHECK(castload::HairPiece("023D096EF3E347FDA46E5E1B97976235") == 1 && castload::HairPiece("F82E61C08D11404A946A9209935237D1") == 28);
     CHECK(!castload::HairPiece("4300EE03119F469EB6ADE646D2F4AF34") && !castload::HairPiece(""));
+    CHECK(castload::KeptOn("4300EE03119F469EB6ADE646D2F4AF34", castload::kKept) == (castload::kKept & ~castload::kHood));
+    CHECK(castload::KeptOn("023D096EF3E347FDA46E5E1B97976235", castload::kKept) == castload::kKept);
     for (std::size_t i = 0; i < std::size(castload::kLooks); ++i) {
         const castload::Look& l = castload::kLooks[i];
         CHECK(l.key.empty() ? i == 0 : l.key.size() == 32 && !castload::CastFiles(l.key)[0].empty());
@@ -5404,7 +5581,11 @@ void TestBodies() {
         }
         CHECK(!twice && !apart);
     }
-    CHECK(castload::LookOf("")->who == "Sam" && !castload::LookOf("0CD8A21390A2477AADF9A33BABF5790E"));  // bent legs
+    CHECK(castload::LookOf("")->who == "Sam" && !castload::LookOf("17DA31CD37FC486F906D72308DA65DC6"));  // the ghost mech has no head
+    // The same as Fragile's coat and hat, and as her porter suit (the owner, 2026-12-28).
+    CHECK(!castload::LookOf("01288911640E458285E1AADF1A655861") && !castload::LookOf("E8D3CD44D56F4453AB4D7B4D431E86EF"));
+    CHECK(castload::KeptOn("1C98B3CD14514615B77D70DF8058CCA9", castload::kKept) == (castload::kKept & ~castload::kHood));
+    CHECK(!castload::LookOf("2D8566E1B41B47D098476183E0558569"));  // an NPC with moves of its own (the owner, 2026-12-28)
     // Dollman is gear and the samurai is too big (the owner, 2026-12-25).
     CHECK(!castload::LookOf("9FCE4842807244E384E8AA72D756B7F6") && !castload::LookOf("901B561CF4BB43F1ADFAE62BF5CE04D9"));
     // The owner's named cutscene characters load from their files.
@@ -5734,6 +5915,21 @@ void TestHeldClock() {
 }
 
 void TestQuakeRepeat() {
+    {  // The main shock after a guest's warning: only if none came in 15 s, once.
+        using namespace ds2coop::quakeprobe;
+        MainShock m;
+        std::array<std::uint8_t, 16> a{}, b{};
+        a[0] = 1, b[0] = 2;
+        m.Played(a, 1, false, 1000);
+        CHECK(!m.Due(1000 + kMainShockMs));  // the host's own warning: its own script goes on
+        m.Played(a, 1, true, 1000);
+        CHECK(!m.Due(999 + kMainShockMs));
+        m.Played(b, 0, true, 2000);  // another quake's
+        CHECK(m.Due(1000 + kMainShockMs) && !m.Due(1001 + kMainShockMs));
+        m.Played(a, 1, true, 1000);
+        m.Played(a, 0, false, 9000);  // it came
+        CHECK(!m.Due(1000 + kMainShockMs));
+    }
     using ds2coop::quakeprobe::RepeatFilter;
     using ds2coop::quakeprobe::kQuakeRepeatMs;
     RepeatFilter f;
@@ -5953,6 +6149,7 @@ int wmain(int argc, wchar_t** argv) {
     TestWorldList();
     TestBulk();
     TestWorldTable();
+    TestFlight();
     TestWorldCopy();
     TestVisit();
     TestMaterials();

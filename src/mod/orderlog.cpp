@@ -4,6 +4,8 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "mod/edition.hpp"
 #include "mod/facts.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
@@ -860,8 +863,34 @@ void NoteCutscene(const std::array<std::uint8_t, 16>& network, int node, const v
         opened ? "the terminal was opened" : "10 s ago");
 }
 
+namespace {
+// The steps of an order (docs/re/st2-0.4.0-compare.md, "Order steps"), log only: which game ran which step, and when. A step's resource (instance
+// +0x10): its number +0x10, its order +0x20, its place in the order +0x28.
+using SectionFn = std::uint8_t(__fastcall*)(char* step, std::uint8_t on, void* info, std::uint8_t done);
+SectionFn g_section = nullptr;
+std::uint8_t __fastcall SectionDetour(char* step, std::uint8_t on, void* info, std::uint8_t done) {
+    const std::uint8_t r = g_section(step, on, info, done);
+    struct { std::uint64_t id[2]; std::uint64_t order; std::int32_t at; } s{};
+    const char* res = nullptr;
+    if (!game::ReadMemory(step + 0x10, &res, 8) || !game::ReadMemory(res + 0x10, &s, 28)) return r;
+    static std::mutex s_lock;
+    static std::map<std::array<std::uint64_t, 2>, int> s_last;
+    static int s_lines = 0;
+    std::lock_guard<std::mutex> l(s_lock);
+    const int now = on | done << 1 | r << 2;
+    const auto [it, first] = s_last.try_emplace({s.id[0], s.id[1]}, now);
+    if ((!first && it->second == now) || s_lines >= 1500) return r;
+    it->second = now, ++s_lines;
+    LOG("[steps] %s: step %d of %016llX (%016llX%016llX), done %u, answer %u, you are player %d", on ? "begins" : "ends", s.at, static_cast<unsigned long long>(s.order),
+        static_cast<unsigned long long>(s.id[0]), static_cast<unsigned long long>(s.id[1]), done, r, session::MyPlayer());
+    return r;
+}
+}  // namespace
+
 void Install() {
     const game::Addresses& a = game::Get();
+    if constexpr (kDevTools)
+        if (a.section_run) hooks::Create("section_run", reinterpret_cast<SectionFn>(a.section_run), &SectionDetour, &g_section);
     if (a.complete_mission) hooks::Create("complete_mission", reinterpret_cast<CompleteFn>(a.complete_mission), &CompleteDetour, &g_complete);
     if (!a.order_event || !hooks::Create("order_event", reinterpret_cast<EventFn>(a.order_event), &EventDetour, &g_event))
         LOG("[orders] a story order's finish is not shared: no hook");

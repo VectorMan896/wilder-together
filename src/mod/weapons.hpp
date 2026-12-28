@@ -37,6 +37,8 @@ void ApplyTools(void* body, std::uint32_t in_hand, std::uint32_t which, std::uin
 // The weapon id of what `player` holds and sees in a hand (a DSWeaponEntity on them, visible, on its hand helper), 0 if
 // none. 2026-12-11: the Strand you see is not your inventory entry 1 (whose parts are never visible).
 std::uint16_t HeldWeaponId(void* player);
+// Log only: the climbing anchor in your hand, each time its aim changes (docs/re/anchor-rope.md). Frame thread.
+void LogAnchorAim(void* player);
 // The local player's weapon flags per carried record (kCargoInHand, kCargoWeaponHidden), from its inventory's weapon
 // entries: ORed into `flags[i]` for records[i]. Also logs the entries when they change (a read-only probe).
 void ReadWeaponFlags(void* player, const void* const* records, std::uint8_t* flags, std::size_t count,

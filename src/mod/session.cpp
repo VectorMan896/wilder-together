@@ -236,6 +236,8 @@ std::vector<std::vector<std::uint8_t>> g_qpid_out;  // host: the area list to se
 std::vector<net::Pick> g_picks_out, g_picks_in;    // the host's picked order pieces: to send, received (under g_pose_mutex)
 bool g_picks_in_new = false;
 std::vector<net::QpidArea> g_qpid_in;              // guest: the host's, not taken yet (under g_pose_mutex)
+std::vector<std::vector<std::uint8_t>> g_flights_out;  // the same way
+std::vector<net::Flight> g_flights_in;
 std::vector<std::vector<std::uint8_t>> g_tables_out, g_tables_in;  // host: to send once; guest: not taken yet (under g_pose_mutex)
 // The host's boss fight (type 34; under g_pose_mutex). Host: the newest status and when it was published (sent every
 // net::kBossEveryMs while it is newer than 1 s). Guest: the host's newest, not taken yet.
@@ -1019,6 +1021,14 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_tables_in.size() < 64) g_tables_in.push_back(data);
         }
+    } else if (type == net::kMsgFlight) {
+        net::Flight f;
+        if (!net::DecodeFlight(data, &f)) {
+            Bad("flight", data.size(), origin);
+        } else if (origin == 0 && !host()) {  // only the host's counts
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (g_flights_in.size() < 128) g_flights_in.push_back(std::move(f));
+        }
     } else if (type == net::kMsgRepair) {
         net::Repair rp;
         if (!net::DecodeRepair(data, &rp)) {
@@ -1639,11 +1649,13 @@ void Net::SendLocal(std::uint64_t now) {
             if (link_.peer_connected(peer))
                 for (const auto& m : q) link_.SendTo(peer, m);
     }
-    if (host()) {  // orders and facilities, for guests in this world
+    if (host()) {  // the world's tables and cargo on its way, for guests in this world
         std::vector<std::vector<std::uint8_t>> tables;
         {
             std::lock_guard<std::mutex> l(g_pose_mutex);
             tables.swap(g_tables_out);
+            tables.insert(tables.end(), std::make_move_iterator(g_flights_out.begin()), std::make_move_iterator(g_flights_out.end()));
+            g_flights_out.clear();
         }
         for (int peer = 0; peer < kPlayers; ++peer)
             if (link_.peer_connected(peer))
@@ -2544,6 +2556,17 @@ void TakeTables(std::vector<std::vector<std::uint8_t>>* out) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
     out->swap(g_tables_in);
     g_tables_in.clear();
+}
+
+void QueueFlight(std::vector<std::uint8_t> msg) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (g_flights_out.size() < 64) g_flights_out.push_back(std::move(msg));
+}
+
+void TakeFlights(std::vector<net::Flight>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    out->swap(g_flights_in);
+    g_flights_in.clear();
 }
 
 void SetHostPicks(std::vector<net::Pick> picks) {

@@ -816,11 +816,24 @@ void SampleBackground(unsigned long long now) {
     LOG("[local-test] gameplay background after %llu ms, paused %d", now - since, int((state.lo & (1ull << 30)) != 0));
 }
 
+struct {
+    void *present = nullptr, *present1 = nullptr, *resize = nullptr, *resize1 = nullptr, *create = nullptr, *create_hwnd = nullptr;
+    bool found = false;
+} g_dxgi;
+
+void WatchSwapchains() {
+    auto& d = g_dxgi;
+    d.found = FindSwapchainFunctions(&d.present, &d.present1, &d.resize, &d.resize1, &d.create, &d.create_hwnd);
+    if (!d.found) return;
+    if (d.create && hooks::Create("dxgi_create_swapchain", reinterpret_cast<CreateFn>(d.create), &CreateDetour, &g_create))
+        hooks::EnableOne("dxgi_create_swapchain", d.create);
+    if (d.create_hwnd && hooks::Create("dxgi_create_swapchain_hwnd", reinterpret_cast<CreateHwndFn>(d.create_hwnd), &CreateHwndDetour, &g_create_hwnd))
+        hooks::EnableOne("dxgi_create_swapchain_hwnd", d.create_hwnd);
+}
+
 void Install(bool log) {
     g_log = log;
-    void *present = nullptr, *present1 = nullptr, *resize = nullptr, *resize1 = nullptr, *create = nullptr,
-         *create_hwnd = nullptr;
-    if (FindSwapchainFunctions(&present, &present1, &resize, &resize1, &create, &create_hwnd)) {
+    if (const auto& [present, present1, resize, resize1, create, create_hwnd, found] = g_dxgi; found) {
         LOG("[gfx] DXGI swapchain functions: Present %s, Present1 %s, ResizeBuffers %s, ResizeBuffers1 %s, "
             "CreateSwapChain %s, CreateSwapChainForHwnd %s", Where(present).c_str(), Where(present1).c_str(),
             Where(resize).c_str(), Where(resize1).c_str(), Where(create).c_str(), Where(create_hwnd).c_str());
@@ -828,10 +841,6 @@ void Install(bool log) {
         if (present1) hooks::Create("dxgi_present1", reinterpret_cast<Present1Fn>(present1), &Present1Detour, &g_present1);
         hooks::Create("dxgi_resize_buffers", reinterpret_cast<ResizeFn>(resize), &ResizeDetour, &g_resize);
         if (resize1) hooks::Create("dxgi_resize_buffers1", reinterpret_cast<Resize1Fn>(resize1), &Resize1Detour, &g_resize1);
-        if (create) hooks::Create("dxgi_create_swapchain", reinterpret_cast<CreateFn>(create), &CreateDetour, &g_create);
-        if (create_hwnd)
-            hooks::Create("dxgi_create_swapchain_hwnd", reinterpret_cast<CreateHwndFn>(create_hwnd), &CreateHwndDetour,
-                          &g_create_hwnd);
     }
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
         if (auto* f = reinterpret_cast<GetRawInputDataFn>(GetProcAddress(user32, "GetRawInputData")))

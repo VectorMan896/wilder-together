@@ -60,6 +60,7 @@
 #include "mod/likes.hpp"
 #include "mod/skinprobe.hpp"
 #include "mod/voice.hpp"
+#include "mod/faces.hpp"
 #include "mod/pickups.hpp"
 #include "mod/cargo.hpp"
 #include "mod/cargotable.hpp"
@@ -69,7 +70,9 @@
 #include "mod/music.hpp"
 #include "mod/nametag.hpp"
 #include "mod/party.hpp"
+#include "mod/passenger.hpp"
 #include "mod/combatprobe.hpp"
+#include "mod/edition.hpp"
 #include "mod/mirror.hpp"
 #include "mod/motion.hpp"
 #include "mod/puppet.hpp"
@@ -129,7 +132,7 @@ struct PartTime {
     const char* name;
     double ms, worst;
 };
-PartTime g_parts[32];
+PartTime g_parts[64];
 int g_part_count = 0;
 double Now() {
     LARGE_INTEGER f, c;
@@ -144,7 +147,7 @@ void Timed(const char* name, F&& f) {
     int i = 0;
     while (i < g_part_count && g_parts[i].name != name) ++i;
     if (i == g_part_count) {
-        if (g_part_count == 32) return;
+        if (g_part_count == std::size(g_parts)) return;
         g_parts[g_part_count++] = {name, 0, 0};
     }
     g_parts[i].ms += ms, g_parts[i].worst = std::max(g_parts[i].worst, ms);
@@ -156,7 +159,7 @@ void LogPartTimes(ULONGLONG now, unsigned long long frames) {
     if (now - s_ms < 10000 || frames == s_frames) return;
     const double n = double(frames - s_frames);
     s_ms = now, s_frames = frames;
-    PartTime sorted[32];
+    PartTime sorted[std::size(g_parts)];
     std::copy(g_parts, g_parts + g_part_count, sorted);
     std::sort(sorted, sorted + g_part_count, [](const PartTime& a, const PartTime& b) { return a.ms > b.ms; });
     std::string s;
@@ -253,6 +256,13 @@ void SyncPlayers(ULONGLONG now) {
         if (world.cutscene) mine.flags |= net::Pose::kInCutscene;
         for (int i = 0; i < 3; ++i) mine.pos[i] = t.pos[i];
         for (int i = 0; i < 9; ++i) mine.rot[i] = t.rot[i];
+        game::WorldTransform vehicle{};
+        std::array<float, 3> sway{};
+        if (passenger::Sits(entity, &vehicle, &sway)) {
+            mine.flags |= net::Pose::kSeated;
+            mine.seat = passenger::OnTruck(vehicle.pos, vehicle.rot, t.pos, t.rot);
+            for (int i = 0; i < 3; ++i) mine.seat.at[i] -= sway[i];
+        }
     }
     mine.area = game::CurrentArea();
     if (static std::uint16_t s_area = net::kAreaUnknown; mine.flags && mine.area != s_area) {
@@ -365,6 +375,7 @@ void SyncPlayers(ULONGLONG now) {
                     gear.flags |= net::Gear::kHasScanDir, gear.scan_yaw = static_cast<std::uint16_t>(yaw), gear.light_pitch = pitch;
             }
             gear.held_weapon = game::HeldWeaponId(entity);
+            game::LogAnchorAim(entity);
             shotprobe::NoteHeld(gear.held_weapon, entity);
             static std::uint32_t s_shown_logged = ~0u;  // logged when it changes (the canteen shows while drinking)
             if (gear.equip_shown != s_shown_logged) s_shown_logged = gear.equip_shown, game::LogEquipmentShown(gear.equip_shown);
@@ -452,8 +463,10 @@ void SyncPlayers(ULONGLONG now) {
         }
     }
     Timed("vehicleprobe", [&] { vehicleprobe::Tick(entity, now); });
+    passenger::Tick(ready ? entity : nullptr, now);
     Timed("signprobe", [&] { signprobe::Tick(entity, now); });
     Timed("featureprobe", [&] { featureprobe::Tick(entity, now); });
+    quakeprobe::Tick(now);
     Timed("combatprobe", [&] { combatprobe::Tick(entity, now); });
     Timed("inspector", [&] { inspector::Tick(entity, now); });
     Timed("teleport", [&] { teleport::Tick(entity); });
@@ -578,7 +591,8 @@ void SyncPlayers(ULONGLONG now) {
         if (session::TakePartnerGear(player, &s_gear[slot])) in.gear = &s_gear[slot];
     }
     Timed("puppet", [&] { puppet::Tick(now, entity, s_in, g_debug_keys); });
-    castload::DressBodies(entity);
+    Timed("dress", [&] { castload::DressBodies(entity); });
+    Timed("faces", [&] { faces::Tick(entity); });
     nametag::Tick(world, mine, have_scans ? scans : -1, scan_yaw, now);
     for (int slot = 1; slot <= bodies::kMaxBodies; ++slot) {
         const puppet::PartnerIn& in = s_in[slot];

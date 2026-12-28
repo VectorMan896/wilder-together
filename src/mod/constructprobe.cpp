@@ -15,6 +15,7 @@
 
 #include <atomic>
 
+#include "mod/bodies_logic.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/likes.hpp"
@@ -158,13 +159,15 @@ struct PrintWatch {
 };
 std::vector<PrintWatch> g_prints;  // under g_share_lock
 // Your own new anchor's rope running out (#77, docs/re/structures.md 2026-12-22: yours starts at length 0, the copy at 30):
-// logged 10 times a second for 15 s, to see which value grows. Two anchors a game run, new ones only (+0x9E 0): the logs
+// logged 10 times a second for 15 s, to see which value grows; then for 3 minutes each time its state changes: who holds it, when it
+// is let go, when it lies still (docs/re/anchor-rope.md). Two anchors a game run, new ones only (+0x9E 0): the logs
 // of 12-23 01:24 and 17:29 watched 00002B93, a save's anchor registered at load, which never changed (length 30, 6 points).
 struct RopeWatch {
     void* obj;
     std::uint32_t id;
     unsigned long long t0 = 0, next = 0;
     void* rope = nullptr;  // its DSFieldRope, once found among the standing ones
+    std::array<std::uint32_t, 3> state{};  // at the last look: the simulation's +0x710, +0x1B8, +0x1A4
     bool mine = true;
 };
 std::vector<RopeWatch> g_ropes;  // under g_share_lock
@@ -213,6 +216,38 @@ void ReadPoints(const void* from, std::size_t points, std::size_t count, net::St
     }
     s->points_flag = Rd<std::uint8_t>(from, count + 5);
 }
+
+// The rest of a standing anchor's rope, as a save keeps it (0x12EB5F0), after field_rope_refresh. +0x87A: read from a rope that
+// runs; else what was read before stays.
+void ReadRest(const void* c, net::Structure* s) {
+    if (s->points.empty()) return s->rest.reset();
+    if (!Rd<std::uint8_t>(c, 0x87A)) return;
+    net::RopeRest r;
+    game::ReadMemory(static_cast<const char*>(c) + 0x850, r.end.pos, sizeof(r.end.pos));
+    game::ReadMemory(static_cast<const char*>(c) + 0x860, r.extra.pos, sizeof(r.extra.pos));
+    const auto joint = Rd<std::int32_t>(c, 0x870);
+    bool good = joint >= 0 && joint <= net::kRopeJoint;
+    for (int k = 0; k < 3; ++k) good &= std::fabs(r.end.pos[k] - s->pos[k]) < 300.0 && std::fabs(r.extra.pos[k]) < 1e5f;
+    if (!good) {
+        static int s_logs = 0;
+        if (s_logs++ < 20)
+            LOG("[construct] a rope's end not read: %.1f %.1f %.1f, its anchor at %.1f %.1f %.1f; +0x860 %g %g %g, joint %d", r.end.pos[0],
+                r.end.pos[1], r.end.pos[2], s->pos[0], s->pos[1], s->pos[2], r.extra.pos[0], r.extra.pos[1], r.extra.pos[2], joint);
+        return s->rest.reset();
+    }
+    r.extra.type = static_cast<std::uint16_t>(joint);
+    r.end.type = static_cast<std::uint16_t>((Rd<std::uint8_t>(c, 0x878) ? 1 : 0) | 2 | (Rd<std::uint8_t>(c, 0x87B) ? 4 : 0));
+    s->rest = r;
+}
+
+// Its simulation, as the DSFieldRope reads it each frame (0x12EBBF0). Not in the entity's list.
+char* RopeSim(const void* rope) {
+    char* s = Rd<char*>(Rd<char*>(rope, 0x430), 0x310);
+    return s ? s - 0x20 : nullptr;
+}
+
+// A player's hand is on this rope, or they climb it.
+bool RopeHeld(const void* rope) { return Rd<std::uint8_t>(RopeSim(rope), 0x710) & 1; }
 
 // Job threads. The game registers a save's structures in one burst (+0x9E set, 0 on a new one): what an earlier save
 // had and this one does not bring is not in this world any more.
@@ -547,6 +582,76 @@ std::uint64_t __fastcall LadderStartDetour(void* point) {
     return r;
 }
 
+// An anchor another player placed a moment ago: its rope starts in their hand, not lying (docs/re/anchor-rope.md, section 2). The game
+// does that for yours only, so it passes for yours just then, as a ladder does.
+struct HandRope {
+    std::uint32_t id;
+    std::string owner;
+    void* rope = nullptr;  // the DSFieldRope, once it started
+    bool logged = false;
+};
+std::mutex g_hand_lock;
+std::vector<HandRope> g_hand_ropes;
+PointInitFn g_rope_start = nullptr;
+
+std::uint64_t __fastcall RopeStartDetour(void* point) {
+    char* owner = static_cast<char*>(point) + 0x30;
+    if (*owner != 2 || !TakeFresh(point)) return g_rope_start(point);
+    *owner = 1;
+    const std::uint64_t r = g_rope_start(point);
+    *owner = 2;
+    const auto id = Rd<std::uint32_t>(point, 0x70);
+    std::lock_guard<std::mutex> l(g_hand_lock);
+    for (HandRope& h : g_hand_ropes)
+        if (h.id == id) h.rope = point;
+    LOG("[construct] rope %08X starts in its owner's hand", id);
+    return r;
+}
+
+void AddHandRope(std::uint32_t id, const std::string& owner) {
+    std::lock_guard<std::mutex> l(g_hand_lock);
+    g_hand_ropes.push_back({id, owner});
+}
+
+bool SetRopeEnd(char* sim, const float* at) {
+    __try {
+        std::memcpy(sim + 0x5C0, at, 16);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Frame thread, each frame: the end of such a rope is at its owner's hand, as the game keeps it at yours (0x1164020). It ends when the
+// anchor is made again with the rope as it came to lie, or is gone.
+void HandRopeTick() {
+    std::lock_guard<std::mutex> l(g_hand_lock);
+    const int me = session::MyPlayer();
+    std::erase_if(g_hand_ropes, [&](HandRope& h) {
+        if (!h.rope) return false;
+        char* const sim = RopeSim(h.rope);
+        // It may be gone since the last frame: all of it must still be this rope.
+        if (Rd<std::uint32_t>(h.rope, 0x70) != h.id || !sim || Rd<void*>(Rd<char*>(sim, 0x48), 0x350) != h.rope) return true;
+        void* body = nullptr;
+        for (int p = 0; p < 4 && !body; ++p)
+            if (p != me && session::DisplayName(p) == h.owner) body = game::BodyInSlot(bodies::SlotOfPlayer(p, me));
+        game::WorldTransform t{};
+        if (!body || !(Rd<std::uint8_t>(sim, 0x710) & 8) || !game::GetWorldTransform(body, &t)) return false;
+        float hand[4] = {};
+        for (int k = 0; k < 3; ++k) hand[k] = static_cast<float>(t.pos[k] + 0.25 * t.rot[3 + k] + 1.05 * t.rot[6 + k]);
+        hand[3] = hand[2];  // as the game writes it: z once more
+        const double* at = nullptr;
+        double anchor[3] = {};
+        if (game::ReadMemory(static_cast<const char*>(h.rope) + 0xF0, anchor, sizeof(anchor))) at = anchor;
+        const double far_m = at ? std::hypot(hand[0] - at[0], hand[1] - at[1], hand[2] - at[2]) : 1e9;
+        if (far_m > Rd<float>(h.rope, 0x898)) return false;  // farther than the rope is long: its end stays where it was
+        if (!SetRopeEnd(sim, hand)) return true;
+        if (!h.logged) LOG("[construct] rope %08X follows %s's hand, %.1f m from its anchor", h.id, h.owner.c_str(), far_m);
+        h.logged = true;
+        return false;
+    });
+}
+
 void* MakeNet(const net::Structure& s, bool fresh) {
     const auto& a = game::Get();
     void* mgr = Manager();
@@ -564,6 +669,7 @@ void* MakeNet(const net::Structure& s, bool fresh) {
         rope[5 + i * 4] = s.points[i].type;
     }
     const bool has_rope = s.kind == net::kRope && !s.points.empty();
+    const net::RopeRest* const rest = s.rest ? &*s.rest : nullptr;
     char* obj = nullptr;
     t_making = true;
     __try {
@@ -576,6 +682,15 @@ void* MakeNet(const net::Structure& s, bool fresh) {
             for (std::size_t i = 0; i < count; ++i)
                 std::memcpy(obj + first[i].object, s.state.data() + first[i].state, first[i].size);
             if (has_rope) (*reinterpret_cast<SetRopeFn**>(obj))[2](obj, rope);
+            if (has_rope && rest) {  // as from a save (0x125E278..0x125E31D): x y z, then z once more
+                const auto put = [&](std::size_t at, const float* p) {
+                    std::memcpy(obj + at, p, 12);
+                    std::memcpy(obj + at + 12, p + 2, 4);
+                };
+                put(0x720, rest->end.pos), put(0x730, rest->extra.pos);
+                *reinterpret_cast<std::int32_t*>(obj + 0x740) = rest->extra.type;
+                obj[0x748] = rest->end.type & 1, obj[0x74A] = rest->end.type >> 1 & 1, obj[0x74B] = rest->end.type >> 2 & 1;
+            }
             *reinterpret_cast<std::uint16_t*>(obj + 0x94) = 0x101;
             if (s.wear > 0) *reinterpret_cast<float*>(obj + 0x84) = s.wear;
             // Another player's gets its level from these (0x126FFE5), not from +0x70.
@@ -587,7 +702,9 @@ void* MakeNet(const net::Structure& s, bool fresh) {
             // Its owner from the start: the structure takes it from here as it starts (0x126F569), and so does its floating
             // label, which stayed without a name when it came a second later (the owner, 2026-12-25, a Post Box).
             porters::SetOwner(reinterpret_cast<int*>(obj + 0xE8), s.owner);
-            if (fresh) s.kind == net::kLadder ? AddFresh(Rd<std::uint32_t>(obj, 0x6C)) : AddFullPrint(Rd<std::uint32_t>(obj, 0x6C));
+            const auto id = Rd<std::uint32_t>(obj, 0x6C);
+            if (fresh) s.kind == net::kLadder || s.kind == net::kRope ? AddFresh(id) : AddFullPrint(id);
+            if (fresh && s.kind == net::kRope) AddHandRope(id, s.owner);
             g_register(mgr, obj);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -628,6 +745,7 @@ void ReadPoint(const void* c, net::Structure* s) {
     } else if (s->kind == net::kRope) {
         put(0x898, 0, 4), put(0x830, 4, 4), put(0x840, 8, 16);
         ReadPoints(c, 0x460, 0x874, s);
+        ReadRest(c, s);
     }
 }
 
@@ -972,13 +1090,14 @@ bool IsBuiltBox(std::uint32_t node) {
     return std::any_of(g_boxes.begin(), g_boxes.end(), [&](const BuiltBox& b) { return b.node == node; });
 }
 
-void NewHost() {
+void NewHost(bool world_goes) {
     std::lock_guard<std::mutex> l(g_share_lock);
     for (Shared& m : g_mine) m.local_only = true;
     // Your friends' in your own world, from when you were the host: they stay in it, hidden like yours, and in your file.
     LOG("[construct] a host's list begins: your %zu structure(s) and %zu of others' stay in your own world unless it has them",
         g_mine.size(), g_theirs.size());
     g_theirs.clear();
+    if (world_goes) g_removing.clear();
     g_file_read = false;
 }
 
@@ -1107,7 +1226,7 @@ void Apply(int player, const net::WorldEvent& e, bool add) {
         g_theirs.erase(it);
     } else {
         t.owner = t.s.owner.empty() ? session::DisplayName(player) : t.s.owner;
-        t.fresh = (t.s.kind == net::kLadder ? !net::Settled(t.s) : t.s.kind != net::kRope) && (Hosting() || worldsync::HostWorld());
+        t.fresh = (t.s.kind == net::kLadder ? !net::Settled(t.s) : t.s.kind != net::kRope || t.s.points.empty()) && (Hosting() || worldsync::HostWorld());
         if (t.fresh) g_check_ms = 0;  // made at once
         std::erase_if(g_removing, [&](const Shared& o) { return !o.own && same(o); });  // it stays
         g_theirs.push_back(t);
@@ -1202,6 +1321,15 @@ void ShareLikes(Shared& x, const Live* live) {
     LOG("[construct] %s %08X: the others' %d like(s) added, the game has %d now%s", name, live->s.id, put, now, read ? "" : " (NOT read)");
 }
 
+std::string RestText(const net::Structure& s) {
+    if (!s.rest) return "; its end not known";
+    const net::RopePoint &e = s.rest->end, &l = s.points.back();
+    char b[160];
+    std::snprintf(b, sizeof(b), "; its end at %.1f %.1f %.1f, %.1f m from its last point, bits %X", e.pos[0], e.pos[1], e.pos[2],
+                  std::hypot(e.pos[0] - l.pos[0], e.pos[1] - l.pos[1], e.pos[2] - l.pos[2]), e.type);
+    return b;
+}
+
 // Frame thread, in the world: your new ladders and anchors (sent when placed) go to the others again once they have come to rest, an anchor's
 // rope again when it came to lie elsewhere. An anchor just planted has no rope points until the rope is let out: it
 // goes at once (it waited the whole kRestMs, test 2026-12-19 23:13).
@@ -1219,20 +1347,23 @@ void CheckYours(const std::vector<Live>& world, const double* me, unsigned long 
         net::Structure live = x.s;
         const bool read = ReadStanding(FindLive(world, x), &live), late = !x.told && now - x.since > kRestMs;
         if (!read && !late) continue;
+        // Not while you hold the rope: the others would take theirs away and make it again at each stop you make (2026-12-28 18:45:45).
+        if (live.kind == net::kRope && read && x.told && RopeHeld(FindLive(world, x)->point)) continue;
         // A rope still swinging or carried: wait for two checks that agree.
-        const bool still = live.kind != net::kRope || !net::RopeMoved(x.last, live.points, 0.1f);
+        const std::vector<net::RopePoint> path = net::RopePath(live);
+        const bool still = live.kind != net::kRope || !net::RopeMoved(x.last, path, 0.1f);
         std::lock_guard<std::mutex> l(g_share_lock);
         const auto it = std::find_if(g_mine.begin(), g_mine.end(), [&](const Shared& m) { return net::SameStructure(m.s, x.s); });
         if (it == g_mine.end()) continue;
-        it->last = live.points;
+        it->last = path;
         if (x.told ? !still || !net::NeedsRemake(x.s, live) : !late && !(still && (live.kind == net::kRope || net::Settled(live)))) continue;
         it->s = live, it->told = true;
         SendLocked(*it, !x.told);
         LOG("[construct] your %s %08X goes to the others%s after %.1f s: read %d, at rest %d, %zu rope point(s), at %.1f "
-            "%.1f %.1f, along %.2f %.2f %.2f",
+            "%.1f %.1f, along %.2f %.2f %.2f%s",
             net::StructureName(live.kind), x.local, x.told ? " again" : "", x.since ? (now - x.since) / 1000.0 : 0.0, read,
             net::Settled(live), live.points.size(), live.pos[0], live.pos[1], live.pos[2], live.rot[0], live.rot[1],
-            live.rot[2]);
+            live.rot[2], live.kind == net::kRope ? RestText(live).c_str() : "");
     }
 }
 
@@ -1378,6 +1509,7 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
                     live->s.pos[2], t.s.pos[0], t.s.pos[1], t.s.pos[2]);
             }
             if (t.remake && live && live->net_owned) {
+                if (t.s.kind == net::kRope && live->standing && RopeHeld(live->point)) return false;  // you hang on it: once you let go
                 if (live->standing && t.asked != live->s.id) remove.push_back(t.asked = live->s.id);
                 t.made = true;
                 return false;
@@ -1526,6 +1658,8 @@ void Install() {
         ? "count for your orders" : "do NOT count for your orders (no hook)");
     LOG("[construct] the others' new ladders %s here", a.ladder_start && hooks::Create("ladder_start", a.ladder_start,
         &LadderStartDetour, &g_ladder_start) ? "fall" : "do NOT fall (no hook): they stand until they lie at their owner's");
+    LOG("[construct] the others' new ropes %s", a.field_rope_start && hooks::Create("field_rope_start", a.field_rope_start,
+        &RopeStartDetour, &g_rope_start) ? "start in their hand" : "are shown once they lie (no hook)");
 }
 
 void* Missions() { return g_missions; }
@@ -1618,26 +1752,33 @@ void RopeTick(unsigned long long now) {
         if (!r.rope)
             for (const Live& v : world)
                 if (v.s.id == r.id && v.point && game::IsClass(v.point, "DSFieldRope")) r.rope = v.point;
-        // Its simulation, as the DSFieldRope reads it each frame (0x12DFA10): [[rope +0x430] +0x310] - 0x20; +0x710 bit 8 =
-        // running (the rope then copies its point count +0x874 and flag +0x879 from it). Not in the entity's list.
-        char* s = Rd<char*>(Rd<char*>(r.rope, 0x430), 0x310);
-        void* sim = s ? s - 0x20 : nullptr;
+        // +0x710: 1 held, by the entity at +0x80; 8 running (the rope then copies its point count +0x874 and flag +0x879 from it).
+        const char* sim = RopeSim(r.rope);
+        const std::array<std::uint32_t, 3> state{Rd<std::uint32_t>(sim, 0x710), Rd<std::uint32_t>(sim, 0x1B8), Rd<std::uint32_t>(sim, 0x1A4)};
+        const bool same = state == r.state;
+        r.state = state;
+        if (same && now - r.t0 > 15000) continue;
+        const char* holder = state[0] & 1 ? Rd<const char*>(sim, 0x80) : nullptr;
+        float end[3] = {};
+        if (sim) game::ReadMemory(static_cast<const char*>(r.rope) + 0x850, end, sizeof(end));
         LOG("[construct] rope %s %08X %llu ms: object length %.2f, points %d, flag %u; DSFieldRope %s points %d, flag %u, length %.2f; "
-            "rope simulation %s +0x710 %08X", r.mine ? "yours" : "made here", r.id, now - r.t0, Rd<float>(r.obj, 0x328), Rd<std::int32_t>(r.obj, 0x744),
+            "rope simulation %s +0x710 %08X +0x1B8 %08X +0x1A4 %08X, %d joint(s), held by %s, end as last read %.1f %.1f %.1f", r.mine ? "yours" : "made here", r.id, now - r.t0, Rd<float>(r.obj, 0x328), Rd<std::int32_t>(r.obj, 0x744),
             Rd<std::uint8_t>(r.obj, 0x749), r.rope ? "found" : "not found", Rd<std::int32_t>(r.rope, 0x874),
-            Rd<std::uint8_t>(r.rope, 0x879), Rd<float>(r.rope, 0x898), sim ? "found" : "not found", Rd<std::uint32_t>(sim, 0x710));
+            Rd<std::uint8_t>(r.rope, 0x879), Rd<float>(r.rope, 0x898), sim ? "found" : "not found", state[0], state[1], state[2],
+            Rd<std::int32_t>(sim, 0x198), holder ? game::ClassName(holder) : "nobody", end[0], end[1], end[2]);
     }
     std::lock_guard<std::mutex> l(g_share_lock);
     for (const RopeWatch& d : due)
         for (RopeWatch& r : g_ropes)
-            if (r.obj == d.obj) r.rope = d.rope;
-    std::erase_if(g_ropes, [&](const RopeWatch& r) { return r.t0 && now - r.t0 > 15000; });
+            if (r.obj == d.obj) r.rope = d.rope, r.state = d.state;
+    std::erase_if(g_ropes, [&](const RopeWatch& r) { return r.t0 && now - r.t0 > (r.rope ? 180000u : 15000u); });
 }
 }  // namespace
 
 void Tick(void* local_entity, unsigned long long now) {
     ShareTick(local_entity, now);
     WatchTick(now);
+    HandRopeTick();
     RopeTick(now);
     PrintTick(local_entity, now);
     const auto& a = game::Get();

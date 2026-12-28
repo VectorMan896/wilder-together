@@ -183,6 +183,32 @@ void RemoveGun(Gun& g, bool remove) {
     g.weapon = nullptr;
 }
 
+// The climbing anchor's aim (DSThrowablePileBehaviorComponent, docs/re/anchor-rope.md), log only: does a copy hold one, and what do
+// the aim (+0x4D0) and its two animation values (0x1FF9B90) do on your own and on the copy's.
+struct AnchorAim {
+    const void* weapon = nullptr;
+    std::uint8_t aims = 0, on = 0;
+    float number = 0;
+    bool operator==(const AnchorAim&) const = default;
+};
+void LogAim(const char* who, void* w, AnchorAim* last) {
+    const void* comp = w ? FindComponent(w, "DSThrowablePileBehaviorComponent") : nullptr;
+    AnchorAim a;
+    if (comp) {
+        const char* graph = Read<const char*>(w, 0x1DA0);  // + 0x20: its variables at +0x58, 0x40 each, the value at +0x20
+        const char* vars = graph ? Read<const char*>(graph - 0x20, 0x58) : nullptr;
+        const auto at = [&](std::size_t index) { return Read<std::int32_t>(w, index) * std::ptrdiff_t{0x40} + 0x20; };
+        a = {w, Read<std::uint8_t>(comp, 0x4D0), Read<std::uint8_t>(vars, at(0x1E24)), Read<float>(vars, at(0x1E2C))};
+    }
+    if (a == *last) return;
+    *last = a;
+    static int s_logs = 0;
+    if (s_logs++ >= 80) return;
+    if (!a.weapon) return LOG("[anchor] %s: no anchor in the hand", who);
+    LOG("[anchor] %s %p (%s): aiming %d, its animation's switch %d, number %g", who, w, ClassName(w), a.aims, a.on, a.number);
+}
+AnchorAim g_my_aim, g_copy_aim[bodies::kSlots];
+
 }  // namespace
 
 void ApplyWeapons(void* body, unsigned long long now) {
@@ -258,6 +284,10 @@ void ApplyWeapons(void* body, unsigned long long now) {
             LOG("[weapons] the body's gun %u (piece %08X): %s (flags %X)", g->id, g->key, PlaceName(p), w.flags);
         g->place = p, g->flags = w.flags;
     }
+    void* in_hand = nullptr;
+    for (const Gun& g : St().guns)
+        if (g.place == Place::hand && FindComponent(g.weapon, "DSThrowablePileBehaviorComponent")) in_hand = g.weapon;
+    LogAim("the copy's", in_hand, &g_copy_aim[CurrentBodySlot()]);
 }
 
 void* BodyGun(int slot, std::uint16_t id) {
@@ -323,6 +353,8 @@ const char* HeldEntity(void* me) {
     }
     return nullptr;
 }
+
+void LogAnchorAim(void* player) { LogAim("yours", player ? const_cast<char*>(HeldEntity(player)) : nullptr, &g_my_aim); }
 
 std::uint16_t HeldWeaponId(void* player) {
     const char* def = player ? Read<const char*>(HeldEntity(player), 0x2180) : nullptr;

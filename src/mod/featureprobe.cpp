@@ -3,6 +3,7 @@
 #include <cstring>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -10,7 +11,10 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "mod/backpack.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -242,7 +246,44 @@ void CreatureTick(void* player, unsigned long long now) {
     s_on.swap(on);
 }
 
+// #47, log only: the creatures of the world, a swarm or a single one, each an entity with one of these.
+std::vector<void*> g_swarms;
+bool IsSwarm(void* e) { return game::FindComponent(e, "DSChiralCreatureComponent") || game::FindComponent(e, "DSSingleChiralCreatureComponent"); }
+
+void SwarmTick(void* player, bool loading, unsigned long long now) {
+    static bool s_loading = false, s_near = false;
+    static unsigned long long s_ms = 0;
+    static int s_logs = 0;
+    if (loading && !s_loading) g_swarms.clear();  // the load frees them
+    s_loading = loading;
+    game::WorldTransform me{}, t{};
+    if (!player || loading || now - s_ms < 10000 || s_logs >= 400 || !game::GetWorldTransform(player, &me)) return;
+    s_ms = now;
+    std::erase_if(g_swarms, [](void* e) { return !game::IsKindOf(e, ".?AVEntity@@") || !IsSwarm(e); });
+    std::vector<std::pair<double, std::string>> near_you;
+    for (void* e : g_swarms) {
+        if (!game::GetWorldTransform(e, &t)) continue;
+        const double d = std::hypot(t.pos[0] - me.pos[0], t.pos[1] - me.pos[1], t.pos[2] - me.pos[2]);
+        if (d > 80) continue;
+        char b[96];
+        std::snprintf(b, sizeof(b), "; %s at %.0f %.0f %.0f, %s", game::FindComponent(e, "DSChiralCreatureComponent") ? "swarm" : "single", t.pos[0], t.pos[1], t.pos[2],
+                      game::EntityVisible(e) ? "shown" : "not shown");
+        near_you.push_back({d, b});
+    }
+    if (near_you.empty() && !s_near) return;
+    s_near = !near_you.empty();
+    std::sort(near_you.begin(), near_you.end());
+    std::string s;
+    for (std::size_t i = 0; i < near_you.size() && i < 10; ++i) s += near_you[i].second;
+    ++s_logs;
+    LOG("[swarm] %zu within 80 m of you at %.0f %.0f %.0f (%zu in the world)%s", near_you.size(), me.pos[0], me.pos[1], me.pos[2], g_swarms.size(), s.c_str());
+}
+
 }  // namespace
+
+void NoteEntity(void* entity) {
+    if (IsSwarm(entity) && g_swarms.size() < 1024 && std::find(g_swarms.begin(), g_swarms.end(), entity) == g_swarms.end()) g_swarms.push_back(entity);
+}
 
 void Install() {
     const auto& a = game::Get();
@@ -347,6 +388,8 @@ void Tick(void* local_entity, unsigned long long now) {
     GearFlipTick(local_entity, now);
     if (local_entity) SandTick(now);
     CreatureTick(local_entity, now);
+    game::LogBackpackPlace(local_entity, now);
+    SwarmTick(local_entity, gs.loading, now);
     if (local_entity) game::HurtTick(local_entity, now);
 }
 

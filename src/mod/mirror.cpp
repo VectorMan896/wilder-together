@@ -222,6 +222,32 @@ bool HoodSeen(void* player) {
     return mc && Read<std::uint8_t>(mc, kHoodTypeReady) == 4 && (Read<std::uint32_t>(mc, kHoodState) || Read<std::int32_t>(mc, kHoodCount) > 0);
 }
 
+bool HoodOverHead(void* player) {
+    const char* mc = static_cast<const char*>(Read<void*>(player, 0x5720));
+    return mc && Read<std::uint8_t>(mc, kHoodTypeReady) == 4 && HoodPartsOn(mc);
+}
+
+// The player's equipment (+0x56D0) asks for the rain hood after a second of rain (0xEA8660): whether it has asked, +0x16CA0, and
+// the seconds, +0x16CA4. Kept at 0 it never asks: no sound, and the hat stays on. A suit's mask (types 1 and 3) is left alone.
+void KeepHoodDown(void* player, bool down) {
+    constexpr std::size_t kAsked = 0x16CA0, kSeconds = 0x16CA4;
+    static void* s_kept = nullptr;
+    char* const gear = static_cast<char*>(Read<void*>(player, 0x56D0));
+    char* const mc = static_cast<char*>(Read<void*>(player, 0x5720));
+    if (!gear || !mc || Read<std::uint8_t>(mc, kHoodTypeReady) != 4) return;
+    if (!down) {
+        if (std::exchange(s_kept, nullptr) == player && !HasRequest(mc, kRainHoodRequest)) Write32(gear, kAsked, 0);  // the game asks again
+        return;
+    }
+    if (const auto type = Read<std::uint8_t>(mc, kHoodType); type == 1 || type == 3) return;
+    if (std::exchange(s_kept, player) != player) LOG("[mirror] your rain hood is kept down: this character needs none");
+    if (HasRequest(mc, kRainHoodRequest) && Get().hood_request) CallHoodRequest(Get().hood_request, player, mc, false);
+    // While it still folds down the game would ask at once: it counts as asked until then.
+    const bool folding = Read<std::uint32_t>(mc, kHoodState) != 0;
+    Write32(gear, kAsked, folding);
+    Write32(gear, kSeconds, folding ? 0x3F800000 : 0);
+}
+
 void ApplyHood(void* body, bool up, std::uint8_t type) {
     NewBody(body);
     char* bm = static_cast<char*>(Read<void*>(body, 0x5720));

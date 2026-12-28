@@ -26,6 +26,10 @@ namespace ds2coop::game {
 bool ReadHood(void* player, bool* up, std::uint8_t* type);
 // Whether any of the raised hood is still to be seen: as `up`, and also while it folds down.
 bool HoodSeen(void* player);
+// Whether it covers the head: while the game shows its raised parts.
+bool HoodOverHead(void* player);
+// Game thread, every frame: while `down`, your own rain hood is not raised (a character who needs none).
+void KeepHoodDown(void* player, bool down);
 // Game thread, every frame while the body lives and the world is ready: gives the body's hood the rain request (so
 // its own ModelControl plays the hood going up or down), the type, and the hood part bits from its own hood state.
 // Logs changes.

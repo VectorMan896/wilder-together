@@ -1,15 +1,19 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: fitting a pose to other arm and leg lengths (FitLimbs, ReachWith; pose::Fit). Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 // How high a worn character's hips go when it copies a player's pose (game.cpp, CapturePoseSource). No game code here.
 namespace ds2coop::game {
 
 // The right leg on the 80-joint rig every person shares (docs/re/playable-characters.md): hip, knee, ankle. A joint is
 // 12 floats: rotation, translation from its parent, scale.
-inline constexpr int kHipJoint = 63, kLegJoints = 80;
+inline constexpr int kHipJoint = 63, kHeadJoint = 32, kLegJoints = 80;
 
 // From the hips down to the ankle, leg straight.
 inline float LegLength(const float* joints) {
@@ -32,6 +36,22 @@ inline float HipScale(const float* own, const float* yours, int joints) {
 // (15.5 cm from the wrist with a rifle): put on the character's bones it went to the wrist, and the gun with it (log 2026-12-25).
 inline bool IsGrip(const float* own_joint) {
     return std::fabs(own_joint[4]) + std::fabs(own_joint[5]) + std::fabs(own_joint[6]) < 0.001f;
+}
+
+// 0, or 1 and the hair joints it hangs on, if a mesh is hair, eyes, a hood: it hangs on the head, and at least half of the joints it hangs on (`bound`) are the head's,
+// hair, hood or neck. `names` and `parents`: the skeleton's joints. Hair moved by physics hangs on joints with no parent, so the
+// head's scale never reaches it. Checked offline on the wearable looks (docs/re/hair-and-hidden-parts.md); jackets stay far below half.
+inline int OnHead(const std::vector<std::string>& names, const std::vector<std::int16_t>& parents, const std::vector<std::uint16_t>& bound) {
+    const auto has = [&](int k, const char* what) { return names[std::size_t(k)].find(what) != std::string::npos; };
+    std::size_t head = 0, near_it = 0, hair = 0;
+    for (const std::uint16_t b : bound) {
+        if (b >= names.size() || b >= parents.size()) return 0;
+        bool on = has(b, "Hair") || has(b, "hair");
+        hair += on;
+        for (int k = b, steps = 0; !on && k >= 0 && k < int(names.size()) && steps < 64; k = parents[std::size_t(k)], ++steps) on = has(k, "C_B_008_Head");
+        head += on, near_it += on || has(b, "Hood") || has(b, "Neck");
+    }
+    return head > 0 && near_it * 2 >= bound.size() ? 1 + int(hair) : 0;
 }
 
 inline void Turn(const float* r, const float* t, float* out) {  // t turned by the rotation r (x, y, z, w)
@@ -299,6 +319,28 @@ inline float* Lower(float* joints, const float* rest, float metres) {
     if (std::fabs(rest[12 + up]) < 0.5f) return nullptr;
     joints[12 + up] -= rest[12 + up] < 0 ? -metres : metres;
     return joints + 12 + up;
+}
+
+// The head shrunk to a point, with all that hangs on it (hair, eyes): for a view out of the character's own eyes.
+inline void ShrinkHead(float* joints, int n) {
+    if (n != kLegJoints) return;
+    for (int i = 8; i < 11; ++i) joints[kHeadJoint * 12 + i] = 0.001f;
+}
+
+// The strap Lou hangs in (the one characters wear, 44 joints): which of a person's 80 joints each one is,
+// -1 the sling's own. The shared ones hang on the same joint in both, so a person's joint can be taken as it is (package files, 2026-12-28).
+inline constexpr int kStrapJoints = 44, kPersonJoints = 80;
+inline constexpr signed char kStrapOnPerson[kStrapJoints] = {0,  1,  2,  3,  4,  5,  6,  7,  30, 36, 37, 60, 61, 62, -1, -1, -1, -1, -1, -1, -1, -1,
+                                                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 63, 68, 73, 74, 75, 76, 77, 78, 79};
+// Joint k of the strap characters wear is this one of Sam's own strap: the same names in another order.
+constexpr int StrapOnSams(int k) { return k < 3 || k > 29 ? k : k < 14 ? k + 16 : k - 11; }
+// The strap on a person, 12 floats a joint: the body's joints are the person's, the sling's from Sam's own strap `sams`,
+// or from its own rest pose `rest` without one.
+inline void StrapPose(float* out, const float* person, const float* sams, const float* rest) {
+    for (int k = 0; k < kStrapJoints; ++k) {
+        const int on = kStrapOnPerson[k];
+        std::copy_n(on >= 0 ? person + on * 12 : sams ? sams + StrapOnSams(k) * 12 : rest + k * 12, 12, out + k * 12);
+    }
 }
 
 }  // namespace ds2coop::game

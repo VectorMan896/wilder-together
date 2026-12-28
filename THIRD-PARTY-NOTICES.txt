@@ -126,6 +126,8 @@ ended (src/mod/powervisual.cpp), going back several jumps (src/mod/ability_rules
 
 ==== Stranded Together 2 (parts, changed; in version.dll) ====
 
+Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+
 Copyright (C) 2026 TrollTaylor and contributors
 https://github.com/TrollTaylor/stranded-together-2 (read at 284ff4d)
 Licensed under the GNU General Public License version 3, the same license as Wilder Together: see LICENSE.
@@ -164,3 +166,31 @@ native/mod/features/throws.cpp, throw_rules.hpp and docs/re/throws.md: the game 
 offsets, how a copy is made from weapon and ammo ids, the checks before it, the hooks that keep a copy harmless and what each does, and
 which projectiles and weapons are shared. Changed for this mod: its own byte patterns, message (type 41), session and log; only a
 player's own throws (no enemies' throws, no steering of rockets in flight); damage dropped only for a copy and its clouds.
+
+Used for passengers since 2026-12-28 (read at v0.4.0): src/mod/resthands.hpp is adapted from RestHands in native/mod/features/players_pose.cpp,
+and OnFoot in src/mod/passenger.hpp from native/mod/features/ride_rules.hpp. Changed for this mod: the hands are moved in the pose as it is
+copied into the model, with our own times; the place is corrected while the save is written, also in the copy made for a guest.
+
+Used for Tomorrow's suit since 2026-12-28 (read at v0.4.0): src/mod/tomorrowsuit.hpp and .cpp are adapted from players_suit.cpp and
+players_suit_rules.hpp in native/mod/features (the shader's ids, her suit's parts, the ids of the patterns, which of her colours stands for a
+suit she has none for). Changed for this mod: the choice is read from the player's own body, and the game loads the patterns.
+
+Used against a crash since 2026-12-28 (read at v0.4.0): a wheel that asks a removed body for its place gets an answer (MoverMatrixDetour in
+src/mod/game.cpp), after native/mod/features/players_bodies.cpp. Changed for this mod: its own log line and address search.
+
+Used in the host's world since 2026-12-28 (read at v0.4.0): src/mod/worldshare.cpp and worldshare_logic.hpp (the corpus' entries and how one
+is opened; the condition of road and monorail sections and how it is set; when a guest tells the host of a repair) after
+native/mod/features/campaign_corpus.hpp, world_structures.cpp and world_rules.hpp; src/mod/ownlook.cpp (a guest's own look put back after
+the load) after players_suit.cpp and docs/re/suit.md. Changed for this mod: its own messages and tables, wear only, the whole look.
+
+The idea of leading the others' copy of thrown cargo along the thrower's way (src/net/flight.hpp, HostFlights and GuestFlights in
+src/mod/floor.cpp) is from native/mod/features/cargo_flight_rules.hpp and cargo.cpp of v0.4.0. No code taken: our own message and playback.
+
+==== decima-native (layouts, in a research tool; not in version.dll) ====
+
+By ShadelessFox
+https://github.com/ShadelessFox/decima-native (branch ds2-injector, read at 0668cf7)
+Licensed under the GNU General Public License version 3, the same license as Wilder Together: see LICENSE.
+
+Used since 2026-12-28: the layout of the engine's type records, in tools/re/msgtab.py, which lists the game's message handlers.
+Changed for this project: written anew in Python, reading the exe on disk instead of the running game.

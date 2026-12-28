@@ -11,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "edition.hpp"
@@ -18,9 +19,11 @@
 #include "mod/follower_step.hpp"
 #include "mod/enemies.hpp"
 
+#include "mod/featureprobe.hpp"
 #include "mod/game.hpp"
 #include "mod/nametag.hpp"
 #include "mod/nativecast.hpp"
+#include "mod/posescale.hpp"
 #include "mod/probe.hpp"
 #include "mod/puppet.hpp"
 #include "mod/scanglow.hpp"
@@ -29,6 +32,7 @@
 #include "mod/mirror.hpp"
 #include "mod/dirt.hpp"
 #include "mod/fxprobe.hpp"
+#include "mod/tomorrowsuit.hpp"
 #include "mod/vehicleprobe.hpp"
 
 namespace ds2coop::castload {
@@ -36,6 +40,7 @@ namespace {
 
 constexpr std::size_t kMax = 512;  // 64 until world NPCs were noted too (12-12), 128 until cutscene models (12-22: the file was full)
 constexpr ULONGLONG kTimeoutMs = 30000;
+constexpr const char* kTomorrowSuit = "274AECAE4C6E487E96F3F1A4275DA35B";  // Tomorrow in her porter suit
 constexpr ULONGLONG kObjectWaitMs = 5000;  // how long Load waits for an object key's entry to fill once its files are in
 
 struct Item {
@@ -72,17 +77,39 @@ bool g_take_off = false;
 bool g_save_gear = false;  // under g_lock: write how the gear sits for the character worn now
 void* g_worn = nullptr;  // the character worn over you
 std::uint8_t g_worn_key[16] = {};
+struct Sorted {  // what a thing hung on a player is, as last looked at
+    void* parent = nullptr;
+    void* resource = nullptr;
+    ULONGLONG since = 0, ms = 0;
+    std::uint8_t piece = 0;
+    bool own = false;
+};
 struct Hidden {  // a player's own look, hidden by us under the character they wear
     std::vector<void*> list;
     void* who = nullptr;
     ULONGLONG ms = 0;
+    std::unordered_map<void*, Sorted> sorted;
+    std::vector<void*> exo;    // its exoskeleton's covers, as sorted with
     std::uint32_t pieces = 0;  // Piece: what stays in sight
     std::string stays;         // as last logged
     std::uint32_t shown = 0;   // Piece: those of them the game shows (the hood: raised)
-    void* hair_of = nullptr;   // the character whose hair is off (HideHair), and the switch we turned off
-    char* hair = nullptr;
+    bool hood_over = false;    // the hood covers the head
+    void* hair_of = nullptr;   // the character whose hair goes off (HideHair), and its mesh switches
+    std::vector<char*> hair;
+    bool hair_known = false, hair_off = false;
 };
 Hidden g_hidden;  // yours
+// Lou's strap on a character (the owner, 2026-12-28): a cutscene's model in place of Sam's own, which is on the same skeleton and says
+// when there is one. Sam as himself keeps his.
+struct Strap {
+    void* made = nullptr;
+    void* sams = nullptr;      // Sam's own, on the wearer
+    bool hid = false;          // Sam's was hidden by us
+    bool fits = false, gave_up = false, told = false;
+    int follower = -1;         // its place among the pose followers
+    ULONGLONG made_ms = 0, look_ms = 0;
+};
+Strap g_strap;  // yours
 struct Dressed {  // a partner's body and the character on it
     void* body = nullptr;
     void* made = nullptr;
@@ -91,6 +118,7 @@ struct Dressed {  // a partner's body and the character on it
     bool again = false;  // made while the world was still coming in
     ULONGLONG try_ms = 0, made_ms = 0;
     Hidden hidden;
+    Strap strap;
     int follower = -1;  // its place among the pose followers, -1: does not follow
 };
 Dressed g_dressed[bodies::kSlots];
@@ -855,7 +883,8 @@ std::uint8_t PieceOf(void* p, const std::vector<void*>& exo) {
     if (game::FindComponent(p, "DSPlayerGloveComponent")) return kGloves;
     if (game::FindComponent(p, "DSPlayerBootsComponent")) return kBoots;
     // The rain hood: layers on one skeleton of 14 joints, neck and shoulders (two of them named by the owner, 2026-12-22).
-    if (game::IsClass(p, "CoverModelEntity")) {
+    // Their number first (a Skeleton's joints: count +0x30): reading every layer's names took 25 to 90 ms twice a second (2026-12-28).
+    if (game::IsClass(p, "CoverModelEntity") && Rd<int>(SkeletonOf(game::FindComponent(p, "SkinnedModel")), 0x30) == 14) {
         const auto s = probe::SummarizeSkeleton(p);
         if (s.joints == 14 && s.sample.find("C_B_006_Neckdriver") != std::string::npos) return kHood;
     }
@@ -886,13 +915,32 @@ bool OwnLook(void* p, void* who, std::uint32_t pieces, const std::vector<void*>&
         for (int i = 0; i < 19; ++i)
             if (slots[i] == at) return std::find(std::begin(kLook), std::end(kLook), i) != std::end(kLook);
         // A part made for a body is shown and hidden as its player's is (puppet WearSet). The BB pod, its cord and the baby
-        // stay too: the worn character carries Sam's own pod (the owner, 2026-12-22: "just add a regular pod").
+        // stay too: the worn character carries Sam's own pod (the owner, 2026-12-22: "just add a regular pod"). So does Lou in
+        // her carrier, early in the game (the owner, 2026-12-27).
         if (game::IsKindOf(at, ".?AVDSWeaponEntity@@") || game::FindComponent(at, "DSRealizedBaggageComponent") ||
             puppet::IsWornPart(at) || game::FindComponent(at, "DSBBPodShaderControlComponent") ||
-            game::FindComponent(at, "DSBBPodCordControllerComponent") || game::FindComponent(at, "DSBridgeBabyComponent"))
+            game::FindComponent(at, "DSBBPodCordControllerComponent") || game::FindComponent(at, "DSBridgeBabyComponent") ||
+            game::FindComponent(at, "DSElevenMonthBBControllerComponent") || game::FindComponent(at, "DSDakkoHimoControllerComponent"))
             return false;
     }
     return game::IsClass(p, "Entity") || game::IsClass(p, "CoverModelEntity");
+}
+
+// The same for everything hung on `who`, remembered: worked out anew for all of them it took 10 ms twice a second (2026-12-28).
+// A new one is looked at each time for 3 s (its model comes in later), an old one every 5 s, four at a time.
+void Sort(Hidden& h, const std::vector<void*>& all, const std::vector<void*>& exo, ULONGLONG now) {
+    if (exo != h.exo || h.sorted.size() > 2 * all.size() + 32) h.sorted.clear(), h.exo = exo;
+    int again = 4;
+    for (void* p : all) {
+        Sorted& s = h.sorted[p];
+        void* const parent = Rd<void*>(p, 0x80);
+        void* const resource = Rd<void*>(p, 0x68);
+        if (!s.since || s.parent != parent || s.resource != resource)
+            s.since = now, s.parent = parent, s.resource = resource;
+        else if (now - s.since < 3000 ? now - s.ms < 500 : now - s.ms < 5000 || again-- <= 0)
+            continue;
+        s.ms = now, s.piece = PieceOf(p, exo), s.own = OwnLook(p, h.who, h.pieces, exo);
+    }
 }
 
 // How many meshes of the cover `cover` the model of `who` draws now.
@@ -915,13 +963,16 @@ void HideLook(Hidden& h, void* who, bool hide, ULONGLONG now, std::uint32_t piec
     // The raised hood takes the hat's place (the owner, 2026-12-26). Lowered it stands off the character's own collar like wings
     // (the owner's picture, 2026-12-26), so it goes, once it has folded down (the owner, 2026-12-27: it vanished before that).
     const bool hood_seen = hide && (pieces & kHood) && game::HoodSeen(hood_of);
-    if (hide && (pieces & kHood)) pieces &= ~std::uint32_t{hood_seen ? kHat : kHood};
-    if (who != h.who || pieces != h.pieces) h.ms = 0;
+    // On its way up or down it does not cover the head: the hat and the hair show then (the owner, 2026-12-27: bald for a while, both ways).
+    h.hood_over = hood_seen && game::HoodOverHead(hood_of);
+    if (hide && (pieces & kHood)) pieces &= ~static_cast<std::uint32_t>(h.hood_over ? kHat : hood_seen ? 0 : kHood);
+    if (who != h.who || pieces != h.pieces) h.ms = 0, h.sorted.clear();
     h.pieces = pieces;
     if (who != h.who) h.list.clear(), h.who = who;  // another world: those entities are gone
-    // In a room the game changes his clothes and hair from scene to scene: every frame there.
-    const bool room = hide && who == game::LocalPlayerEntity() && game::PrivateRoom(game::ReadGameState());
-    if (!who || (hide ? !room && now - h.ms < 500 : h.list.empty())) return;
+    // In a room and in scenes the game changes his clothes and hair from shot to shot: every frame there.
+    const game::GameState gs = game::ReadGameState();
+    const bool room = game::PrivateRoom(gs), scene = hide && who == game::LocalPlayerEntity() && (room || gs.cutscene);
+    if (!who || (hide ? !scene && now - h.ms < 500 : h.list.empty())) return;
     h.ms = now;
     std::vector<void*> parts;
     std::vector<std::pair<void*, std::uint8_t>> kept;  // what you let stay on
@@ -930,12 +981,13 @@ void HideLook(Hidden& h, void* who, bool hide, ULONGLONG now, std::uint32_t piec
     if (hide) {
         const std::vector<void*> exo = pieces & kExoskeleton ? ExoCovers(who, &exo_meshes) : std::vector<void*>{};
         puppet::ChildEntities(who, parts);
+        Sort(h, parts, exo, now);
         for (void* p : pieces ? parts : std::vector<void*>{})
-            if (const std::uint8_t piece = PieceOf(p, exo) & pieces) {
+            if (const std::uint8_t piece = h.sorted[p].piece & pieces) {
                 kept.push_back({p, piece});
                 if (!game::EntityHiddenOverride(p)) layers.push_back(p);
             }
-        std::erase_if(parts, [&](void* p) { return !OwnLook(p, who, pieces, exo); });
+        std::erase_if(parts, [&](void* p) { return !h.sorted[p].own; });
         parts.push_back(who);
         if (int layer = who == game::LocalPlayerEntity() ? g_hood_layer.load() : 0) {
             const auto it = std::find_if(kept.begin(), kept.end(), [&](const auto& k) { return k.second == kHood && --layer == 0; });
@@ -958,15 +1010,15 @@ void HideLook(Hidden& h, void* who, bool hide, ULONGLONG now, std::uint32_t piec
     // Hiding the body hides the layers drawn on its model too (0x1337A0): the hood and the exoskeleton you let stay on.
     for (void* p : layers)
         if (game::EntityHiddenOverride(p)) game::SetEntityHidden(p, false);
-    if (room) {  // Sam's black hair was seen on the character there (2026-12-26): what is still drawn of him, once each
+    if (scene) {  // Sam's black hair was seen on the character there (2026-12-26): what is still drawn of him, once each
         static std::unordered_set<std::string> s_left;
         std::vector<void*> all;
         puppet::ChildEntities(who, all);
         for (void* p : all) {
             if (!game::EntityVisible(p) || game::EntityHiddenOverride(p) || !Rd<void*>(p, 0xD8)) continue;
             std::uint8_t key[16];
-            if (s_left.size() < 60 && ResourceKey(p, key) && s_left.insert(Hex(key)).second)
-                LOG("[cast] private room: still drawn on Sam: %s %s: %s", game::ClassName(p), Hex(key).c_str(), DsParts(p, 160).c_str());
+            if (s_left.size() < 120 && ResourceKey(p, key) && s_left.insert(Hex(key)).second)
+                LOG("[cast] %s: still drawn on Sam: %s %s: %s", room ? "private room" : "scene", game::ClassName(p), Hex(key).c_str(), DsParts(p, 160).c_str());
         }
     }
     std::string stays;  // what you let stay on, and whether the game shows it
@@ -1012,61 +1064,122 @@ std::vector<char*> PiecesOf(void* made) {
 
 // Camera mode looks out of your own head: the character you wear is not drawn while the camera is in it (the owner, 2026-12-26: her
 // hair filled the view). From farther away, as for a picture of yourself, it is. Nor in any view where the game leaves Sam himself
-// or his head out (a rifle's scope, the look around with X: the character covered it, the owner, 2026-12-27).
-bool HideFromCamera(void* local_entity, bool photo_mode) {
+// all of him out (a rifle's scope: the character covered it, the owner, 2026-12-27). Where it leaves only his head out (the look around
+// with X, Lou in the arms) the character keeps its body: without it there were no arms around Lou (the owner, 2026-12-28).
+game::EyeView HideFromCamera(void* local_entity, bool photo_mode) {
+    using game::EyeView;
     static void* s_made = nullptr;
     static std::vector<void*> s_off;
-    const bool first_person = game::FirstPersonView(local_entity);
-    bool in_head = first_person;
+    const EyeView seen = game::FirstPersonView(local_entity);
+    EyeView view = seen;
     game::WorldTransform cam, me;
     float fov = 0;
-    static bool s_first_person = false;
+    static EyeView s_seen = EyeView::none;
     static int s_views = 0;
-    if (first_person != s_first_person && s_views++ < 60)
-        LOG("[cast] first-person view %s: the character %s", first_person ? "on" : "off", first_person ? "not drawn" : "drawn again");
-    s_first_person = first_person;
-    if (!first_person && photo_mode && nametag::Camera(&cam, &fov) && game::GetWorldTransform(local_entity, &me)) {
+    if (seen != s_seen && s_views++ < 60)
+        LOG("[cast] first-person view %s: the character %s", seen == EyeView::none ? "off" : "on",
+            seen == EyeView::none ? "drawn again" : seen == EyeView::head ? "drawn without its head" : "not drawn");
+    s_seen = seen;
+    if (seen == EyeView::none && photo_mode && nametag::Camera(&cam, &fov) && game::GetWorldTransform(local_entity, &me)) {
         const double flat = std::hypot(cam.pos[0] - me.pos[0], cam.pos[1] - me.pos[1]), up = cam.pos[2] - me.pos[2];
-        in_head = flat < 0.7 && up > 0.5 && up < 2.3;
+        if (flat < 0.7 && up > 0.5 && up < 2.3) view = EyeView::all;
         static ULONGLONG s_ms = 0;
         static int s_logged = 0;
         if (const auto now = GetTickCount64(); now - s_ms > 5000 && s_logged < 60)
-            s_ms = now, ++s_logged, LOG("[cast] camera mode: the camera %.2f m from you, %.2f m up: the character %s", flat, up, in_head ? "not drawn" : "drawn");
+            s_ms = now, ++s_logged, LOG("[cast] camera mode: the camera %.2f m from you, %.2f m up: the character %s", flat, up, view == EyeView::all ? "not drawn" : "drawn");
     }
     if (g_worn != s_made) s_made = g_worn, s_off.clear();  // another one is made whole
-    if (!in_head) {
-        if (s_off.empty()) return false;
-        std::vector<void*> all{g_worn};
-        puppet::ChildEntities(g_worn, all);
-        for (void* p : s_off)
-            if (std::find(all.begin(), all.end(), p) != all.end()) game::SetEntityHidden(p, false);
-        s_off.clear();
-        return false;
-    }
+    game::SetHeadless(view == EyeView::head ? g_worn : nullptr);
+    if (view == EyeView::none && s_off.empty()) return view;
     std::vector<void*> all{g_worn};
     puppet::ChildEntities(g_worn, all);
+    // The face is a part of its own; hair and eyes are in the body's model (HideHead).
+    const auto off = [&](void* p) { return view == EyeView::all || (view == EyeView::head && p != g_worn); };
+    std::erase_if(s_off, [&](void* p) {
+        const bool here = std::find(all.begin(), all.end(), p) != all.end();
+        if (here && off(p)) return false;
+        if (here) game::SetEntityHidden(p, false);
+        return true;
+    });
     for (void* p : all)
-        if (!game::EntityHiddenOverride(p) && game::SetEntityHidden(p, true) && std::find(s_off.begin(), s_off.end(), p) == s_off.end())
+        if (off(p) && !game::EntityHiddenOverride(p) && game::SetEntityHidden(p, true) && std::find(s_off.begin(), s_off.end(), p) == s_off.end())
             s_off.push_back(p);
-    return true;
+    return view;
 }
 
-// The hair of the character `made`, off while Sam's hat or raised hood shows on it.
-void HideHair(Hidden& h, void* made, const std::string& key) {
-    if (made != h.hair_of) h.hair_of = made, h.hair = nullptr;  // another one is made whole
-    const int piece = made && (h.shown & (kHat | kHood)) ? HairPiece(key) : 0;
-    if (!piece && !h.hair) return;
-    const auto pieces = PiecesOf(made);
-    char* c = piece > 0 && piece <= int(pieces.size()) ? pieces[piece - 1] : nullptr;
-    if (h.hair && h.hair != c) {
-        if (std::find(pieces.begin(), pieces.end(), h.hair) != pieces.end()) game::SetArtControllerVisible(h.hair, true);
-        LOG("[cast] hair of %s: back, switch %u", key.c_str(), Rd<std::uint8_t>(h.hair, 0x2D));
-        h.hair = nullptr;
+// The mesh switches of the character `made` whose mesh hangs on its head, and how many hair joints each hangs on.
+std::vector<std::pair<char*, int>> OnHeadOf(void* made, int* unread) {
+    std::vector<std::pair<char*, int>> found;
+    void* art = Rd<void*>(made, 0xD8);
+    char* c = art && Rd<void*>(art, 0x48) == made ? Rd<char*>(art, 0x58) : nullptr;
+    if (!c) return found;
+    for (const auto& [i, hair] : probe::HeadSwitches(Rd<void*>(art, 0x30), unread))
+        if (Rd<int>(c, 0x30 * std::size_t(i) + 0x28) >= 0) found.emplace_back(c + 0x30 * std::size_t(i), hair);
+    return found;
+}
+
+// Hair, eyes and a hood hang in front of a view that leaves only the head out (the owner, 2026-12-28: hair over X and over Lou): their
+// mesh switches go off for it. One that was off already stays the game's or the hat's.
+void HideHead(bool hide) {
+    static void* s_made = nullptr;
+    static std::vector<char*> s_off, s_head;
+    static int s_logged = 0;
+    if (g_worn != s_made) s_made = nullptr, s_off.clear();  // another one is made whole
+    if (!hide && s_off.empty()) return;
+    if (!s_made) {
+        s_made = g_worn, s_head.clear();
+        int unread = 0;
+        for (const auto& [c, hair] : OnHeadOf(g_worn, &unread)) s_head.push_back(c);
+        std::string which;
+        const auto pieces = PiecesOf(g_worn);
+        for (std::size_t i = 0; i < pieces.size(); ++i)
+            if (std::find(s_head.begin(), s_head.end(), pieces[i]) != s_head.end()) which += " " + std::to_string(i + 1);
+        LOG("[cast] on the head of %s: %zu of %zu pieces (%s ), %d without a mesh we can read", Hex(g_worn_key).c_str(), s_head.size(), pieces.size(), which.c_str(), unread);
     }
-    if (!c || !Rd<std::uint8_t>(c, 0x2D)) return;
-    game::SetArtControllerVisible(c, false);
-    if (!h.hair) LOG("[cast] hair of %s: piece %d of %zu %s under the hat or hood", key.c_str(), piece, pieces.size(), Rd<std::uint8_t>(c, 0x2D) ? "NOT hidden" : "hidden");
-    h.hair = c;
+    if (!hide) {
+        for (char* x : s_off) game::SetArtControllerVisible(x, true);
+        s_off.clear();
+        return;
+    }
+    const std::size_t before = s_off.size();
+    for (char* x : s_head) {
+        if (!Rd<std::uint8_t>(x, 0x2D)) continue;
+        game::SetArtControllerVisible(x, false);
+        if (std::find(s_off.begin(), s_off.end(), x) == s_off.end()) s_off.push_back(x);
+    }
+    if (s_off.size() != before && s_logged++ < 60) LOG("[cast] first-person view: %zu pieces on the head hidden", s_off.size());
+}
+
+// The hair of the character `made`, off while Sam's hat or raised hood shows on it: the piece the owner found (HairPiece), else those whose
+// mesh hangs on many hair joints. A hairstyle has 14 or more (Fragile's porter suit 45); lashes and loose bits on the head one or two.
+constexpr int kHairJoints = 4;
+void HideHair(Hidden& h, void* made, const std::string& key) {
+    if (made != h.hair_of) h.hair_of = made, h.hair.clear(), h.hair_off = h.hair_known = false;  // another one is made whole
+    const bool off = made && (h.shown & (h.hood_over ? kHat | kHood : kHat));
+    if (!off && !h.hair_off) return;
+    const auto pieces = PiecesOf(made);
+    if (!h.hair_known) {
+        h.hair_known = true;
+        const int piece = HairPiece(key);
+        if (piece > 0 && piece <= int(pieces.size())) h.hair.push_back(pieces[std::size_t(piece) - 1]);
+        std::string which, by_bones;
+        for (const auto& [c, hair] : OnHeadOf(made, nullptr)) {
+            if (hair < kHairJoints) continue;
+            if (!piece) h.hair.push_back(c);
+            by_bones += " " + std::to_string(std::find(pieces.begin(), pieces.end(), c) - pieces.begin() + 1);
+        }
+        for (char* c : h.hair) which += " " + std::to_string(std::find(pieces.begin(), pieces.end(), c) - pieces.begin() + 1);
+        LOG("[cast] hair of %s: off under a hat or hood: piece(s)%s of %zu (by the bones:%s)", key.c_str(), which.empty() ? " none" : which.c_str(),
+            pieces.size(), by_bones.empty() ? " none" : by_bones.c_str());
+    }
+    std::size_t done = 0;
+    for (char* c : h.hair) {
+        if (std::find(pieces.begin(), pieces.end(), c) == pieces.end()) continue;
+        if (off ? Rd<std::uint8_t>(c, 0x2D) != 0 : h.hair_off) game::SetArtControllerVisible(c, !off);
+        done += (Rd<std::uint8_t>(c, 0x2D) != 0) != off;
+    }
+    if (off != h.hair_off && !h.hair.empty()) LOG("[cast] hair of %s: %s, %zu of %zu piece(s)", key.c_str(), off ? "hidden" : "back", done, h.hair.size());
+    h.hair_off = off;
 }
 
 // A character's hair goes through a hat, and which mesh switch of its model is the hair is not known: the menu hides one at a
@@ -1129,12 +1242,12 @@ void KeepPod(void* who, bool wear) {
 // match). g_lock held.
 void FollowYourPose(void* local_entity, ULONGLONG now) {
     const int joints = game::CapturePoseSource(local_entity);
-    game::PoseFollow followers[8];
+    game::PoseFollow followers[game::kPoseFollowers];
     int n = 0;
     static std::vector<void*> s_logged;
-    bool refresh[8]{};
+    bool refresh[game::kPoseFollowers]{};
     auto add = [&](void* entity, const char* label, bool preview, void* source) {
-        if (!entity || n >= 8 || !game::IsKindOf(entity, ".?AVEntity@@")) return;
+        if (!entity || n >= game::kPoseFollowers || !game::IsKindOf(entity, ".?AVEntity@@")) return;
         void* model = game::FindComponent(entity, "SkinnedModel");
         void* skel = SkeletonOf(model);
         // Same joints by name and order (not the same object: each copy of the base rig is its own, test 19:27).
@@ -1173,8 +1286,17 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
         add(g_figure.made, "the menu's", false, g_figure.body);
         if (n != before) g_figure.follower = before;
     }
+    const auto add_strap = [&](Strap& s, void* who) {
+        s.follower = -1;
+        if (!s.made || n >= game::kPoseFollowers) return;
+        if (!s.fits) s.fits = probe::SameJoints(SkeletonOf(Rd<void*>(s.made, 0xC8)), SkeletonOf(Rd<void*>(s.sams, 0xC8)), game::StrapOnSams);
+        if (s.fits) s.follower = n, followers[n++] = {s.made, who, false, s.sams};
+    };
+    add_strap(g_strap, local_entity);
+    for (Dressed& d : g_dressed) add_strap(d.strap, d.body);
+    add_strap(g_figure.strap, g_figure.body);
     for (Item& it : g_items) {
-        if (n >= 8) break;
+        if (n >= game::kPoseFollowers) break;
         if (it.made && it.made != g_worn) {
             const int before = n;
             add(it.made, it.label.c_str(), true, local_entity);
@@ -1185,7 +1307,7 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
     game::LogHands();
     // The game makes them at 15 updates a second; a worn one, and what hangs on it (hair), is updated on every frame instead.
     for (int i = 0; i < n; ++i) {
-        if (!followers[i].worn) continue;
+        if (!followers[i].worn && !followers[i].strap) continue;
         std::vector<void*> all;
         puppet::ChildEntities(followers[i].entity, all);
         all.push_back(followers[i].entity);
@@ -1197,13 +1319,17 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
     // Deadman copied the moves but was not on the body).
     const bool worn = g_worn && local_entity && game::IsKindOf(g_worn, ".?AVEntity@@");
     const game::GameState state = game::ReadGameState();
-    const bool near_view = worn && HideFromCamera(local_entity, (state.hi >> 13 & 1) != 0);
+    const game::EyeView view = worn ? HideFromCamera(local_entity, (state.hi >> 13 & 1) != 0) : game::EyeView::none;
+    const std::uint32_t in_view = view == game::EyeView::none ? ~0u : view == game::EyeView::head ? kGloves | kExoskeleton : 0;
     if (worn) game::EndSuitWait(local_entity, now);
     // Nothing of his stays on in a room (hat and glasses count as worn there, and her hair went with them) or in the camera's eye.
-    HideLook(g_hidden, local_entity, worn, now, worn && !near_view && !game::PrivateRoom(state) ? Kept() : 0);
+    HideLook(g_hidden, local_entity, worn, now, worn && !game::PrivateRoom(state) ? KeptOn(Hex(g_worn_key), Kept()) & in_view : 0);
+    game::KeepHoodDown(local_entity, worn && !(KeptOn(Hex(g_worn_key), kHood) & kHood));
+    if (worn) HideHead(view == game::EyeView::head);  // before the hat's turn, which may want the hair off after
     HidePiece(worn ? g_worn : nullptr);
     HideHair(g_hidden, worn ? g_worn : nullptr, worn ? Hex(g_worn_key) : "");
-    KeepPod(local_entity, worn && Hex(g_worn_key) == "274AECAE4C6E487E96F3F1A4275DA35B");
+    KeepPod(local_entity, worn && Hex(g_worn_key) == kTomorrowSuit);
+    if (worn && Hex(g_worn_key) == kTomorrowSuit) tomorrowsuit::Tick(g_worn, local_entity, now);
     // Stutter check (log only): did something else move your skin since our last placement?
     static unsigned s_moved_by_game = 0;
     static void* s_placed_e = nullptr;
@@ -1219,8 +1345,8 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
     if (worn) NotSolid(g_worn, "your character"), game::PlaceFollower(g_worn, local_entity);
     // The game updates a made cutscene body once or twice, then no more (test 19:32: 1 pose in 5 s, frozen in it):
     // a follower the game did not update since our last frame gets its model update from us.
-    static void* s_prev[8] = {};
-    static std::uint64_t s_hits[8] = {};
+    static void* s_prev[game::kPoseFollowers] = {};
+    static std::uint64_t s_hits[game::kPoseFollowers] = {};
     static LONGLONG s_frame_qpc = 0, s_qpc_hz = 0;
     static unsigned s_forced = 0;
     // The frame's real length, from the precise clock: `now` (GetTickCount64) moves in ~16 ms steps, so at ~100 fps the model
@@ -1252,7 +1378,7 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
         s_last_speed = speed < 40.0f ? speed : 0;
         std::copy(p, p + 3, s_wearer_at);
     }
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < game::kPoseFollowers; ++i) {
         void* e = i < n ? followers[i].entity : nullptr;
         const std::uint64_t hits = game::PoseFollowHits(i);
         if (e && e == g_worn) {
@@ -1278,7 +1404,7 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
         bool off = false;
         const std::uint64_t calls = game::TakePoseFollowCalls(&off);
         for (int i = 0; i < n; ++i)
-            game::LogFollowerPose(i, followers[i].entity == g_worn);
+            if (!followers[i].strap) game::LogFollowerPose(i, followers[i].entity == g_worn);
         LOG("[cast] %d character(s) copying your moves: %llu poses given in 5 s, %u model updates run by us, your pose "
             "fingerprint %.4f%s", n, static_cast<unsigned long long>(calls), s_forced, game::PoseSourceDigest(),
             off ? "; TURNED OFF after a fault" : "");
@@ -1462,6 +1588,7 @@ void Tick(void* local_entity) {
                 if (game::IsKindOf(e, kSpareSam)) g_spare = e;
                 fxprobe::NoteEntity(e);
                 scanglow::NoteEntity(e);
+                featureprobe::NoteEntity(e);
                 NoteHologram(e);
                 game::WorldTransform t{};
                 const bool have = game::GetWorldTransform(e, &t);
@@ -1851,7 +1978,63 @@ void* DressedEntity(int slot) {
     return slot > 0 && slot < bodies::kSlots ? g_dressed[slot].made : nullptr;
 }
 
+void* WornOver(const void* body, const void* local_entity) {
+    if (!body) return nullptr;
+    std::lock_guard<std::mutex> l(g_lock);
+    if (body == local_entity) return g_worn;
+    for (int slot = 1; slot < bodies::kSlots; ++slot)
+        if (g_dressed[slot].body == body) return g_dressed[slot].made;
+    return nullptr;
+}
+
 namespace {
+constexpr std::array<std::uint8_t, 16> kStrap = {0x8D, 0x4B, 0xA9, 0x20, 0x8B, 0x68, 0x44, 0x0A, 0x9D, 0xEB, 0x6D, 0x22, 0x42, 0xB5, 0xA2, 0x90};
+constexpr std::string_view kStrapFile = "78B17E7CF5554579A9E581A7C27AB558";
+
+// `who`, wearing `character` (null: themselves). Every frame, before FollowYourPose. g_lock held.
+void DressStrap(Strap& s, void* who, void* character, void* local_entity, ULONGLONG now) {
+    const auto is_entity = [](void* e) { return e && game::IsKindOf(e, ".?AVEntity@@"); };
+    if (s.made && !is_entity(s.made)) game::SetPoseFollowers(nullptr, 0), s.made = nullptr;  // another world
+    if (s.sams && (!is_entity(s.sams) || Rd<void*>(s.sams, 0x80) != who)) s.sams = nullptr, s.hid = false;
+    if (character && !s.sams && now - s.look_ms > 500) {
+        s.look_ms = now;
+        std::vector<void*> parts;
+        puppet::ChildEntities(who, parts);
+        for (void* p : parts)
+            if (Rd<void*>(p, 0x80) == who && game::FindComponent(p, "DSDakkoHimoControllerComponent")) s.sams = p, s.gave_up = false;
+    }
+    if (!character || !s.sams || s.gave_up) {
+        if (s.made) game::SetPoseFollowers(nullptr, 0), game::RemoveEntity(s.made, false);
+        if (s.hid && s.sams) game::SetEntityHidden(s.sams, false);
+        s.made = nullptr, s.hid = false;
+        return;
+    }
+    if (!s.made) {
+        const game::GameState state = game::ReadGameState();
+        game::WorldTransform at{};
+        if (state.loading || state.cutscene) return;
+        void* res = ResourceFromFile(local_entity, kStrap, {kStrapFile}, "strap", &s.gave_up);
+        if (!res || !game::GetWorldTransform(who, &at)) return;
+        s.made = game::CreateEntity(res, at);
+        s.gave_up = !s.made, s.fits = s.told = false, s.follower = -1, s.made_ms = now;
+        LOG("[strap] made %p for %p, in place of Sam's own %p", s.made, who, s.sams);
+        if (!s.made) return;
+    }
+    NotSolid(s.made, "a strap");
+    game::PlaceFollower(s.made, who);
+    if (!s.told) {
+        const std::uint64_t hits = s.follower < 0 ? 0 : game::PoseFollowHits(s.follower);
+        if (hits < 3 && now - s.made_ms < 2000) return;
+        s.told = true, s.gave_up = hits < 3;
+        LOG("[strap] %p %s", s.made, s.gave_up ? s.fits ? "FAILED, it takes no poses: Sam's own stays" : "FAILED, it has another skeleton: Sam's own stays" : "moves with its wearer: shown, Sam's own is hidden");
+        if (s.gave_up) return;
+    }
+    // Shown when the game shows Sam's own and the character is drawn.
+    const bool hide = !game::EntityVisible(s.sams) || game::EntityHiddenOverride(character);
+    if (hide != game::EntityHiddenOverride(s.made)) game::SetEntityHidden(s.made, hide);
+    if (!game::EntityHiddenOverride(s.sams)) s.hid |= game::SetEntityHidden(s.sams, true);
+}
+
 // The character you wear on the spare Sam while a menu shows him. g_lock held.
 void DressFigure(const game::GameState& state, ULONGLONG now) {
     Dressed& d = g_figure;
@@ -1908,8 +2091,9 @@ void DressFigure(const game::GameState& state, ULONGLONG now) {
     }
     NotSolid(d.made, "the menu's character");
     game::PlaceFollower(d.made, spare);
-    HideLook(d.hidden, spare, true, now, Kept());
+    HideLook(d.hidden, spare, true, now, KeptOn(Hex(d.key), Kept()));
     HideHair(d.hidden, d.made, Hex(d.key));
+    if (Hex(d.key) == kTomorrowSuit) tomorrowsuit::Tick(d.made, game::LocalPlayerEntity(), now);
     if (s_told) return;
     if (now - s_made_ms < 1000) {
         s_hits = game::PoseFollowHits(d.follower);
@@ -2003,8 +2187,9 @@ void DressBodies(void* local_entity) {
         }
         NotSolid(d.made, "a player's character");
         game::PlaceFollower(d.made, body);
-        HideLook(d.hidden, body, true, now, pieces);
+        HideLook(d.hidden, body, true, now, KeptOn(Hex(key), pieces));
         HideHair(d.hidden, d.made, Hex(key));
+        if (Hex(key) == kTomorrowSuit) tomorrowsuit::Tick(d.made, body, now);
         if (scene != d.scene && game::SetEntityHidden(d.made, scene)) d.scene = scene;
         if (!d.told && !scene && now - d.made_ms > 2000) {
             d.told = true;
@@ -2016,6 +2201,9 @@ void DressBodies(void* local_entity) {
         }
     }
     DressFigure(state, now);
+    DressStrap(g_strap, local_entity, g_worn && game::IsKindOf(g_worn, ".?AVEntity@@") ? g_worn : nullptr, local_entity, now);
+    for (int slot = 1; slot < bodies::kSlots; ++slot) DressStrap(g_dressed[slot].strap, g_dressed[slot].body, g_dressed[slot].made, local_entity, now);
+    DressStrap(g_figure.strap, g_figure.body, g_figure.made, local_entity, now);
     static bool s_room = false;  // log only: whether you and Sam are both drawn in there
     static ULONGLONG s_room_ms = 0;
     if (room != s_room) s_room = room, s_room_ms = room ? now : 0;

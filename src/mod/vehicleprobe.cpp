@@ -13,10 +13,15 @@
 #include <vector>
 
 #include "mod/castload.hpp"
+#include "mod/edition.hpp"
+#include "mod/feed.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/passenger.hpp"
+#include "mod/prompts.hpp"
 #include "mod/session.hpp"
+#include "mod/truckbones.hpp"
 #include "mod/truckdisplay.hpp"
 #include "mod/truckseats.hpp"
 #include "net/path.hpp"
@@ -34,6 +39,7 @@ constexpr int kMaxLines = 600;
 
 void* g_chain[kMaxDepth] = {};
 void* g_vehicle = nullptr;
+void* g_along = nullptr;  // the empty truck you got into with R: you are its passenger
 bool g_started = false;
 double g_last_pos[3] = {};
 unsigned long long g_last_ms = 0;
@@ -116,8 +122,8 @@ void Hold(void* vehicle) {
 struct Copy {
     std::array<std::uint8_t, 16> key{};
     void* entity = nullptr;
-    void* hidden = nullptr;  // your own world's same vehicle where theirs stood: hidden while the copy is here
-    bool handed = false;     // parked: yours was put where theirs stopped and shown, the copy removed (until they drive again)
+    bool own = false;        // it is your own world's same vehicle, which stood where theirs did: never removed
+    bool handed = false;     // parked: your own one stands where theirs stopped (until they drive again)
     double from[3] = {};     // where it first appeared: your own one stands there
     unsigned long long made_ms = 0, look_ms = 0;  // when it appeared, and when your own one was last looked for
     double stamp = -1;       // their clock at the newest update taken
@@ -317,6 +323,68 @@ void __fastcall LightsDetour(void* lights, float dt) {
     ++g_light_calls;
 }
 
+// The truck's sound works out its engine from the vehicle, the driver's throttle and the engine speed (docs/re/vehicles.md, "The truck's
+// sound"). A copy is only placed: all of it is 0 there. While the game works it out, the copy has its driver's.
+struct Heard {  // the newest values, for the log
+    float speed = 0, throttle = 0, rpm = 0, gear = 0, charge = 0;
+    std::uint32_t power = 0, driven = 0;
+    bool driver = false, copy = false;
+};
+std::mutex g_heard_lock;
+Heard g_heard;
+std::atomic<int> g_heard_calls{0};
+
+using TruckSoundFn = void(__fastcall*)(void* sound, float dt, void* vehicle, void* driving, void* instance);
+TruckSoundFn g_truck_sound = nullptr;
+void __fastcall TruckSoundDetour(void* sound, float dt, void* vehicle, void* driving, void* instance) {
+    net::Truck t;
+    const bool copy = FindShown(&t, [&](const Shown& s) { return s.vehicle == vehicle; });
+    Heard h;
+    h.copy = copy, h.driver = driving != nullptr;
+    h.speed = std::hypot(Get<float>(vehicle, 0x890), Get<float>(vehicle, 0x894), Get<float>(vehicle, 0x898));
+    h.throttle = Get<float>(driving, 0x8), h.rpm = Get<float>(instance, 0x11C), h.gear = Get<float>(instance, 0xE8);
+    h.charge = Get<float>(vehicle, 0x968), h.power = Get<std::uint32_t>(vehicle, 0x4E4), h.driven = Get<std::uint32_t>(vehicle, 0x4FC);
+    if (copy || driving) {
+        std::lock_guard<std::mutex> l(g_heard_lock);
+        g_heard = h;
+        ++g_heard_calls;
+    }
+    // Only with somebody seated in it: without a driving object the game has no engine sound to work out.
+    if (!copy || !driving || !instance) return g_truck_sound(sound, dt, vehicle, driving, instance);
+    char* v = static_cast<char*>(vehicle);
+    auto& power = *reinterpret_cast<std::uint32_t*>(v + 0x4E4);
+    auto& charge = *reinterpret_cast<float*>(v + 0x968);
+    auto& throttle = *reinterpret_cast<float*>(static_cast<char*>(driving) + 0x8);
+    auto& rpm = *reinterpret_cast<float*>(static_cast<char*>(instance) + 0x11C);
+    auto* velocity = reinterpret_cast<float*>(v + 0x890);
+    const auto* forward = reinterpret_cast<const float*>(v + 0x10C);
+    const auto power0 = power;
+    const float charge0 = charge, throttle0 = throttle, rpm0 = rpm, velocity0[3] = {velocity[0], velocity[1], velocity[2]};
+    const EngineSound e = EngineOf(t.speed, WheelFloat(TruckWheel(vehicle, 0), 0x28), h.gear);
+    power = t.lamps ? 2 : 0;
+    if (t.battery <= 5) charge = (*reinterpret_cast<float*>(v + 0x96C) - *reinterpret_cast<float*>(v + 0x9B0)) * ChargeShare(t.battery);
+    throttle = e.throttle, rpm = e.rpm;
+    for (int k = 0; k < 3; ++k) velocity[k] = forward[k] * e.speed;
+    g_truck_sound(sound, dt, vehicle, driving, instance);
+    power = power0, charge = charge0, throttle = throttle0, rpm = rpm0;
+    for (int k = 0; k < 3; ++k) velocity[k] = velocity0[k];
+}
+
+// Dev edition, once a second while you sit in a truck: what its sound is worked out from.
+void LogHeard(void* riding, unsigned long long now) {
+    static unsigned long long s_next = 0;
+    if (!riding || now < s_next) return;
+    s_next = now + 1000;
+    const int calls = g_heard_calls.exchange(0);
+    Heard h;
+    {
+        std::lock_guard<std::mutex> l(g_heard_lock);
+        h = g_heard;
+    }
+    LOG("[passenger] sound of %s: %d calls, the game's own speed %.1f m/s, throttle %.2f, engine %.0f, gear %.2f, power %u, driven %u, charge %.0f, driver %d",
+        h.copy ? "the copy" : "your truck", calls, h.speed, h.throttle, h.rpm, h.gear, h.power, h.driven, h.charge, h.driver);
+}
+
 void Display(Copy& c, const game::WorldTransform& x, net::Truck t, int player, std::vector<Shown>& shown) {
     if (!t.detailed || !g_wheel_poses) return TurnWheels(c, x, player, t);
     if (!c.riding) t.lamps = t.headlights = false, t.speed = 0;
@@ -329,20 +397,45 @@ void Display(Copy& c, const game::WorldTransform& x, net::Truck t, int player, s
             t.lamps, t.headlights, Get<float>(c.entity, kLights + 0x58), t.battery, Get<std::uint8_t>(c.entity, kLights + 0xA9));
 }
 
-void SendYours(void* vehicle, bool riding) {
-    if (!session::Active() || !session::PartnerConnected()) return;
-    net::WorldEvent e;
+bool YoursNow(void* vehicle, bool riding, net::WorldEvent* out) {
+    net::WorldEvent& e = *out;
     e.kind = net::EventKind::vehicle, e.flag = riding ? 1 : 0;
     e.guid = Key(vehicle);
     game::WorldTransform t{};
-    if (!game::GetWorldTransform(vehicle, &t)) return;
+    if (!game::GetWorldTransform(vehicle, &t)) return false;
     std::memcpy(e.pos, t.pos, sizeof(e.pos));
     std::memcpy(e.rot, t.rot, sizeof(e.rot));
     const double ms = PreciseMs();
     std::memcpy(e.state.data(), &ms, sizeof(ms));
     net::EncodeTruck(e.state, ReadTruck(vehicle));
-    session::QueueEvent(e, riding ? 1 : net::kEventSends);
+    return true;
 }
+
+void SendYours(void* vehicle, bool riding) {
+    if (!session::Active() || !session::PartnerConnected()) return;
+    if (net::WorldEvent e; YoursNow(vehicle, riding, &e)) session::QueueEvent(e, riding ? 1 : net::kEventSends);
+}
+
+// ---- Riding along, tried alone (dev edition; docs/re/truck-passenger.md, test passenger-copy) ----
+// Your own last ride is kept; the button makes a pretended partner of it, whose truck copy drives it again with you in it.
+constexpr int kPretended = session::kMaxPlayers - 1;
+constexpr unsigned long long kCarryFreshMs = 2000;
+struct RideAgain {
+    enum { off, waits, drives, stands, left } phase = off;  // left: the driver got out
+    std::vector<net::WorldEvent> ride;  // 30 a second
+    std::size_t at = 0;
+    unsigned long long since = 0, line = 0;
+    double sent = 0, kept = 0;
+} g_again;
+std::atomic<bool> g_again_ask{false};
+
+// The copy that takes you along: its driver is another player.
+struct Carry {
+    const void* copy = nullptr;
+    game::WorldTransform placed{};
+    unsigned long long drove = 0, line = 0;  // drove: it went faster than 1 m/s
+    double drift = 0;  // the farthest the game moved the copy between two of our placings
+} g_carry;
 
 void* g_driven = nullptr;  // the vehicle you drove last, and when (game thread)
 unsigned long long g_driven_ms = 0;
@@ -367,35 +460,48 @@ bool Stands(const void* vehicle) {
 }
 
 void Drop(Copy& c) {
-    if (c.entity) game::RemoveEntity(c.entity, false);
-    c.entity = nullptr;
-    if (c.hidden && Stands(c.hidden)) game::SetEntityHidden(c.hidden, false);
-    c.hidden = nullptr;
+    if (c.entity && !c.own) game::RemoveEntity(c.entity, false);
+    c.entity = nullptr, c.own = false;
 }
 
 // Each world has the same parked trucks: theirs, copied here, would stand beside yours (2026-12-22 00:07, "cars got
-// duplicated"). Yours of the same kind nearest to where their copy first appeared, within 5 m, is hidden while the copy is here.
+// duplicated"). Yours of the same kind nearest to where theirs first appeared, within 5 m, is the one that follows them. Until 2026-12-28
+// it was hidden and a copy without cargo drove instead: the boxes on its bed stayed behind.
 // Looked for again each second: yours may be built after the copy (you come near it later). Not one you drove since: that one
 // is where you left it.
-void HideYours(Copy& c, const void* riding, unsigned long long now) {
+bool TakeYours(Copy& c, const void* riding, unsigned long long now) {
     c.look_ms = now;
     void* best = nullptr;
     double best_m = 5.0;
     for (void* v : Vehicles()) {
         if (v == riding || IsCopy(v) || Key(v) != c.key) continue;
-        // Each local vehicle can stand in for only one partner, even in a crowded garage.
-        if (std::any_of(g_copies.begin(), g_copies.end(), [v](const auto& pair) { return pair.second.hidden == v; })) continue;
         if (v == g_driven && g_driven_ms > c.made_ms) continue;
         game::WorldTransform t{};
         if (!game::GetWorldTransform(v, &t)) continue;
         const double d = std::hypot(t.pos[0] - c.from[0], t.pos[1] - c.from[1], t.pos[2] - c.from[2]);
         if (d <= best_m) best = v, best_m = d;
     }
-    if (!best) return;
-    c.hidden = game::SetEntityHidden(best, true) ? best : nullptr;
-    if (Line())
-        LOG("[vehicle] your own %s %p, %.1f m from where their copy appeared: %s", Name(best), best, best_m,
-            c.hidden ? "hidden while the copy is here" : "could NOT be hidden");
+    if (!best) return false;
+    Drop(c);
+    c.entity = best, c.own = true, c.shown = 0;
+    if (Line()) LOG("[vehicle] your own %s %p, %.1f m from where theirs appeared, follows them", Name(best), best, best_m);
+    return true;
+}
+
+// How what hangs on it (its cargo too) moves with it: the farthest from it.
+void LogLoad(const Copy& c, int player) {
+    game::WorldTransform t{};
+    if (!game::GetWorldTransform(c.entity, &t)) return;
+    int n = 0;
+    double most = 0;
+    const void* who = nullptr;
+    for (void* ch = ReadPtr(c.entity, 0x88); ch && n < 200; ch = ReadPtr(ch, 0x90), ++n) {
+        game::WorldTransform x{};
+        if (!game::GetWorldTransform(ch, &x)) continue;
+        const double d = std::hypot(x.pos[0] - t.pos[0], x.pos[1] - t.pos[1], x.pos[2] - t.pos[2]);
+        if (d > most) most = d, who = ch;
+    }
+    LOG("[vehicle] your own one, driven by player %d: %d thing(s) hang on it, the farthest %s at %.1f m", player, n, Name(who), most);
 }
 
 bool IsCopy(const void* vehicle) {
@@ -413,7 +519,10 @@ void TakeNews(const void* riding) {
         std::memcpy(&point.ms, e.state.data(), sizeof(point.ms));
         Copy& c = g_copies[player];
         if (!FreshSample(point.ms, c.stamp)) continue;
-        if (c.entity && c.entity == riding) continue;  // you are in it: left as it is
+        if (c.entity && c.entity == riding && player != kPretended && (!e.flag || c.key != e.guid)) {  // you are in it, its driver is not
+            c.riding = false, c.stamp = point.ms;
+            continue;
+        }
         if (c.key != e.guid) {
             Drop(c);
             c = Copy{};
@@ -433,6 +542,90 @@ void TakeNews(const void* riding) {
     g_in.clear();
 }
 
+void RideAgainTick(void* riding, unsigned long long now) {
+    RideAgain& a = g_again;
+    const bool alone = !session::PartnerConnected(), ask = g_again_ask.exchange(false);
+    const bool stop = !alone || (ask && a.phase != RideAgain::off);  // the press that starts it does not stop it
+    const double ms = PreciseMs();
+    if (a.phase == RideAgain::off) {
+        if (alone && riding && riding != g_along && !IsCopy(riding) && std::strstr(Name(riding), "Truck")) {
+            if (riding != g_vehicle) a.ride.clear();  // got in
+            net::WorldEvent e;
+            if (ms - a.kept >= kSendMs && a.ride.size() < 1800 && YoursNow(riding, true, &e)) a.kept = ms, a.ride.push_back(e);
+        }
+        if (!ask) return;
+        if (!alone || riding || a.ride.size() < 300) {
+            LOG("[passenger] ride again: not now (alone %d, in a vehicle %d, %zu moments kept)", alone, riding != nullptr, a.ride.size());
+            feed::Post(!alone ? "Passenger test: only alone" : riding ? "Passenger test: get out first" : "Passenger test: drive your truck for 10 seconds or more first");
+            return;
+        }
+        for (void* v : Vehicles()) {
+            game::WorldTransform t{};
+            const double* p = a.ride[0].pos;
+            if (game::GetWorldTransform(v, &t) && std::hypot(t.pos[0] - p[0], t.pos[1] - p[1], t.pos[2] - p[2]) < 7) {
+                feed::Post("Passenger test: a vehicle stands where the ride began. Drive again and stop farther away");
+                return;
+            }
+        }
+        a.phase = RideAgain::waits, a.at = 0, a.since = 0, a.sent = 0;
+        LOG("[passenger] ride again: a copy of your truck waits at %.1f %.1f %.1f, %zu moments", a.ride[0].pos[0], a.ride[0].pos[1], a.ride[0].pos[2], a.ride.size());
+        feed::Post("Passenger test: a copy of your truck waits where your ride began. Get in");
+    }
+    const auto it = g_copies.find(kPretended);
+    void* const copy = it != g_copies.end() ? it->second.entity : nullptr;
+    const bool in_it = copy && copy == riding;
+    if (a.phase == RideAgain::waits) {
+        if (!in_it) a.since = now;
+        else if (now - a.since >= 3000) a.phase = RideAgain::drives, LOG("[passenger] ride again: it drives");
+    } else if (a.phase == RideAgain::stands && now - a.since >= 5000) {
+        a.phase = RideAgain::left, a.since = now;
+    }
+    if (stop) a.phase = RideAgain::left, a.since = now;
+    if (a.phase == RideAgain::left && !in_it && now - a.since >= (stop ? 0 : 5000)) {
+        if (it != g_copies.end()) Drop(it->second), g_copies.erase(it);
+        a.phase = RideAgain::off;
+        passenger::SetCarried(g_along);
+        LOG("[passenger] ride again: over, the copy removed");
+        feed::Post("Passenger test: over");
+        return;
+    }
+    if (ms - a.sent < kSendMs) return;
+    a.sent = ms;
+    if (a.phase == RideAgain::drives && ++a.at + 1 >= a.ride.size()) a.phase = RideAgain::stands, a.since = now, LOG("[passenger] ride again: it stopped");
+    if (a.phase == RideAgain::left && it != g_copies.end() && !it->second.riding) return;  // told already
+    net::WorldEvent e = a.ride[a.at];
+    e.flag = a.phase == RideAgain::left ? 0 : 1;
+    std::memcpy(e.state.data(), &ms, sizeof(ms));
+    std::lock_guard<std::mutex> l(g_in_lock);
+    g_in.push_back({kPretended, e, now});
+}
+
+// A copy whose driver sits in it.
+bool Driven(const void* vehicle) {
+    return std::any_of(g_copies.begin(), g_copies.end(), [&](const auto& pair) { return pair.second.entity == vehicle && pair.second.riding; });
+}
+
+// "Ride along" for the nearest vehicle within 6 m, if it is a truck: another player's that they drive. An empty one only alone: to the
+// others whoever sits in a truck that nobody else drives is its driver.
+void OfferRide(void* local_entity, const void* riding) {
+    prompts::Ride ride = prompts::Ride::none;
+    game::WorldTransform me{};
+    if (!riding && game::GetWorldTransform(local_entity, &me)) {
+        const bool alone = kDevTools && !session::PartnerConnected();
+        double best = 6;
+        for (void* v : Vehicles()) {
+            game::WorldTransform t{};
+            if (!game::GetWorldTransform(v, &t)) continue;
+            const double d = std::hypot(me.pos[0] - t.pos[0], me.pos[1] - t.pos[1], me.pos[2] - t.pos[2]);
+            if (d >= best) continue;
+            best = d;
+            const bool truck = game::IsKindOf(v, ".?AVDSVehicleTruck@@");
+            ride = Driven(v) ? truck ? prompts::Ride::driven : prompts::Ride::taken : truck && alone ? prompts::Ride::empty : prompts::Ride::none;
+        }
+    }
+    prompts::OfferRide(ride);
+}
+
 // `riding`: the vehicle you are in. A copy you got into stays as it is until you get out (2026-12-19 13:15: the host
 // got into a guest's truck copy; it was removed with the player in it when that guest left, and the game crashed reading it).
 void TickCopies(void* local_entity, unsigned long long now, const void* riding) {
@@ -441,20 +634,29 @@ void TickCopies(void* local_entity, unsigned long long now, const void* riding) 
     s_frame = precise;
     const bool linked = session::Active() && session::PartnerConnected();
     TakeNews(riding);
+    OfferRide(local_entity, riding);
+    void* carried = nullptr;
+    prompts::Seat sits = g_along ? prompts::Seat::stands : prompts::Seat::none;
     std::vector<Shown> shown;
     for (auto it = g_copies.begin(); it != g_copies.end();) {
         Copy& c = it->second;
         // The network thread stamps an update after this frame read the clock: at_ms may be ahead of now (unsigned
         // now - at_ms then wrapped, and every copy was removed as stale right after it was made, 2026-12-19).
         const unsigned long long age = now > c.at_ms ? now - c.at_ms : 0;
-        const bool present = linked && session::PlayerConnected(it->first);
-        const auto action = DecideCopy(c.entity && c.entity == riding, present, c.riding && age > kStaleMs);
+        if (c.own && !Stands(c.entity)) c.entity = nullptr, c.own = false;  // gone with its area
+        const bool pretended = it->first == kPretended && g_again.phase != RideAgain::off;
+        const bool present = pretended || (linked && session::PlayerConnected(it->first));
+        // Its driver takes you along: it goes on following them with you in it.
+        const bool carries = present && c.entity && c.entity == riding && c.riding && age < kCarryFreshMs && game::IsKindOf(c.entity, ".?AVDSVehicleTruck@@");
+        if (carries) carried = c.entity;
+        const auto action = carries ? CopyAction::display : DecideCopy(c.entity && c.entity == riding, present, c.riding && age > kStaleMs);
         if (action == CopyAction::keep_local) {
             static bool s_logged = false;
             game::GetWorldTransform(c.entity, &c.at);  // where you leave it, it stays (it went back to where they had parked it)
             c.path.Reset();
             if (!s_logged && Line()) LOG("[vehicle] you are in player %d's vehicle copy: kept, not moved, until you get out", it->first);
             s_logged = true;
+            if (c.own && !c.riding) c.entity = nullptr, c.own = false, c.handed = true;  // yours again: you drive it
             ++it;
             continue;
         }
@@ -464,18 +666,22 @@ void TickCopies(void* local_entity, unsigned long long now, const void* riding) 
             it = g_copies.erase(it);
             continue;
         }
-        // They got out and their copy stands still: your own truck, hidden where theirs first stood, is put where theirs
-        // stopped and shown, and the copy goes (2026-12-22 00:47: the guest got into its own hidden truck beside the host's
-        // parked copy and drove an invisible truck). Yours is then the one you see, get into and drive.
-        if (c.entity && !c.riding && c.hidden && age > 1500 && Stands(c.hidden) && c.hidden != riding) {
-            void* own = c.hidden;
-            c.hidden = nullptr;
-            const bool placed = game::PlaceEntity(own, c.at);
-            game::SetEntityHidden(own, false);
-            Drop(c);
-            c.handed = true;
-            LOG("[vehicle] player %d parked their copy: your own %p %s there and shown, the copy removed", it->first, own,
-                placed ? "put" : "could NOT be put");
+        // They got out and it stands still: your own one stays where theirs stopped.
+        if (c.own && !c.riding && age > 1500) {
+            LOG("[vehicle] player %d parked: your own %p %s there", it->first, c.entity, game::PlaceEntity(c.entity, c.at) ? "stands" : "could NOT be put");
+            c.entity = nullptr, c.own = false, c.handed = true;
+        }
+        // The one you sit in, told by another who sat in it too for a moment: no second one on top of it (2026-12-28 18:46:57).
+        game::WorldTransform mine{};
+        if (!c.entity && riding && !IsCopy(riding) && Key(riding) == c.key && game::GetWorldTransform(const_cast<void*>(riding), &mine) &&
+            std::hypot(mine.pos[0] - c.at.pos[0], mine.pos[1] - c.at.pos[1], mine.pos[2] - c.at.pos[2]) < 5) {
+            if (!c.riding) c.handed = true;
+            ++it;
+            continue;
+        }
+        if (!c.entity && !c.handed && !pretended) {
+            std::memcpy(c.from, c.at.pos, sizeof(c.from)), c.made_ms = now;
+            TakeYours(c, riding, now);
         }
         if (!c.entity && !c.handed && !g_copies_off) {
             auto h = g_held.find(c.key);
@@ -493,26 +699,55 @@ void TickCopies(void* local_entity, unsigned long long now, const void* riding) 
                 LOG("[vehicle] player %d's vehicle %s: copy %s at %.1f %.1f %.1f", it->first, Hex(c.key).c_str(),
                     c.entity ? "made" : "NOT made (CreateEntity failed: copies off)", c.at.pos[0], c.at.pos[1], c.at.pos[2]);
                 if (!c.entity) g_copies_off = true;
-                else std::memcpy(c.from, c.at.pos, sizeof(c.from)), c.made_ms = now, HideYours(c, riding, now);
-                if (c.entity && !c.hidden) LOG("[vehicle] your own one is not there (%zu vehicles stand here): looked for each second", Vehicles().size());
+                if (c.entity) {
+                    std::string near_it;
+                    for (void* v : Vehicles()) {
+                        game::WorldTransform t{};
+                        if (v == c.entity || !game::GetWorldTransform(v, &t)) continue;
+                        const double d = std::hypot(t.pos[0] - c.at.pos[0], t.pos[1] - c.at.pos[1], t.pos[2] - c.at.pos[2]);
+                        char b[96];
+                        std::snprintf(b, sizeof(b), " %s %.0f m;", Hex(Key(v)).c_str(), d);
+                        if (d < 60) near_it += b;
+                    }
+                    LOG("[vehicle] your own one is not there: looked for each second; within 60 m stand:%s", near_it.empty() ? " none" : near_it.c_str());
+                }
             }
         }
-        if (c.hidden && !Stands(c.hidden)) c.hidden = nullptr;  // gone with its area; built again when you are back
-        if (c.entity && !c.hidden && now - c.look_ms >= 1000) HideYours(c, riding, now);
+        if (c.entity && !c.own && !pretended && c.entity != riding && now - c.look_ms >= 1000) TakeYours(c, riding, now);
         if (c.entity) {
             game::WorldTransform x = c.at;
             net::PathPoint p;
             if (c.path.Sample(dt, &p)) std::memcpy(x.pos, p.pos, sizeof(x.pos)), std::memcpy(x.rot, p.rot, sizeof(x.rot));
-            if (!game::PlaceEntity(c.entity, x)) {
+            if (game::WorldTransform is{}; carries && game::GetWorldTransform(c.entity, &is)) {
+                Carry& a = g_carry;
+                if (a.copy != c.entity) a = {c.entity, x};
+                const double* put = a.placed.pos;
+                a.drift = std::max(a.drift, std::hypot(is.pos[0] - put[0], is.pos[1] - put[1], is.pos[2] - put[2]));
+                if (std::hypot(x.pos[0] - put[0], x.pos[1] - put[1], x.pos[2] - put[2]) * 1000 > dt) a.drove = now;
+                sits = now - a.drove < 500 ? prompts::Seat::drives : prompts::Seat::stands;
+                a.placed = x;
+                if (now - a.line >= 1000) {
+                    a.line = now;
+                    LOG("[passenger] copy %s: the game moved it at most %.2f m between two placings", a.drift < 0.5 ? "on its path" : "off its path", a.drift);
+                    a.drift = 0;
+                }
+            }
+            if (carries && passenger::OutRefused()) {
+                // Not held in place while you get out: it stands.
+            } else if (!game::PlaceEntity(c.entity, x)) {
                 LOG("[vehicle] player %d's vehicle copy could not be placed: removed, copies off", it->first);
                 Drop(c);
                 g_copies_off = true;
             } else {
                 Display(c, x, p.truck, it->first, shown);
+                if (c.own && c.shown == 120) LogLoad(c, it->first);
             }
         }
         ++it;
     }
+    if (!carried) g_carry = {};
+    passenger::SetCarried(carried ? carried : g_along);
+    prompts::SetSeat(sits);
     SetShown(std::move(shown));
 }
 
@@ -521,6 +756,7 @@ void TickCopies(void* local_entity, unsigned long long now, const void* riding) 
 void Install() {
     const auto& a = game::Get();
     if (a.vehicle_wheel_poses) hooks::Create("vehicle_wheel_poses", reinterpret_cast<WheelPosesFn>(a.vehicle_wheel_poses), &WheelPosesDetour, &g_wheel_poses);
+    if (a.vehicle_truck_sound) hooks::Create("vehicle_truck_sound", reinterpret_cast<TruckSoundFn>(a.vehicle_truck_sound), &TruckSoundDetour, &g_truck_sound);
     if (a.vehicle_lights) hooks::Create("vehicle_lights", reinterpret_cast<LightsFn>(a.vehicle_lights), &LightsDetour, &g_lights);
 }
 
@@ -528,6 +764,22 @@ void Apply(int player, const net::WorldEvent& e) {
     if (e.kind != net::EventKind::vehicle || e.flag > 1 || player < 0 || player >= session::kMaxPlayers) return;
     std::lock_guard<std::mutex> l(g_in_lock);
     if (g_in.size() < 256) g_in.push_back({player, e, GetTickCount64()});
+}
+
+void RequestRideAgain() { g_again_ask = true; }
+
+void* DrivenNear(const double* pos) {
+    void* best = nullptr;
+    double best_m = 30;  // their place is up to a third of a second old
+    const auto look = [&](void* v) {
+        game::WorldTransform t{};
+        if (!v || !game::GetWorldTransform(v, &t)) return;
+        const double d = std::hypot(t.pos[0] - pos[0], t.pos[1] - pos[1], t.pos[2] - pos[2]);
+        if (d < best_m) best = v, best_m = d;
+    };
+    look(g_vehicle);
+    for (const auto& [player, c] : g_copies) look(c.entity);
+    return best;
 }
 
 // Where the wheels are (the copy's wheels do not turn or steer, 2026-12-22: only its transform is sent). [I] The game drives
@@ -706,9 +958,13 @@ static void ForgetWorld() {
     truckseats::Reset();
     if (!g_copies.empty() || g_vehicle)
         LOG("[vehicle] world reset: %zu vehicle(s) of the others made again after it, local ride %d", g_copies.size(), int(g_vehicle != nullptr));
-    for (auto& [player, c] : g_copies) c.entity = c.hidden = nullptr, c.handed = false;  // where theirs stand is still true
+    for (auto& [player, c] : g_copies) c.entity = nullptr, c.own = c.handed = false;  // where theirs stand is still true
+    if (g_again.phase != RideAgain::off) g_copies.erase(kPretended);
+    g_again = {}, g_carry = {};
+    passenger::SetCarried(nullptr), passenger::SetSat(nullptr);
+    prompts::OfferRide(prompts::Ride::none), prompts::SetSeat(prompts::Seat::none);
     g_wheels = {};
-    g_vehicle = g_driven = nullptr;
+    g_vehicle = g_driven = g_along = nullptr;
     g_last_ms = g_driven_ms = 0;
     g_send_ms = 0;
     std::fill(std::begin(g_chain), std::end(g_chain), nullptr);
@@ -771,16 +1027,28 @@ void Tick(void* local_entity, unsigned long long now) {
         LOG("[vehicle] probe on: your body's parents and the vehicle you ride are logged (vehicles, log only)");
     }
     if (vehicle) g_driven = vehicle, g_driven_ms = now;
+    passenger::SetSat(vehicle);
     // A borrowed copy may be removed inside TickCopies as soon as we dismount.
+    const bool was_carried = g_carry.copy != nullptr;
     if (g_vehicle && vehicle != g_vehicle) {
         LogVehicle("got out of", g_vehicle);
-        SendYours(g_vehicle, false);
+        if (!was_carried) SendYours(g_vehicle, false);
     }
+    if (vehicle != g_vehicle) {
+        g_along = vehicle && prompts::TakeRide() && !Driven(vehicle) && game::IsKindOf(vehicle, ".?AVDSVehicleTruck@@") ? vehicle : nullptr;
+        passenger::SetCarried(g_along);
+        if (g_along) LOG("[passenger] you ride along in an empty truck");
+    }
+    if constexpr (kDevTools) RideAgainTick(vehicle, now), LogHeard(vehicle, now), truckbones::Tick(vehicle, now);
     TickCopies(local_entity, now, vehicle);
     if (state.cutscene || game::PrivateRoom(state)) truckseats::Reset();
     else SurveySeats(local_entity, vehicle, now);
     // A partner's copy you drive is sent as yours (2026-12-22 00:39: the host drove the guest's truck copy and the guest saw
-    // only the host's body move): there, it is copied again and their own truck where it stood is hidden.
+    // only the host's body move): there, it is copied again and their own truck where it stood is hidden. Not one that they drive: it was
+    // a second truck on top of theirs (2026-12-28 18:46:57).
+    const bool is_carried = g_carry.copy != nullptr;
+    if (is_carried != was_carried) LOG("[passenger] %s", is_carried ? "you ride along in another player's truck" : "you no longer ride along");
+    if (is_carried && !was_carried && vehicle == g_vehicle) SendYours(vehicle, false);  // you had the wheel until now
     if (vehicle != g_vehicle) {
         if (vehicle) {
             LogVehicle("got in", vehicle);
@@ -789,7 +1057,7 @@ void Tick(void* local_entity, unsigned long long now) {
         g_vehicle = vehicle;
         g_last_ms = 0;
     }
-    if (const double ms = PreciseMs(); vehicle && ms - g_send_ms >= kSendMs) g_send_ms = ms, SendYours(vehicle, true);
+    if (const double ms = PreciseMs(); vehicle && !is_carried && ms - g_send_ms >= kSendMs) g_send_ms = ms, SendYours(vehicle, true);
     ProbeWheels(vehicle, now);
     if (!vehicle || now - g_last_ms < kEveryMs) return;
     game::WorldTransform t{};

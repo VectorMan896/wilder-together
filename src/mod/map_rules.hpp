@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the map icon rules (map_rules.hpp). Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 // What the other players' icons and routes on the map need no game for (markers.cpp; docs/re/map-markers.md), so the tests can check it.
 // Adapted from Stranded Together 2 v0.3.0 (native/mod/features/map_rules.hpp), Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0:

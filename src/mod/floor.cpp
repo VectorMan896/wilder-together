@@ -38,6 +38,7 @@
 #include "mod/orders.hpp"
 #include "mod/score.hpp"
 #include "mod/session.hpp"
+#include "mod/visit.hpp"
 #include "mod/storage.hpp"
 #include "net/floor.hpp"
 
@@ -1292,7 +1293,10 @@ void HostBodies(ULONGLONG now) {
             // The room clothes carry nothing: the pieces (and their outline) stayed on the copy's back there.
             // Checked again while there: a piece moved to another slot, or whose entity is new, came back into view
             // (2026-12-20: a lost cargo case on the guest sitting in the room).
-            if (const bool room = puppet::InRoom(h.owner); room != h.room_hidden || (room && now - h.room_ms >= 250)) {
+            // In a hand: the hand slots take no real piece, so it stays on the back, unseen, and the body has a copy in its hand.
+            std::uint8_t carried = 0;
+            const bool in_hand = puppet::HostPieceSlotType(h.owner, static_cast<std::uint32_t>(id), &carried) && net::HandSlot(carried);
+            if (const bool room = in_hand || puppet::InRoom(h.owner); room != h.room_hidden || (room && now - h.room_ms >= 250)) {
                 const bool change = room != h.room_hidden;
                 h.room_hidden = room, h.room_ms = now;
                 void* b = ById(g_mgr, id);
@@ -1306,7 +1310,7 @@ void HostBodies(ULONGLONG now) {
             // the guest has it since (the hand slots take no real piece).
             std::uint8_t want = 0;
             if (now - h.body_try_ms >= 1000 && puppet::HostPieceSlotType(h.owner, static_cast<std::uint32_t>(id), &want) &&
-                want != 8 && want != 9 && want != h.slot_tried && want != Rd<std::uint8_t>(h.on_slot, 0)) {
+                !net::HandSlot(want) && want != h.slot_tried && want != Rd<std::uint8_t>(h.on_slot, 0)) {
                 h.body_try_ms = now, h.slot_tried = want;
                 void* b = ById(g_mgr, id);
                 std::string what;
@@ -2044,6 +2048,8 @@ std::unordered_set<std::uint64_t> g_was_in_slot;            // records seen in a
 std::unordered_map<std::uint64_t, OwnSent> g_own_picked;    // extras you picked up while the host was far away
 std::unordered_set<std::uint64_t> g_on_mule;                // ids seen in a MULE's carrier
 ULONGLONG g_extras_ms = 0;
+// Visiting: every piece of the host's world as it was copied (LeaveCopies). Its number is the same in the host's game, as long as it lives.
+std::unordered_set<std::uint64_t> g_copied;
 constexpr ULONGLONG kExtraWaitMs = 5000;                    // the host's list may name it meanwhile
 constexpr ULONGLONG kOwnDropStillMs = 700, kOwnDropWaitMs = 8000;
 ClaimBook g_book;
@@ -2422,6 +2428,7 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
         for (const net::GroundEntry* e : need) {
             Spot s;
             s.name = e->name, s.mission = (e->flags & net::kGroundMission) != 0, s.order = s.mission ? e->link : 0;
+            s.id = visit::Here() && g_copied.count(e->host_id) ? e->host_id : 0;
             std::memcpy(s.pos, e->place.pos, sizeof(s.pos));
             entries.push_back(s);
         }
@@ -2453,9 +2460,13 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
                                     std::any_of(need.begin(), need.end(), [&](const net::GroundEntry* e) {
                                         return (e->flags & net::kGroundMission) && e->link == order && e->name == name;
                                     });
-            if (order != 0 && !lost && !same_order && !lost_order && !g_own_sent.count(id)) continue;
+            const auto twin = !visit::Here() || !g_copied.count(id) ? need.end() : std::find_if(need.begin(), need.end(), [&](const net::GroundEntry* e) {
+                return e->host_id == id && e->name == name;
+            });
+            if (order != 0 && !lost && !same_order && !lost_order && twin == need.end() && !g_own_sent.count(id)) continue;
             Spot s;
             s.name = name, s.mission = same_order || lost_order, s.order = same_order ? order : 0;
+            if (twin != need.end()) s.id = id, s.mission = ((*twin)->flags & net::kGroundMission) != 0;
             const WorldTransform t = TransformOf(r);
             std::memcpy(s.pos, t.pos, sizeof(s.pos));
             if (const double d = Dist(s.pos, g_me); d < nearest) nearest = d, g_area_here = r.At<std::uint16_t>(kArea);
@@ -2473,9 +2484,9 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             const auto extra = g_extra.find(m.local_id);
             const bool move = mt.distance > 0.5 || (extra != g_extra.end() && extra->second.on_host);
             ShowExtra(m.local_id, m.b, "the host's floor has it");
-            LOG("[floor] adopt host %llX -> local %llX: name %08X, %.2f m, mission %d%s",
+            LOG("[floor] adopt host %llX -> local %llX: name %08X, %.2f m, mission %d%s%s",
                 static_cast<unsigned long long>(e.host_id), static_cast<unsigned long long>(m.local_id), e.name,
-                mt.distance, entries[mt.entry].mission ? 1 : 0, move ? ", moved to the host's spot" : "");
+                mt.distance, entries[mt.entry].mission ? 1 : 0, mt.copied ? ", the same piece of the copied world" : "", move ? ", moved to the host's spot" : "");
             if (move) {
                 const WorldTransform t = TransformOf(e.place);
                 CallSetTransform(m.b, &t);
@@ -3209,6 +3220,101 @@ void PublishOwners() {
     ReleaseSRWLockExclusive(&g_owners_lock);
 }
 
+// ---- Cargo on its way (net/flight.hpp): what leaves the host's hands is seen by the guests all the way, not only where it was first and
+// where it lies. The guest's copy of the piece is led along the host's way. Nothing here makes, takes or gives away a piece: the list and
+// the claims do that. A guest's own throw is told when it lies still, as before (GuestOwnDrops).
+struct Out {  // host
+    net::Flight f;
+    net::FlightRest rest;
+    ULONGLONG sampled = 0, sent = 0;
+};
+std::unordered_map<std::uint64_t, Out> g_out;
+struct Led {  // guest, by the host's id
+    net::Path path;
+    double newest = 0;
+    bool ended = false, moved = false;
+    ULONGLONG heard = 0;
+};
+std::unordered_map<std::uint64_t, Led> g_led;
+std::vector<std::uint64_t> g_flight_carried;  // host: carried in the frame before
+ULONGLONG g_flight_ms = 0;
+int g_flight_logs = 0;
+
+void HostFlights(void* mgr, ULONGLONG now) {
+    for (const std::uint64_t id : g_flight_carried)
+        if (std::find(g_carried_now.begin(), g_carried_now.end(), id) == g_carried_now.end() && g_out.size() < net::kFlightsMost)
+            if (void* b = ById(mgr, id); b && !Rd<void*>(b, kSlot)) g_out.try_emplace(id).first->second.f.id = id;
+    g_flight_carried = g_carried_now;
+    for (auto it = g_out.begin(); it != g_out.end();) {
+        Out& o = it->second;
+        void* b = ById(mgr, it->first);
+        WorldTransform t{};
+        if (!b || Rd<void*>(b, kSlot) || !game::ReadMemory(static_cast<char*>(b) + kTransform, &t, sizeof(t))) {
+            it = g_out.erase(it);  // caught, on a truck, or gone: the list says what became of it
+            continue;
+        }
+        const bool ended = o.rest.Step(now, t.pos);
+        if (ended || now - o.sampled >= net::kFlightSampleMs) {
+            o.sampled = now;
+            net::PathPoint p;
+            p.ms = static_cast<double>(static_cast<std::uint32_t>(now));
+            std::copy(std::begin(t.pos), std::end(t.pos), p.pos);
+            std::copy(std::begin(t.rot), std::end(t.rot), p.rot);
+            o.f.way.push_back(p);
+            if (o.f.way.size() > net::kFlightMoments) o.f.way.erase(o.f.way.begin());
+        }
+        o.f.ended = ended;
+        if (ended || now - o.sent >= net::kFlightSendMs) o.sent = now, session::QueueFlight(net::EncodeFlight(o.f));
+        if (ended && g_flight_logs++ < 40) LOG("[flight] %llX left your hands and lies at %.1f %.1f %.1f", static_cast<unsigned long long>(it->first), t.pos[0], t.pos[1], t.pos[2]);
+        it = ended ? g_out.erase(it) : std::next(it);
+    }
+}
+
+void GuestFlights(void*, ULONGLONG now) {
+    const double dt = g_flight_ms ? static_cast<double>(std::min<ULONGLONG>(now - g_flight_ms, 100)) : 0;
+    g_flight_ms = now;
+    for (auto it = g_led.begin(); it != g_led.end();) {
+        Led& l = it->second;
+        net::PathPoint p;
+        const bool any = l.path.Sample(dt, &p);
+        const bool over = !any || (l.ended ? p.ms >= l.newest : now - l.heard > 1000);
+        const auto found = g_mirrors.find(it->first);
+        Mirror* m = found != g_mirrors.end() ? &found->second : nullptr;
+        if (any && m && m->b && m->state == MState::ground && m->in_slot.streak == 0 && Rd<std::uint64_t>(m->b, kId) == m->local_id && !Rd<void*>(m->b, kSlot)) {
+            WorldTransform t{};
+            std::copy(std::begin(p.pos), std::end(p.pos), t.pos);
+            std::copy(std::begin(p.rot), std::end(p.rot), t.rot);
+            CallSetTransform(m->b, &t);
+            std::memcpy(m->last_pos, t.pos, sizeof(m->last_pos));
+            m->still_since = now;
+            m->wear_known = false;  // what this copy hits on the way is not its wear: the host's counts
+            l.moved = true;
+        }
+        if (over && g_flight_logs < 40 && l.heard) {
+            ++g_flight_logs;
+            LOG("[flight] the host's %llX %s: %s", static_cast<unsigned long long>(it->first), l.ended ? "lies" : "was not heard of any more",
+                l.moved ? "shown on its way" : "NOT shown, no copy of it here in time");
+            l.heard = 0;
+        }
+        it = over ? g_led.erase(it) : std::next(it);
+    }
+}
+
+void TakeFlights(ULONGLONG now) {
+    std::vector<net::Flight> in;
+    session::TakeFlights(&in);
+    static std::unordered_map<std::uint64_t, double> s_done;  // by id: the last moment of one that ended
+    if (s_done.size() > 256) s_done.clear();
+    for (const net::Flight& f : in) {
+        const double last = f.way.back().ms;
+        if (const auto d = s_done.find(f.id); d != s_done.end() && last <= d->second && d->second - last < 60000) continue;
+        Led& l = g_led[f.id];
+        for (const net::PathPoint& p : f.way) l.path.Add(p);
+        l.newest = std::max(l.newest, last), l.ended = f.ended, l.heard = now;
+        if (f.ended) s_done[f.id] = last;
+    }
+}
+
 void ResetMaps() {
     for (GuestView& v : g_views) v = GuestView{};
     g_held.clear(), g_followups.clear(), g_host_deletes.clear(), g_host_creates.clear(), g_host_handins.clear(), g_off_body.clear(), g_host_asks.clear();
@@ -3219,6 +3325,7 @@ void ResetMaps() {
     g_made_for.clear(), g_on_mule.clear(), g_lost_to.clear();
     g_extra.clear(), g_was_in_slot.clear(), g_own_picked.clear();
     g_owner.clear(), g_loose_ids.clear(), g_host_left.clear();
+    g_out.clear(), g_led.clear(), g_flight_carried.clear();
     g_book.Reset(RandomReq());
     g_to_delete.clear(), g_abandoned.clear(), g_delivered.clear(), g_refused.clear();
     {
@@ -3459,7 +3566,12 @@ void Tick(void* local_entity, unsigned long long now) {
         const auto status = session::GetStatus();
         const CoopRole role = status.role;
         if (role != CoopRole::host && role != CoopRole::guest) return;
+        // LeaveCopies runs before this: forgotten here, the order's parcel it hid was never shown again, not even when the host put
+        // it down (2026-12-28 18:17:23: the guest saw the marker and the name, with nothing there).
+        auto hidden = std::move(g_extra);
         ResetMaps();
+        g_extra = std::move(hidden);
+        if (!g_extra.empty()) LOG("[floor] %zu parcel(s) put out of sight on arrival: shown when the host's lies on the floor", g_extra.size());
         g_role = role == CoopRole::host ? Role::host : Role::guest;
         g_conn = conn;
         g_active = true;
@@ -3484,6 +3596,10 @@ void Tick(void* local_entity, unsigned long long now) {
     } else {
         net::Ground g;
         if (session::TakeGround(&g)) g_snap = std::move(g), g_snap_new = true;
+        if (visit::Apart()) {  // this is not the host's world
+            g_snap = net::Ground{}, g_snap_new = false;
+            return;
+        }
     }
     if (!ready) return;
 
@@ -3505,6 +3621,11 @@ void Tick(void* local_entity, unsigned long long now) {
             g_porters[slot] = {slot, generation, std::move(name)};
         }
     }
+    if (g_role == Role::guest) TakeFlights(now);
+    if (g_role == Role::host ? !g_out.empty() || g_flight_carried != g_carried_now : !g_led.empty())
+        RunLocked(mgr, g_role == Role::host ? &HostFlights : &GuestFlights, now);
+    else g_flight_ms = 0;
+    if (g_off) return;
     ++g_lock_tries;
     const bool ran = RunLocked(mgr, g_role == Role::host ? &HostLocked : &GuestLocked, now);
     if (!ran) ++g_lock_busy;
@@ -3610,6 +3731,13 @@ bool LeaveCopies(void* player, unsigned long long now) {
     game::ReadMemory(Get().baggage_manager, &mgr, 8);
     if (!mgr || !player) return false;
     if (handinprobe::HandInBusy()) return false;
+    g_copied.clear();
+    for (const std::size_t offset : {kLiveCount, std::size_t{0x80}}) {
+        const auto n = Rd<std::int32_t>(mgr, offset);
+        void* const* list = Rd<void* const*>(mgr, offset + 8);
+        for (std::int32_t i = 0; list && i < n && i < 0x8000; ++i)
+            if (const auto id = Rd<std::uint64_t>(Rd<void*>(list, std::size_t(i) * 8), kId)) g_copied.insert(id);
+    }
     std::vector<const char*> recs;
     game::CarriedRecords(player, &recs);
     std::vector<std::uint64_t> ids;  // looked up again one by one: a piece in a stack may move when another goes
@@ -3656,6 +3784,16 @@ void NoteTerminalOpened(std::uint32_t terminal, std::vector<std::uint64_t> offer
 }
 
 bool PieceHidden(const void* b) { return !Rd<void*>(b, kSlot) && RecordHidden(b); }
+
+void* HostPieceOnBody(std::uint32_t key) {
+    if (g_role != Role::host) return nullptr;
+    for (const auto& [id, h] : g_held) {
+        if (!h.on_slot || static_cast<std::uint32_t>(id) != key) continue;
+        void* b = ById(g_mgr, id);
+        return b && Rd<void*>(b, kSlot) == h.on_slot ? b : nullptr;
+    }
+    return nullptr;
+}
 
 int HostPieceSlot(std::uint32_t key) {
     if (g_role != Role::host) return -1;

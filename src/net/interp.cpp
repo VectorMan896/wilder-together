@@ -87,6 +87,10 @@ bool PoseTimeline::Sample(double dt_ms, Pose* out, std::uint32_t* from_seq) {
         const double t = std::clamp((play_ - After(poses_[0].seq, a.seq)) / span, 0.0, 1.0);
         for (int k = 0; k < 3; ++k) out->pos[k] = a.pos[k] + (b.pos[k] - a.pos[k]) * t;
         BlendRot(a.rot, b.rot, static_cast<float>(t), out->rot);
+        if (a.flags & b.flags & Pose::kSeated) {
+            for (int k = 0; k < 3; ++k) out->seat.at[k] = a.seat.at[k] + (b.seat.at[k] - a.seat.at[k]) * static_cast<float>(t);
+            BlendRot(a.seat.rot, b.seat.rot, static_cast<float>(t), out->seat.rot);
+        }
     }
     return true;
 }

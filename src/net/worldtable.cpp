@@ -27,7 +27,7 @@ std::vector<std::vector<std::uint8_t>> EncodeTable(Table kind, std::uint32_t wor
 
 bool TableInbox::Add(std::span<const std::uint8_t> in, std::optional<WholeTable>* out) {
     out->reset();
-    if (in.size() < kTableHeader || in[0] != kMsgTable || in[1] < 1 || in[1] > 2) return false;
+    if (in.size() < kTableHeader || in[0] != kMsgTable || in[1] < 1 || in[1] > 4) return false;
     const std::size_t page = in[2], pages = in[3], n = in[4];
     if (!pages || page >= pages || n > kTableRows || (!n && pages > 1) || in.size() != kTableHeader + n * kTableRow) return false;
     std::uint32_t world = 0;
@@ -37,7 +37,11 @@ bool TableInbox::Add(std::span<const std::uint8_t> in, std::optional<WholeTable>
         const std::uint8_t* e = in.data() + kTableHeader + k * kTableRow;
         TableRow& r = rows[k];
         std::memcpy(&r.key, e, 8), std::memcpy(&r.value, e + 8, 4), r.level = e[12];
-        const bool ok = in[1] == 1 ? r.value > 0 && r.value <= (kInProgress | kDone) && !r.level : r.value >= 0 && r.level <= 5;
+        const Table kind = static_cast<Table>(in[1]);
+        const bool ok = kind == Table::orders   ? r.value > 0 && r.value <= (kInProgress | kDone) && !r.level
+                        : kind == Table::corpus ? !r.level && r.key <= 1u << 27
+                        : kind == Table::tracks ? r.value >= 0 && r.value <= 10000 && !r.level
+                                                : r.value >= 0 && r.level <= 5;
         if (!r.key || !ok) return false;
     }
     Round& r = rounds_[in[1] - 1];

@@ -25,6 +25,7 @@
 #include "net/posts.hpp"
 #include "net/events.hpp"
 #include "net/enemies.hpp"
+#include "net/flight.hpp"
 #include "net/floor.hpp"
 #include "net/orders.hpp"
 #include "net/scenesteps.hpp"
@@ -130,6 +131,9 @@ void TakeHostQpid(std::vector<net::QpidArea>* out);
 // The host's orders and facilities (net/worldtable.hpp). Host, game thread: one round for every guest, sent once. Guest: what came.
 void QueueTables(std::vector<std::vector<std::uint8_t>> msgs);
 void TakeTables(std::vector<std::vector<std::uint8_t>>* out);
+// The host's cargo on its way (net/flight.hpp). Host, game thread: to every guest, once. Guest: what came.
+void QueueFlight(std::vector<std::uint8_t> msg);
+void TakeFlights(std::vector<net::Flight>* out);
 // Order pieces picked up in the host's world (net/picks.hpp). Host, game thread: the list to send. Guest: the newest one;
 // false when none came since the last call.
 void SetHostPicks(std::vector<net::Pick> picks);

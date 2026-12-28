@@ -44,7 +44,6 @@ struct Config {
                                // false: no save is written while a session has been up (the old rule)
     bool welcome = true;         // each game: what is new in a build, once, in the game's dialog (notice.cpp)
     bool listen_together = false;  // each game: the song another player starts plays here too, and yours there (music.cpp)
-    bool visit_host = false;     // each game: joining, play in the host's world; your own is not changed (visit.cpp)
     std::uint8_t suit_colour = 0;  // each game: your suit's colour, 0 = by player number, else bodies::SuitColour + 1
     bool friendly_fire = false;  // host: players' shots hurt each other (the host decides hits; guests' value unused).
                                  // Set in the co-op window (F12) by the host; not built into combat yet (issue #7)

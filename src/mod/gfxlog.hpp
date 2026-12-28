@@ -14,6 +14,9 @@ namespace ds2coop::gfxlog {
 // also serve the menu in the game (ingame.cpp: swapchain creation, Present, resizes, the game window's messages);
 // `log` false (overlay_log=0) keeps them quiet.
 void Install(bool log);
+// Start-up thread, before game::Resolve and its 20 to 30 s: on Linux the game had made its swapchain by the end of them in five of six
+// starts, and the menu in the game never found its queue (logs of 2026-12-28). From here on its making is seen.
+void WatchSwapchains();
 void SampleBackground(unsigned long long now);
 
 }  // namespace ds2coop::gfxlog

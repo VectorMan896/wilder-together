@@ -24,6 +24,7 @@
 #include "mod/log.hpp"
 #include "mod/mute.hpp"
 #include "mod/posescale.hpp"
+#include "mod/resthands.hpp"
 #include "mod/ladder_preview.hpp"
 #include "mod/scan.hpp"
 
@@ -247,6 +248,7 @@ const Row kRows[] = {
     {{"online_sign_in", "48 89 74 24 10 57 48 83 EC 20 80 79 08 03 0F B6 F2 48 8B F9 0F 84"}, &g_addr.online_sign_in},
     {{"network_error_update", "40 53 41 54 48 81 EC A8 00 00 00 C5 F8 29 B4 24 80 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 70 48 8B 41 18 45 33 E4"}, &g_addr.network_error_update},
     {{"field_rope_refresh", "48 8B 81 30 04 00 00 4C 8B C1 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B 80 10 03 00 00 45 33 DB"}, &g_addr.field_rope_refresh},
+    {{"field_rope_start", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 48 8B F9 E8 ?? ?? ?? ?? 48 8B 1D ?? ?? ?? ?? B8 01 00 00 00 66 87 83 8A 00 00 00"}, &g_addr.field_rope_start},
     {{"field_rope_points", "48 89 5C 24 08 57 48 83 EC 20 48 8B DA 48 8B F9 E8 ?? ?? ?? ?? C5 F8 57 C0 C5 FA 2A 87 74 08 00 00"}, &g_addr.field_rope_points},
     {{"online_can_sign_in", "40 53 48 83 EC 20 48 8B 1D ?? ?? ?? ?? 80 7B 08 03 74 4B 48 8B 03 48 8B CB FF 50 70 84 C0 75 3E"}, &g_addr.online_can_sign_in},
     {{"construction_fill", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 0F B6 41 28 48 8B DA 88 02 48 8B F9"}, &g_addr.construction_fill},
@@ -707,6 +709,34 @@ const Row kRows[] = {
      &g_addr.sound_owner_flags},
     // The four wheel poses fed to the truck's model (docs/re/vehicles.md).
     {{"vehicle_wheel_poses", "48 8B C4 55 56 41 56 41 57 48 81 EC 38 01 00 00 33 ED 4D 8B F8 48 8B F2 4C 8B F1 39 69 78"}, &g_addr.vehicle_wheel_poses},
+    {{"mover_attach_step", "4C 8B DC 57 41 56 48 81 EC D8 01 00 00"}, &g_addr.mover_attach_step},
+    {{"vehicle_driving_update", "48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57 41 54 41 55 41 56 41 57 48 81 EC F0 00 00 00 C5 F8 29 70 C8 C5 F8 29 78 B8 C5 78 29 40 A8"},
+     &g_addr.vehicle_driving_update},
+    {{"vehicle_truck_sound", "4C 8B DC 55 49 8D AB B8 FE FF FF 48 81 EC 40 02 00 00"}, &g_addr.vehicle_truck_sound},
+    // Your place in a save, a body's matrix for the wheels, an order's steps, a suit's colours (docs/re/st2-0.4.0-compare.md).
+    {{"player_write_save", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D 6C 24 C9 48 81 EC C0 00 00 00 48 8B 05 ?? ?? ?? ??"},
+     &g_addr.player_write_save},
+    {{"mover_matrix", "48 89 5C 24 18 48 89 74 24 20 57 48 83 EC 40 48 8D B9 D0 00 00 00"}, &g_addr.mover_matrix},
+    {{"section_run", "40 53 55 56 57 41 55 41 56 48 83 EC 58"}, &g_addr.section_run},
+    {{"parts_set_variable", "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 48 8B D9 41 8B F9"}, &g_addr.parts_set_variable},
+    {{"parts_replace_textures", "4C 89 4C 24 20 53 56 57 41 55 48 83 EC 48"}, &g_addr.parts_replace_textures},
+    {{"parts_restore_textures", "40 53 55 41 57 48 83 EC 20 49 63 00"}, &g_addr.parts_restore_textures},
+    {{"find_object", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 3D ?? ?? ?? ?? 48 8B F2"}, &g_addr.find_object},
+    {{"look_to_block", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 0F B6 81 AD 6C 01 00"}, &g_addr.look_to_block},
+    {{"look_from_block", "40 53 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 38 0F B6 05 ?? ?? ?? ??"}, &g_addr.look_from_block},
+    {{"look_block_pattern", "40 53 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 38 0F B6 05 ?? ?? ?? ??", 20, scan::Read::rel32}, &g_addr.look_block_pattern},
+    {{"corpus_global", "48 8B 35 ?? ?? ?? ?? 83 B8 40 03 00 00 00 0F 84 C6 00 00 00 48", 3, scan::Read::rel32}, &g_addr.corpus_global},
+    {{"corpus_unlock", "40 55 56 41 56 48 83 EC 30 80 B9 92 1A 03 00 00"}, &g_addr.corpus_unlock},
+    {{"roads_global", "48 8B 0D ?? ?? ?? ?? 48 85 C9 74 09 48 8B 01 49 8B D4 FF 50 18", 3, scan::Read::rel32}, &g_addr.roads_global},
+    {{"rails_global", "48 8B 05 ?? ?? ?? ?? 48 C1 E2 06 48 8B 40 58 48 03 C2 48 83 78", 3, scan::Read::rel32}, &g_addr.rails_global},
+    {{"rail_add_condition", "89 54 24 10 4C 8B DC 49 89 4B 08 41 55"}, &g_addr.rail_add_condition},
+    // The list of prompts beside the crosshair (docs/re/truck-passenger.md).
+    {{"prompt_lines_build", "40 55 48 8D AC 24 B0 F9 FE FF B8 50 07 01 00"}, &g_addr.prompt_lines_build},
+    {{"prompt_line_text", "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 20 4D 63 C8"}, &g_addr.prompt_line_text},
+    {{"player_keys_step", "48 89 5C 24 10 55 48 8B EC 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 F8 C5 F8 10 4A 20"}, &g_addr.player_keys_step},
+    {{"vehicle_driving_reset", "81 A1 8C 00 00 00 00 80 FF FF 33 C0"}, &g_addr.vehicle_driving_reset},
+    {{"ride_on_side", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 70 48 8D 9A A8 02 00 00"}, &g_addr.ride_on_side},
+    {{"ride_off_side", "4C 8B DC 55 41 56 49 8D 6B A1 48 81 EC 88 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 1F"}, &g_addr.ride_off_side},
     {{"vehicle_lights", "4C 8B DC 53 48 81 EC A0 00 00 00 48 8B 41 40"}, &g_addr.vehicle_lights},
     {{"vehicle_manager_global", "4C 8B 15 ?? ?? ?? ?? 45 8B C6 48 8B 83 18 06 00 00 49 63 8A 50 79 00 00", 3, scan::Read::rel32}, &g_addr.vehicle_manager_global},
     // A voice line starts (docs/re/voice-lines.md), an animation's sound, a footstep, where a socket of an entity is.
@@ -715,6 +745,8 @@ const Row kRows[] = {
     {{"animation_sound", "48 83 EC 48 4C 8D 4A 14 C7 44 24 38 00 00 00 00"}, &g_addr.animation_sound},
     {{"footstep_event", "41 56 41 57 48 81 EC B8 02 00 00 48 8B 05 ?? ?? ?? ??"}, &g_addr.footstep_event},
     {{"locate_socket", "4C 8B DC 53 56 41 54 48 81 EC 20 01 00 00"}, &g_addr.locate_socket},
+    // A facial clip on a face (docs/re/skin-gaps.md, "Faces on worn characters"; 0x33B630 in 1.10.89.0).
+    {{"facial_play", "40 53 48 83 EC 50 48 8B 99 98 00 00 00 C5 F8 29 74 24 30"}, &g_addr.facial_play},
     {{"dollman_link_global", "48 8B 3D ?? ?? ?? ?? 48 85 DB C6 41 38 01 48 8D 73 20 48 0F 44 F5 48 39 B7 88 00 00 00", 3,
       scan::Read::rel32},
      &g_addr.dollman_link_global},
@@ -1669,6 +1701,7 @@ struct Follower {
     void* entity = nullptr;
     void* source = nullptr;  // whose pose it copies
     bool partners = false;   // worn by another player
+    void* strap = nullptr;   // PoseFollow::strap
     int joints = 0;  // 0 until its rest pose is read
     std::atomic<float> hips{1};  // HipScale
     std::atomic<float> body{1};  // WidthScale
@@ -1679,28 +1712,30 @@ struct Follower {
     std::atomic<std::uint64_t> fitted{0};  // poses of the player wearing it given its bones
     char rest[kPoseJoints * 0x30];
 };
-Follower g_followers[8];
+Follower g_followers[kPoseFollowers];
+std::atomic<void*> g_headless{nullptr};  // SetHeadless
 struct {
     std::atomic<void*> source{nullptr};
     std::atomic<double> metres{0};
 } g_sunk[8];
 alignas(16) char g_your_joints[kPoseJoints * 0x30];
-alignas(16) char g_follow_joints[8][3][kPoseJoints * 0x30];
-PoseSource g_follow_sources[8][3];
-std::atomic<bool> g_follow_ready[8];
+alignas(16) char g_follow_joints[kPoseFollowers][3][kPoseJoints * 0x30];
+PoseSource g_follow_sources[kPoseFollowers][3];
+std::atomic<bool> g_follow_ready[kPoseFollowers];
 std::atomic<float> g_pose_digest{0};
 std::atomic<int> g_pose_ready{-1};
-std::atomic<void*> g_pose_followers[8];
+std::atomic<void*> g_pose_followers[kPoseFollowers];
 std::atomic<std::uint64_t> g_pose_follow_calls{0};
-std::atomic<std::uint64_t> g_pose_follower_hits[8];
+std::atomic<std::uint64_t> g_pose_follower_hits[kPoseFollowers];
 std::atomic<bool> g_pose_off{false};
-std::atomic<void*> g_fit_models[8];  // the SkinnedModel of the player wearing follower i
+std::atomic<void*> g_fit_models[kPoseFollowers];  // the SkinnedModel of the player wearing follower i
+std::atomic<void*> g_strap_on[kPoseFollowers], g_strap_of[kPoseFollowers];  // follower i is a strap: the models of its wearer and of Sam's own
 // A worn character is updated after its wearer in each frame (UpdateAfter): it takes the pose and the place the wearer got in
 // that same frame. Before, both were the last frame's, so it ran behind by a step that changed with the frame time.
-std::atomic<bool> g_follow_live[8];
-alignas(16) char g_live_yours[8][kPoseJoints * 0x30];
-alignas(16) char g_live_joints[8][kPoseJoints * 0x30];
-PoseSource g_live_sources[8];
+std::atomic<bool> g_follow_live[kPoseFollowers];
+alignas(16) char g_live_yours[kPoseFollowers][kPoseJoints * 0x30];
+alignas(16) char g_live_joints[kPoseFollowers][kPoseJoints * 0x30];
+PoseSource g_live_sources[kPoseFollowers];
 bool TakeLivePose(int i);
 // Stutter check (log only): how far a worn follower is from its wearer (entity +0xE8, 3 doubles) when its pose is given,
 // [0] in our own forced updates, [1] in the game's own, [2] in the game's own for partners' characters. A gap in the game's updates means it draws the skin where the
@@ -1715,7 +1750,7 @@ using PoseToSlotFn = void(__fastcall*)(void* pose, void* slot);
 PoseToSlotFn g_pose_to_slot = nullptr;
 
 int PoseFollowerIndex(void* e) {
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < kPoseFollowers; ++i)
         if (e && g_pose_followers[i].load(std::memory_order_relaxed) == e) return i;
     return -1;
 }
@@ -1774,10 +1809,29 @@ const float* RestPose(const void* slot) {
     return rest && rest[12 + 6] > 0.5f && rest[12 + 6] < 1.5f ? rest : nullptr;
 }
 
+// A passenger's hands (resthands.hpp), before a worn character copies the pose. Job threads.
+std::atomic<char*> g_rest_model{nullptr};
+std::atomic<float> g_rest_weight{0};
+void RestTheHands(void* slot) {
+    char* model = g_rest_model.load(std::memory_order_acquire);
+    if (!model || (slot != model + 0xD0 && slot != model + 0x180)) return;
+    __try {
+        const char* skeleton = *reinterpret_cast<char* const*>(static_cast<char*>(slot) + 0x20);
+        char* begin = *reinterpret_cast<char**>(static_cast<char*>(slot) + 0x30);
+        char* end = *reinterpret_cast<char**>(static_cast<char*>(slot) + 0x38);
+        const auto* rest = reinterpret_cast<const resthands::Joint*>(RestPose(slot));
+        if (!begin || !rest || end - begin != resthands::kJoints * 0x30 || *reinterpret_cast<const std::uint32_t*>(skeleton + 0x80) != resthands::kHumanLayout) return;
+        resthands::Apply(reinterpret_cast<resthands::Joint*>(begin), rest, g_rest_weight.load(std::memory_order_relaxed));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rest_model.store(nullptr);
+    }
+}
+
 void __fastcall PoseToSlotDetour(void* pose, void* slot) {
     g_pose_to_slot(pose, slot);
     if (g_pose_off.load(std::memory_order_relaxed)) return;
-    for (int i = 0; i < 8; ++i) {
+    RestTheHands(slot);
+    for (int i = 0; i < kPoseFollowers; ++i) {
         char* model = static_cast<char*>(g_fit_models[i].load(std::memory_order_acquire));
         if (!model || (slot != model + 0xD0 && slot != model + 0x180)) continue;
         __try {
@@ -2078,6 +2132,19 @@ void __fastcall PreviewUpdateDetour(char* component) {
     g_preview_update(component);
 }
 
+// A vehicle's wheels ask the body they touch for its place, also in the moment it has left the physics world (docs/re/st2-0.4.0-compare.md,
+// 0x2481B0E): a partner's body removed beside a wheel. Any place will do then, the wheel looks for its ground right after.
+// After Stranded Together 2 v0.4.0 (GPL-3.0), players_bodies.cpp.
+using MoverMatrixFn = float*(__fastcall*)(char* mover, float* out);
+MoverMatrixFn g_mover_matrix = nullptr;
+float* __fastcall MoverMatrixDetour(char* mover, float* out) {
+    if (*reinterpret_cast<void**>(mover + 0xD8)) return g_mover_matrix(mover, out);
+    for (int i = 0; i < 16; ++i) out[i] = i % 5 ? 0.0f : 1.0f;
+    static std::atomic<int> s_logged{0};
+    if (s_logged.fetch_add(1) < 5) LOG("[game] a wheel asked a body that is gone for its place: answered (it crashed here)");
+    return out;
+}
+
 bool InstallResourceWatch() {
     // Each of these keeps the partner's body from changing the local player's state; without one, no body is made.
     return g_addr.entity_set_resource && g_addr.entity_build_components && g_addr.player_backpack_set &&
@@ -2093,6 +2160,7 @@ bool InstallResourceWatch() {
             hooks::Create("placement_preview_update", g_addr.placement_preview_update, &PreviewUpdateDetour, &g_preview_update) || true) &&
            (!g_addr.map_board_update ||  // optional: the crash guard
             hooks::Create("map_board_update", g_addr.map_board_update, &MapBoardDetour, &g_map_board) || true) &&
+           (!g_addr.mover_matrix || hooks::Create("mover_matrix", reinterpret_cast<MoverMatrixFn>(g_addr.mover_matrix), &MoverMatrixDetour, &g_mover_matrix) || true) &&
            (InstallSoundFix(), true) &&  // optional: without it the bodies' sounds stay the player's
            (InstallPoseFollow() || (LOG("[cast] pose follow not installed (address missing)"), true)) &&
            (!g_addr.pose_to_slot ||  // optional: without it the gear of who wears a character stays where Sam's bones are
@@ -2135,7 +2203,7 @@ const char* FinishedPose(void* model) {
 
 // A SkinnedModel's last finished local pose; local joints: std::vector at slot+0x30 / +0x38,
 // 0x30 bytes each (rotation, translation, scale). Returns the joints copied (0 if none).
-int ReadModelJoints(void* model, char* out) {
+int ReadModelJoints(void* model, char* out, int most = kPoseJoints) {
     const char* slot = FinishedPose(model);
     if (!slot) return 0;
     const char* begin = nullptr;
@@ -2144,7 +2212,7 @@ int ReadModelJoints(void* model, char* out) {
         end <= begin || (end - begin) % 0x30 != 0)
         return 0;
     const int n = static_cast<int>((end - begin) / 0x30);
-    return n <= kPoseJoints && ReadMemory(begin, out, std::size_t(n) * 0x30) ? n : 0;
+    return n <= most && ReadMemory(begin, out, std::size_t(n) * 0x30) ? n : 0;
 }
 
 int ReadEntityJoints(void* entity, char* out) {
@@ -2153,6 +2221,14 @@ int ReadEntityJoints(void* entity, char* out) {
         !IsClass(model, "SkinnedModel"))
         return 0;
     return ReadModelJoints(model, out);
+}
+
+void PointAt(PoseSource& src, char* jb, int joints) {
+    std::memset(src.raw, 0, sizeof(src.raw));
+    char* je = jb + std::size_t(joints) * 0x30;
+    std::memcpy(src.raw + 0x30, &jb, 8);
+    std::memcpy(src.raw + 0x38, &je, 8);
+    std::memcpy(src.raw + 0x40, &je, 8);  // capacity
 }
 
 // Follower f's pose from its player's joints: their rotations on its own bones, into jb, and src over it.
@@ -2170,18 +2246,32 @@ void ComposePose(const Follower& f, const char* from, float hips, char* jb, Pose
             std::memcpy(d + 0x10, (grip ? you : f.rest + k * 0x30) + 0x10, 0x20);  // its own translation and scale
         }
     }
+    if (f.entity && f.entity == g_headless.load(std::memory_order_acquire)) ShrinkHead(reinterpret_cast<float*>(jb), f.joints);
     // The character itself is placed lower (PlaceFollower), not posed so.
     if (const float down = f.lowered.load()) Lower(reinterpret_cast<float*>(jb), reinterpret_cast<const float*>(f.rest), -down);
-    std::memset(src.raw, 0, sizeof(src.raw));
-    char* je = jb + std::size_t(f.joints) * 0x30;
-    std::memcpy(src.raw + 0x30, &jb, 8);
-    std::memcpy(src.raw + 0x38, &je, 8);
-    std::memcpy(src.raw + 0x40, &je, 8);  // capacity
+    PointAt(src, jb, f.joints);
+}
+
+// A strap's: its wearer's 80 joints `from`, and the sling's from Sam's own strap, or at rest.
+void ComposeStrap(const Follower& f, void* sams, const char* from, char* jb, PoseSource& src) {
+    alignas(16) char own[kStrapJoints * 0x30];
+    const bool sling = ReadModelJoints(sams, own, kStrapJoints) == kStrapJoints;
+    StrapPose(reinterpret_cast<float*>(jb), reinterpret_cast<const float*>(from), sling ? reinterpret_cast<const float*>(own) : nullptr,
+              reinterpret_cast<const float*>(f.rest));
+    // Its wearer's pose is lowered while they go under the ground; it is placed lower itself.
+    if (const double down = FollowerSunk(f.source); down > 0)
+        Lower(reinterpret_cast<float*>(jb), reinterpret_cast<const float*>(f.rest), -static_cast<float>((std::min)(down, 2.0)));
+    PointAt(src, jb, f.joints);
 }
 
 // Job threads: follower i's own update, after its player's.
 bool TakeLivePose(int i) {
     const Follower& f = g_followers[i];
+    if (void* on = g_strap_on[i].load(std::memory_order_acquire)) {
+        if (f.joints != kStrapJoints || ReadModelJoints(on, g_live_yours[i]) != kPersonJoints) return false;
+        ComposeStrap(f, g_strap_of[i].load(std::memory_order_acquire), g_live_yours[i], g_live_joints[i], g_live_sources[i]);
+        return true;
+    }
     if (!f.joints || ReadModelJoints(g_fit_models[i].load(std::memory_order_acquire), g_live_yours[i]) != f.joints) return false;
     const float hips = HipScale(reinterpret_cast<const float*>(f.rest), reinterpret_cast<const float*>(g_live_yours[i]), f.joints);
     ComposePose(f, g_live_yours[i], hips, g_live_joints[i], g_live_sources[i]);
@@ -2199,14 +2289,19 @@ int CapturePoseSource(void* local_entity) {
     }
     g_pose_digest.store(digest);
     const int b = (g_pose_ready.load() + 1 + 3) % 3;  // the one after the published one (-1 -> 0)
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kPoseFollowers; ++i) {
         Follower& f = g_followers[i];
         alignas(16) static char theirs[kPoseJoints * 0x30];
         const char* from = g_your_joints;
         int have = n;
         if (f.source != local_entity) from = theirs, have = ReadEntityJoints(f.source, theirs);
-        if (!f.entity || !f.joints || f.joints != have) {
+        if (!f.entity || !f.joints || (f.strap ? f.joints != kStrapJoints || have != kPersonJoints : f.joints != have)) {
             g_follow_ready[i].store(false);
+            continue;
+        }
+        if (f.strap) {
+            ComposeStrap(f, g_strap_of[i].load(), from, g_follow_joints[i][b], g_follow_sources[i][b]);
+            g_follow_ready[i].store(true, std::memory_order_release);
             continue;
         }
         // 1 when the player's pose already has its bones (PoseToSlotDetour).
@@ -2219,12 +2314,19 @@ int CapturePoseSource(void* local_entity) {
     return n;
 }
 
+void SetRestHands(void* entity, float weight) {
+    void* model = nullptr;
+    if (entity && weight > 0 && (!ReadPointer(static_cast<char*>(entity) + 0xC8, &model) || !IsClass(model, "SkinnedModel"))) model = nullptr;
+    g_rest_weight.store(weight, std::memory_order_relaxed);
+    g_rest_model.store(static_cast<char*>(model), std::memory_order_release);
+}
+
 void LogHands() {
     static ULONGLONG s_next = 0;
     static int s_lines = 0;
     const ULONGLONG now = GetTickCount64();
     if (now < s_next || s_lines >= 60) return;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kPoseFollowers; ++i) {
         Follower& f = g_followers[i];
         const float d = f.hands[0].exchange(0), was = f.hands[1].load();
         if (d <= 0 || !f.entity || std::fabs(d - was) < 0.01f) continue;
@@ -2265,7 +2367,7 @@ void LogLegs(const char* what, void* model) {
 }
 
 void LogFollowerPose(int index, bool worn) {
-    if (index < 0 || index >= 8) return;
+    if (index < 0 || index >= kPoseFollowers) return;
     Follower& f = g_followers[index];
     if (!f.entity || !f.joints) return;
     alignas(16) char data[kPoseJoints * 0x30];
@@ -2537,12 +2639,13 @@ bool PlaceFollower(void* entity, void* source) {
 }
 
 void SetPoseFollowers(const PoseFollow* list, int n) {
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kPoseFollowers; ++i) {
         void* e = i < n ? list[i].entity : nullptr;
         Follower& f = g_followers[i];
         f.source = e ? list[i].source : nullptr;
         if (e != f.entity) {  // a new one: not followed until its rest pose is read
             g_fit_models[i].store(nullptr);
+            g_strap_on[i].store(nullptr);
             f.fitted.store(0);
             f.body.store(1.f);  // not the last character's: one of your size never gives a width of its own
             g_pose_followers[i].store(nullptr);
@@ -2577,12 +2680,17 @@ void SetPoseFollowers(const PoseFollow* list, int n) {
         if (e && f.joints && list[i].worn) ReadPointer(static_cast<char*>(f.source) + 0xC8, &model);
         g_fit_models[i].store(model, std::memory_order_release);
         f.partners = f.source != LocalPlayerEntity();
-        g_follow_live[i].store(model != nullptr, std::memory_order_release);
+        f.strap = e ? list[i].strap : nullptr;
+        void *on = nullptr, *sams = nullptr;
+        if (f.strap && f.joints) ReadPointer(static_cast<char*>(f.source) + 0xC8, &on), ReadPointer(static_cast<char*>(f.strap) + 0xC8, &sams);
+        g_strap_of[i].store(sams);
+        g_strap_on[i].store(on, std::memory_order_release);
+        g_follow_live[i].store(model || on, std::memory_order_release);
     }
 }
 
 std::uint64_t PoseFollowHits(int index) {
-    return index >= 0 && index < 8 ? g_pose_follower_hits[index].load() : 0;
+    return index >= 0 && index < kPoseFollowers ? g_pose_follower_hits[index].load() : 0;
 }
 
 using ModelUpdateFn = void(__fastcall*)(void* model, void* msg);
@@ -3248,15 +3356,17 @@ bool EntityHiddenOverride(const void* entity) {
 // The player's first-person camera (0xE36B90 in 1.10.89) sets bit 11 of two masks of ModelControl: +0x2138, "the whole model is only a
 // shadow", in a scope, and +0x630, "this part is hidden" (part 17, the head), once the view has reached the eyes, as with X. Both
 // are cleared as it leaves. The second offset of each is the mask as last put on the meshes.
-bool FirstPersonView(const void* player) {
+EyeView FirstPersonView(const void* player) {
     void* control = nullptr;
-    if (!player || !ReadPointer(static_cast<const char*>(player) + 0x5720, &control) || !control) return false;
+    if (!player || !ReadPointer(static_cast<const char*>(player) + 0x5720, &control) || !control) return EyeView::none;
     for (const int at : {0x2138, 0x2140, 0x630, 0xAC8}) {
         std::uint64_t mask = 0;
-        if (ReadMemory(static_cast<const char*>(control) + at, &mask, sizeof(mask)) && (mask & 0x800)) return true;
+        if (ReadMemory(static_cast<const char*>(control) + at, &mask, sizeof(mask)) && (mask & 0x800)) return at >= 0x2138 ? EyeView::all : EyeView::head;
     }
-    return false;
+    return EyeView::none;
 }
+
+void SetHeadless(void* entity) { g_headless.store(entity, std::memory_order_release); }
 
 bool SetEntityCollision(void* entity, bool on) {
     void** vtable = nullptr;

@@ -23,6 +23,7 @@ bool Title();        // the title screen is up
 // A copy of the running world. The game may refuse; its own last save stays what it was.
 bool GoodMoment();   // no fight, fall, water, vehicle... (the game's own reasons not to save)
 bool StartCopy();
+bool Copying();  // any thread: a copy for a guest is being written
 int PollCopy(Save* out);  // every frame after StartCopy: 0 not yet, 1 done, -1 failed
 
 // While kept in memory, no save of the game goes to a file: it is told that it saved.
