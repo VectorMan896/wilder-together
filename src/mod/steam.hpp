@@ -1,3 +1,4 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
 #pragma once
 // Joining over Steam: the link's datagrams through ISteamNetworkingMessages, by the game's own steam_api64.dll. No port to open and no
 // VPN; every player needs the game running through Steam, signed in. The host switches it on in the co-op menu and gives friends a code

@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the answer for a wheel whose body is gone (players_bodies.cpp), the throw addresses, where the rest pose is kept. Details: THIRD-PARTY-NOTICES.txt.
 #include "mod/game.hpp"
 #include "mod/nativecast.hpp"
 

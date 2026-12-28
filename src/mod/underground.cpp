@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: putting a small piece of machine code in place as a hook (HookLookup in map.cpp). Details: THIRD-PARTY-NOTICES.txt.
 #include "mod/underground.hpp"
 
 #include <windows.h>

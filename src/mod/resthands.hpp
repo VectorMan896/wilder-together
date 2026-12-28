@@ -1,3 +1,4 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
 #pragma once
 // The hands of a passenger, from the wheel onto the thighs: plain arithmetic on a person's 80 joints. No game code here.
 // Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0: adapted from Stranded Together 2 v0.4.0, native/mod/features/players_pose.cpp

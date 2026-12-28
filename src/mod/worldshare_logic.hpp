@@ -1,3 +1,4 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
 #pragma once
 // What a guest's game does about a worn section of a road or a monorail while in a copy of the host's world: plain logic the tests can check.
 // Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0: after Stranded Together 2 v0.4.0, native/mod/features/world_rules.hpp (GuestTrack),

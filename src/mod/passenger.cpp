@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: a passenger is saved on foot beside the truck (world_vehicles.cpp, ride_rules.hpp). Details: THIRD-PARTY-NOTICES.txt.
 #include "mod/passenger.hpp"
 
 #include <windows.h>

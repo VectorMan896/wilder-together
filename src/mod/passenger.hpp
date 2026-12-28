@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the place beside the truck (OnFoot in ride_rules.hpp). Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 // A second player on the truck (docs/re/truck-passenger.md): the seat beside the driver, and a truck that somebody else drives. In
 // the dev edition, alone: the seat can be moved by hand, and a copy of your truck drives your last ride again (vehicleprobe.cpp).

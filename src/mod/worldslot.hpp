@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the game functions for a save kept in memory and their order (native/mod/transfer.cpp). Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 // The world this game is in, as a save (docs/re/join-leave.md). Every load of a save goes through the game's RequestLoad:
 // a save file is another world, so it gets a new number (session::NewWorld). The save kept in memory (slot -2, after a

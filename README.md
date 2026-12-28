@@ -192,3 +192,7 @@ Copyright (C) 2026 VectorMan896 and contributors.
 Wilder Together is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3
 ([LICENSE](LICENSE)). It comes with no warranty. The libraries it uses have their own licenses:
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+
+Which parts, and what was changed: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

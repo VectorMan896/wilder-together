@@ -1,3 +1,4 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
 // Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0: after Stranded Together 2 v0.4.0, native/mod/features/players_suit.cpp (PutBack) and
 // docs/re/suit.md, see THIRD-PARTY-NOTICES.txt. Changed for this mod: all of your look from before the load, not only what was chosen in the page.
 #include "mod/ownlook.hpp"

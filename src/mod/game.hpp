@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: the throw addresses. Details: THIRD-PARTY-NOTICES.txt.
 #pragma once
 // Everything the mod uses inside the game exe, found by pattern at start-up (scan.hpp). A feature whose addresses
 // are missing stays off: a game update then turns features off instead of crashing the game.

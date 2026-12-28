@@ -1,3 +1,5 @@
+// Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
+// Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: checks of the map icon rules (tests/map_tests.cpp). Details: THIRD-PARTY-NOTICES.txt.
 // Unit tests: crypto, join codes, the pose message, the link over loopback, settings and the pattern scanner. No game needed.
 #include <MinHook.h>
 #include <windows.h>

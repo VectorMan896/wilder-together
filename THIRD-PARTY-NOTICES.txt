@@ -160,6 +160,8 @@ native/mod/features/map.cpp and map_rules.hpp (icons without a marker behind the
 game's marker lookup, routes in free line slots, which are shown when there are too many), and the functions used from its research notes.
 Changed for this mod: its own session, message, address search and log; players and markers on your own continent only; no markers that
 came with a copied world; a marker that is on your map in any set is not shown twice.
+Also from there: checks of the icon rules in tests/test_main.cpp (from tests/map_tests.cpp), and how a small piece of machine code is put in
+place as a hook (src/mod/underground.cpp, from HookLookup in map.cpp).
 
 Used for the others' grenades and rockets since 2026-12-27 (read at v0.3.0): src/mod/throws.cpp and src/net/throws.hpp follow
 native/mod/features/throws.cpp, throw_rules.hpp and docs/re/throws.md: the game functions and their addresses, the throwable's parameter
@@ -168,8 +170,8 @@ which projectiles and weapons are shared. Changed for this mod: its own byte pat
 player's own throws (no enemies' throws, no steering of rockets in flight); damage dropped only for a copy and its clouds.
 
 Used for passengers since 2026-12-28 (read at v0.4.0): src/mod/resthands.hpp is adapted from RestHands in native/mod/features/players_pose.cpp,
-and OnFoot in src/mod/passenger.hpp from native/mod/features/ride_rules.hpp. Changed for this mod: the hands are moved in the pose as it is
-copied into the model, with our own times; the place is corrected while the save is written, also in the copy made for a guest.
+and OnFoot in src/mod/passenger.hpp from native/mod/features/ride_rules.hpp; saving a passenger on foot (src/mod/passenger.cpp) is after
+world_vehicles.cpp. Changed for this mod: the hands are moved in the pose as it is copied into the model, with our own times; the place is corrected while the save is written, also in the copy made for a guest.
 
 Used for Tomorrow's suit since 2026-12-28 (read at v0.4.0): src/mod/tomorrowsuit.hpp and .cpp are adapted from players_suit.cpp and
 players_suit_rules.hpp in native/mod/features (the shader's ids, her suit's parts, the ids of the patterns, which of her colours stands for a
