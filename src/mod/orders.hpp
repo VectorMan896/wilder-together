@@ -29,6 +29,23 @@ bool OrderCargoOn();
 // The orders shared with split cargo this game run (order_cargo=1): on the host, each standard order it starts while
 // others are connected; on a guest, each of the host's it started with its own cargo. Any thread.
 bool IsShared(std::uint64_t handle);
+// The one story order with split cargo: the second one (orderlog::kSecondOrder). Its terminal page opens in every player's game, one after
+// the other: the parcel is the host's, a guest finds the extra gear only (the owner, 2026-12-29; sharedcargo.cpp). Shared here from now on.
+constexpr bool LinkedDelivery(std::uint64_t handle) {
+    // Confirmed terminal deliveries. Recovery and scripted orders can place their cargo in the world.
+    return handle == 0x0000010100000014ull || handle == 0x000001010000001Eull;
+}
+// Its cargo lies at two fixed places in a camp, the same in every game: everyone sees it there, nobody's is reserved.
+constexpr bool PlacedOrder(std::uint64_t handle) { return handle == 0x0000010100000028ull; }
+constexpr bool OwnCopies(std::uint64_t handle) { return LinkedDelivery(handle) || PlacedOrder(handle); }
+constexpr bool Restorable(std::uint64_t handle,unsigned state) {
+    return state==0x14 && !(handle&0x10000000ull) &&
+           (OwnCopies(handle) || ((handle>>32)&63)==3);
+}
+void ResetShared();
+void RestoreShared(std::uint64_t handle,bool guest);
+bool Replica(std::uint64_t handle);
+void ShareFirstCargo(std::uint64_t handle);
 std::vector<std::uint64_t> SharedHandles();
 
 }  // namespace ds2coop::orders

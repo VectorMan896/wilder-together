@@ -19,6 +19,7 @@
 #include "mod/saves.hpp"
 #include "mod/ownlook.hpp"
 #include "mod/session.hpp"
+#include "mod/truckowner.hpp"
 #include "mod/visit_rules.hpp"
 #include "mod/worldslot.hpp"
 #include "net/worldcopy.hpp"
@@ -61,7 +62,8 @@ struct Host {                         // giving this world to guests
     unsigned waiting = 0;             // a bit per player
     unsigned long long since = 0, made = 0, sent[session::kMaxPlayers] = {};
     bool copying = false;
-    std::uint32_t copy_of = 0, world = 0;
+    std::uint32_t copy_of = 0, world = 0, reloads = 0;
+    std::array<std::uint64_t, 4> next_vehicles{};  // when the copy was made
     std::shared_ptr<Work> packing;
     std::shared_ptr<const std::vector<std::uint8_t>> packed;  // of `world`, made at `made`
 } g_host;
@@ -123,6 +125,7 @@ void SendCopy(unsigned long long now) {
     for (int p = 1; p < session::kMaxPlayers; ++p)
         if (g_host.waiting >> p & 1) {
             session::SendWorld(p, g_host.packed), g_host.sent[p] = now;
+            truckowner::Copied(p, g_host.next_vehicles);
             feed::Post("%s is joining your world", session::DisplayName(p).c_str());
         }
     g_host.waiting = 0;
@@ -135,9 +138,11 @@ void HostTick(unsigned long long now, bool ready, bool cutscene) {
         for (int p = 1; p < session::kMaxPlayers; ++p)
             if ((asks >> p & 1) && now - g_host.sent[p] > 5000) {  // an ask from before the copy came may still arrive
                 if (!g_host.waiting) g_host.since = now;
-                if (!(g_host.waiting >> p & 1)) LOG("[visit] guest %d asks for this world", p);
+                if (!(g_host.waiting >> p & 1)) LOG("[visit] guest %d asks for this world", p), floor::GuestLoadsWorld(p);
                 g_host.waiting |= 1u << p;
             }
+    // The host went back to its last save: a copy of the world before that is no copy of this one.
+    if (const auto n = worldslot::Reloads(); n != std::exchange(g_host.reloads, n)) g_host.packing.reset(), g_host.packed.reset();
     if (g_host.copying) {
         auto work = std::make_shared<Work>();
         const int r = worldslot::PollCopy(&work->save);
@@ -165,6 +170,7 @@ void HostTick(unsigned long long now, bool ready, bool cutscene) {
     if (!worldslot::Works() || !ready || cutscene || worldslot::Busy() || Visiting() || g_test_copying) return;
     if (now - g_host.since < kWaitMs && !worldslot::GoodMoment()) return;
     g_host.copy_of = session::World();
+    if (!game::NextVehicleNumbers(&g_host.next_vehicles)) g_host.next_vehicles = {};
     g_host.copying = worldslot::StartCopy();
     if (!g_host.copying) g_host.since = now + 1000 - kWaitMs;
 }
@@ -292,6 +298,8 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
         case Action::none: break;
         case Action::ask:
             worldslot::ClearLoads();
+            floor::Reset();
+            if (!g_testing) session::SetVisited(kNowhere);
             session::AskWorld(true);
             feed::Post(held ? "The host's world is another one now: it comes again" : "The host's world is on its way");
             break;
@@ -321,11 +329,16 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
             worldslot::KeepInMemory(false);
             floor::OwnReceipts(true);
             session::SetVisited(0);
+            if (g_visit.left) {
+                session::AskWorld(false);
+                feed::Post("Could not load the host's world. Disconnect and rejoin to retry.");
+                LOG("[visit] released the save hold after the last attempt");
+            }
             g_visiting = false, g_testing = false;
             break;
         case Action::give_up:
             session::AskWorld(false);
-            feed::Post("The host's world could not be loaded: you play in your own");
+            feed::Post("Could not load the host's world. Disconnect and rejoin to retry.");
             break;
     }
     if (g_visit.state == State::leaving && before != State::leaving) {
@@ -338,7 +351,8 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
     g_here = g_visit.state == State::here && !g_testing && !g_unload && session::PlayerConnected(0) && session::HostWorld() == g_visit.loaded;
     worldslot::RefuseMemory(g_visit.state == State::here && !g_testing && session::PlayerConnected(0));
     // Before the first load too: what the host shares must not go into the player's own world while the copy is on its way.
-    const bool coming = g_visit.state == State::off && s.want && s.linked && !g_visit.left;
+    // A failed visit must not apply the host's parcels to the guest's own save.
+    const bool coming = g_visit.state == State::off && s.want && s.linked;
     g_apart = !g_testing && (coming || (g_visit.state != State::off && g_visit.state != State::here) ||
                              (g_visit.state == State::here && session::PlayerConnected(0) && !g_here));
     if (!g_visit.held) session::SetVisited(g_apart ? kNowhere : 0);

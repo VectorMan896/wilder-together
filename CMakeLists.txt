@@ -15,7 +15,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # static CRT: no VC++ redistributable needed
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-add_compile_options(/W4 /permissive- /utf-8)
+add_compile_options(/W4 /permissive- /utf-8 /MP)  # /MP: a file on every processor thread; --parallel only spreads whole targets
 
 configure_file(src/version.hpp.in ${CMAKE_BINARY_DIR}/generated/version.hpp @ONLY)
 # The build id both games show each other at connect (HELLO / WELCOME): the commit and a hash of the sources, made
@@ -135,7 +135,9 @@ add_library(ds2coop_mod SHARED
   src/mod/floor.cpp
   src/mod/pickups.cpp
   src/mod/enemies.cpp
+  src/mod/animals.cpp
   src/mod/feed.cpp
+  src/mod/selfcheck.cpp
   src/mod/crashlog.cpp
   src/mod/gfxlog.cpp
   src/mod/labelprobe.cpp
@@ -155,6 +157,8 @@ add_library(ds2coop_mod SHARED
   src/mod/qpid.cpp
   src/mod/constructprobe.cpp
   src/mod/stationprobe.cpp
+  src/mod/stationstock.cpp
+  src/mod/truckowner.cpp
   src/mod/fxprobe.cpp
   src/mod/notice.cpp
   src/mod/offline.cpp
@@ -162,6 +166,10 @@ add_library(ds2coop_mod SHARED
   src/mod/truckseats.cpp
   src/mod/featureprobe.cpp
   src/mod/party.cpp
+  src/mod/separate.cpp
+  src/mod/travel.cpp
+  src/mod/places.cpp
+  src/mod/rescue.cpp
   src/mod/passenger.cpp
   src/mod/tomorrowsuit.cpp
   src/mod/prompts.cpp
@@ -171,6 +179,9 @@ add_library(ds2coop_mod SHARED
   src/mod/powers.cpp
   src/mod/abilities.cpp
   src/mod/powerfx.cpp
+  src/mod/hazards.cpp
+  src/mod/nativehaz.cpp
+  src/mod/slidemotion.cpp
   src/mod/powervisual.cpp
   src/mod/perks.cpp
   src/mod/characters.cpp
@@ -184,6 +195,16 @@ add_library(ds2coop_mod SHARED
   src/mod/scanglow.cpp
   src/mod/shots.cpp
   src/mod/throws.cpp
+  src/mod/decoys.cpp
+  src/mod/creatures.cpp
+  src/mod/swarmtargets.cpp
+  src/mod/hookline.cpp
+  src/mod/petcat.cpp
+  src/mod/truckguns.cpp
+  src/mod/footprints.cpp
+  src/mod/partnerhits.cpp
+  src/mod/watchers.cpp
+  src/mod/specials.cpp
   src/mod/posts.cpp
   src/mod/worldlog.cpp
   src/mod/markers.cpp

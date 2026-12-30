@@ -118,12 +118,13 @@ std::atomic<int> g_refused_nodes{0};
 
 std::atomic<unsigned long> g_partner_handin{0};
 std::atomic<unsigned long> g_shared_handin{0};
+std::atomic<void*> g_handin_vehicle{nullptr};  // with g_partner_handin: that vehicle's node too
 
 bool __fastcall QualifiesDetour(void* mgr, void* node, std::uint32_t flags) {
     if (g_partner_handin.load(std::memory_order_relaxed) == GetCurrentThreadId()) {  // only the bodies' nodes
         const bool body = node && mgr && (Field<std::uint32_t>(node, 0x20) & kPartnerIdBit) &&
                           node != Field<void*>(mgr, 0x24288) && node != Field<void*>(mgr, 0x24290);
-        return body && g_qualifies(mgr, node, flags);
+        return (body || (node && node == g_handin_vehicle.load(std::memory_order_relaxed))) && g_qualifies(mgr, node, flags);
     }
     if (node && mgr && (Field<std::uint32_t>(node, 0x20) & kPartnerIdBit) && node != Field<void*>(mgr, 0x24288) &&
         node != Field<void*>(mgr, 0x24290) && g_shared_handin.load(std::memory_order_relaxed) != GetCurrentThreadId()) {
@@ -206,13 +207,14 @@ void __fastcall LabelPassWithout(void* mgr, float dt) {
 using OrderMarkerFn = void(__fastcall*)(void*, const void*, const void*, const void*, std::int32_t, std::uint8_t);
 OrderMarkerFn g_order_marker = nullptr;
 SRWLOCK g_unmarked_lock = SRWLOCK_INIT;
-std::vector<std::uint64_t> g_unmarked;  // under g_unmarked_lock
+std::vector<std::uint64_t> g_unmarked, g_unmarked_shared;  // under g_unmarked_lock
 std::atomic<std::uint64_t> g_unmarked_last{0};
 
 void __fastcall OrderMarkerDetour(void* controller, const void* pos, const void* order, const void* b, std::int32_t index, std::uint8_t kind) {
     const auto id = Field<std::uint64_t>(b, 0x18);
     AcquireSRWLockShared(&g_unmarked_lock);
-    const bool skip = std::find(g_unmarked.begin(), g_unmarked.end(), id) != g_unmarked.end();
+    const bool skip = std::find(g_unmarked.begin(), g_unmarked.end(), id) != g_unmarked.end() ||
+                      std::find(g_unmarked_shared.begin(), g_unmarked_shared.end(), id) != g_unmarked_shared.end();
     ReleaseSRWLockShared(&g_unmarked_lock);
     if (!skip) return g_order_marker(controller, pos, order, b, index, kind);
     if (g_unmarked_last.exchange(id) != id)
@@ -419,7 +421,7 @@ bool CallDelete(void* fn, void* manager, void* baggage) {
 
 }  // namespace
 
-void SetPartnerHandIn(unsigned long thread) { g_partner_handin.store(thread); }
+void SetPartnerHandIn(unsigned long thread, void* vehicle) { g_handin_vehicle.store(vehicle), g_partner_handin.store(thread); }
 void SetSharedHandIn(unsigned long thread) { g_shared_handin.store(thread); }
 
 void LogWheelPages(const char* event) {
@@ -593,9 +595,9 @@ void SetUnlabelled(std::vector<const void*> records) {
     ReleaseSRWLockExclusive(&g_unlabelled_lock);
 }
 
-void SetUnmarked(std::vector<std::uint64_t> ids) {
+void SetUnmarked(std::vector<std::uint64_t> ids, bool shared) {
     AcquireSRWLockExclusive(&g_unmarked_lock);
-    g_unmarked.swap(ids);
+    (shared ? g_unmarked_shared : g_unmarked).swap(ids);
     ReleaseSRWLockExclusive(&g_unmarked_lock);
 }
 

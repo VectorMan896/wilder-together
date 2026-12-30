@@ -13,6 +13,12 @@ bool ReadBackpack(void* player, net::Backpack* out);
 // option the game does not have loaded are left empty. Inside a PartnerScope, with the player slots saved and
 // restored, under the backpack entity's lock.
 void ApplyBackpack(void* body, const net::Backpack& look, unsigned long long now);
+// Public #53 (docs/re/backpack-drop.md): the carrier node of a backpack its player took off, or null while it is on
+// them. The game takes that node out of the player's tree, so its cargo is no longer among what they carry.
+const void* DetachedBackpackNode(void* player);
+// Game thread, every frame: stands the body's own backpack where its player put theirs down (`down`), or hangs it on
+// the body's back again. It stays the body's child: hidden and removed with it. Inside a PartnerScope, under its lock.
+void PlaceBackpack(void* body, const net::BackpackPlace& at, bool down, unsigned long long now);
 // A new body: forget what was applied to the last one.
 void ForgetBackpack();
 // The battery chargers' and balancers' glow on the body's backpack: DSBackpackComponent +0x57D0 colour (r, g, b, b) and

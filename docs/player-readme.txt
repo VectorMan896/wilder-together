@@ -1,5 +1,10 @@
 Wilder Together: co-op for DEATH STRANDING 2 (PC)
 
+THIS IS A TEST BUILD. Many features are new and were tested by a few people only, mostly with two games on one PC; some
+not at all. Cargo may vanish or double, a mission may fail or get stuck, scenes may not play for everyone, and the game
+may crash. YOUR SAVE CAN BE DAMAGED: use a spare save, and keep a copy of your own. Story co-op is tested up to the
+fourth order only. If something breaks, send us the logs of both players, what you were doing, and who was the host.
+
 Everybody needs the same game version and the same build of this mod.
 Turn off DLSS Frame Generation (upscaling is fine).
 

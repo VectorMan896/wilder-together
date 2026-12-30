@@ -16,6 +16,7 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/mute.hpp"
+#include "mod/selfcheck.hpp"
 
 namespace ds2coop::game {
 
@@ -732,6 +733,77 @@ void TagWatch::Tick(const char* who, void* entity, unsigned long long now) {
         last_[k] = on;
     }
     first_ = false;
+}
+
+void MeleeWatch::Report(const char* who, unsigned long long now) {
+    static int s_logs = 0;
+    static std::uint32_t s_you = 0;  // the kinds you played with a tag in this run
+    const bool you = std::strcmp(who, "you") == 0;
+    const std::uint32_t kind = 1u << (kind_ >= 0 && kind_ < 31 ? static_cast<int>(kind_) : 31);
+    if (you && seen_) s_you |= kind;
+    // A miss counts only when the kind is known to raise a tag and nothing cut the move short.
+    if (!you && (seen_ || (now - since_ >= kWatchMs && (melee::HasTag(kind_) || (s_you & kind)))))
+        selfcheck::Auto("melee-shown", seen_ != 0, "%s: %s", who, melee::KindName(kind_));
+    if (s_logs++ < 300) {
+        char tags[256] = "";
+        int len = 0;
+        for (std::size_t k = 0; k < std::size(melee::kTags) && len < 200; ++k)
+            if (seen_ >> k & 1) len += std::snprintf(tags + len, sizeof(tags) - len, " %s", melee::kTags[k].name);
+        if (seen_)
+            LOG("[melee] %s: %s %.0f PLAYED, the first tag after %llu ms:%s", who, melee::KindName(kind_), variant_,
+                first_ms_ - since_, tags);
+        else
+            LOG("[melee] %s: %s %.0f NOT PLAYED: no melee tag in %llu ms", who, melee::KindName(kind_), variant_, now - since_);
+    }
+    since_ = 0;
+}
+
+bool WindWatch::Tick(const char* who, void* entity, const AnimVars& vars, unsigned long long now) {
+    if (!entity || g_tags_off || !Get().anim_tag_active || vars.values.size() <= wind::kPower) return false;
+    static bool s_you = false;  // you leaned with the tag on in this run: the tag does tell
+    static int s_logs = 0;
+    const float power = vars.values[wind::kPower][0];
+    const bool leans = wind::Leans(vars.values[wind::kUpperType][0], power);
+    const int tag = leans ? CallTag(Get().anim_tag_active, entity, wind::kUpperOnTag) : 0;
+    if (tag < 0) {
+        LOG("[wind] %s: fault in the tag query: tag watches off", who);
+        g_tags_off = true;
+        return false;
+    }
+    if (gust_.Step(leans, tag > 0, now) != wind::Gust::Say::verdict) return false;
+    const bool you = std::strcmp(who, "you") == 0, seen = gust_.Seen();
+    if (you && seen) s_you = true;
+    if (s_logs++ < 100)
+        LOG("[wind] %s: strong wind, power %.2f, lean %.2f at %.0f degrees: the pose %s", who, power, vars.values[wind::kUpperRate][0],
+            vars.values[wind::kUpperHeading][0], seen ? "PLAYS" : "does NOT PLAY (no upper body tag)");
+    if (you) return false;
+    if (seen || s_you) selfcheck::Auto("wind-shown", seen, "%s leans, power %.2f", who, power);
+    return seen;
+}
+
+void MeleeWatch::Tick(const char* who, void* entity, const AnimVars& vars, bool pulsed, unsigned long long now) {
+    if (!entity || g_tags_off || !Get().anim_tag_active || vars.values.size() <= melee::kVariant) return;
+    const auto on = [&](std::size_t i) { return *reinterpret_cast<const std::uint8_t*>(vars.values[i].data()) != 0; };
+    bool start = starts_.Step(on(melee::kIsTackle), pulsed || on(melee::kRewind));
+    if (start && since_ && !seen_ && now - since_ < 150) start = false;  // the held value came first, its pulse now: one move
+    if (since_ && (start || now - since_ >= kWatchMs)) Report(who, now);
+    if (start) {  // the tags of the last move can still be on in this frame: asked from the next one
+        since_ = now, seen_ = 0;
+        kind_ = vars.values[melee::kKind][0], variant_ = vars.values[melee::kVariant][0];
+        return;
+    }
+    if (!since_) return;
+    for (std::size_t k = 0; k < std::size(melee::kTags); ++k) {
+        const int r = CallTag(Get().anim_tag_active, entity, melee::kTags[k].slot);
+        if (r < 0) {
+            LOG("[melee] %s: fault in the tag query: tag watches off", who);
+            g_tags_off = true;
+            return;
+        }
+        if (!r) continue;
+        if (!seen_) first_ms_ = now;
+        seen_ |= 1u << k;
+    }
 }
 
 }  // namespace ds2coop::game

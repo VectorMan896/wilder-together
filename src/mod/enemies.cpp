@@ -18,19 +18,25 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <limits>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "mod/castload.hpp"
+#include "mod/decoys.hpp"
 #include "mod/edition.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/mech_rules.hpp"
 #include "mod/mirror.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
+#include "mod/specials.hpp"
 #include "mod/weapons.hpp"
 #include "net/boss.hpp"
 #include "net/enemies.hpp"
@@ -390,7 +396,12 @@ std::string ApplyOutcome(int player, const net::EnemyDefeat& d, void* ent, void*
     if (type < 1 || type > 3) return "not applied: unknown defeat type";
     if (!PendingAlive(d.since_ms, GetTickCount64())) return "expired before submission";
     alignas(32) std::uint8_t info[kInfoCopy]{};
-    if (g_have_tmpl) std::memcpy(info, g_tmpl, kInfoCopy);
+    // Asleep or tied up: an empty hit. The kept record is of a knock-out, and its damage empties the faint gauge too; the game takes the first
+    // empty one (life, faint, sleep, restrain: 0x1A458B0), so the MULE would lie unconscious here (docs/re/special-weapons.md).
+    bool empty = false;
+    if constexpr (kDevTools) empty = type != 1 && DefaultHit(info);
+    if (empty) LOG("[enemy] sync: event %u is given as an empty hit", d.event);
+    else if (g_have_tmpl) std::memcpy(info, g_tmpl, kInfoCopy);
     else {
         if (!DefaultHit(info)) return "not applied: local damage record initialization failed";
         LOG("[enemy] sync: initialized local record for event %u before first local knockout", d.event);
@@ -400,12 +411,15 @@ std::string ApplyOutcome(int player, const net::EnemyDefeat& d, void* ent, void*
     // template was then a knock-out by a shot from 49 m: the copied record still pointed at objects of that hit (the
     // bullet, the weapon) long gone. Every heap address in the copy is cleared (8-byte fields holding a value in the
     // user heap range, not inside DS2.exe), as the attacker already is: the game null-checks these.
-    const int cleared = g_have_tmpl ? ClearHeapAddresses(std::span<std::uint8_t>(info, kInfoCopy), ImageBase(), 0x8000000) : 0;
+    const int cleared = g_have_tmpl && !empty ? ClearHeapAddresses(std::span<std::uint8_t>(info, kInfoCopy), ImageBase(), 0x8000000) : 0;
     static int s_clear_logs = 0;
     if (s_clear_logs++ < 5) LOG("[enemy] outcomes: %d heap address(es) cleared in the copied damage record", cleared);
     info[kInfoDefeated] = 1;
-    const std::uint64_t none = 0;
-    std::memcpy(info + kInfoAttacker, &none, sizeof(none));
+    // From nobody. 0 is this game's player (the top byte is what the game looks at: 0x18AFBE7): until 2026-12-28 a partner's
+    // knock-out counted as yours, and could cost you 10 likes. +0xFB: no entry in your own record of deeds.
+    const std::uint64_t nobody = ~0ull;
+    std::memcpy(info + kInfoAttacker, &nobody, sizeof(nobody));
+    info[0xFB] = 1;
     if (!WriteGauge(dmg, type, 0.0f)) return "not applied: that gauge is missing on this MULE";
     if (!QueueHit(dmg, info)) {
         g_outcomes = false;
@@ -435,7 +449,7 @@ std::uint32_t g_event = 0;  // random start per game run (a restarted game never
 net::EnemyFamily FamilyOf(const std::string& entity_cls, const char* damage_cls) {
     const std::string all = entity_cls + " " + (damage_cls ? damage_cls : "");
     if (all.find("Bandit") != std::string::npos) return net::EnemyFamily::mule;
-    if (all.find("GhostMech") != std::string::npos) return net::EnemyFamily::mech;
+    if (damage_cls && IsMechDamage(damage_cls)) return net::EnemyFamily::mech;
     return net::EnemyFamily::other;
 }
 const char* FamilyName(net::EnemyFamily f) {
@@ -509,12 +523,21 @@ void DrainDefeats(const double* me, bool have_me) {
                     if (!kf.n++) kf.last_ms = GetTickCount64();
                 }
             }
+            if (confirmed && queued.d.family == net::EnemyFamily::mech)
+                LOG("[mech] mech %s, destroyed by another player, is destroyed here too", w.uuid.c_str());
             if (confirmed && queued.d.family == net::EnemyFamily::other)
                 LOG("[bt] BT %s, killed by another player, is gone here too", w.uuid.c_str());
             g_queued.erase(q);
             continue;
         }
-        ReportDefeat(w, alive, game::ClassName(d.comp), d.ok_after ? DefeatType(d.after) : 4, d.since_ms);
+        // Down before you were there: the load of a world did it, nobody else gets it. Each one the host was told cost it 10 likes
+        // ("mistreatment of porters", 2026-12-28 22:27 and 22:50).
+        if (have_me) {
+            ReportDefeat(w, alive, game::ClassName(d.comp), d.ok_after ? DefeatType(d.after) : 4, d.since_ms);
+            if (w.has_uuid && d.ok_after && FamilyOf(w.cls, game::ClassName(d.comp)) == net::EnemyFamily::mule)
+                specials::NoteDown(w.uuid_raw, DefeatType(d.after), static_cast<std::uint16_t>(d.attack), d.attacker);
+        }
+        else LOG("[enemy] that one came with a load: not told to the others");
         KeepTemplate(d, alive ? w.cls : std::string(), game::ClassName(d.comp));
     }
     const unsigned long long now = GetTickCount64();
@@ -858,6 +881,108 @@ void BtCensus(const double* me, unsigned long long now) {
     for (std::size_t i = 0; i < seen.size() && i < 16; ++i) list += (i ? "; " : "") + BtText(*seen[i], me);
     LOG("[bt] %zu BT(s) within %.0f m of you at %.0f %.0f %.0f: %s%s", seen.size(), kBtCensusM, me[0], me[1], me[2],
         list.c_str(), seen.size() > 16 ? "; ..." : "");
+}
+
+// ---- Ghost mechs (docs/re/mech-sync.md) ----
+// The mech manager's four lists: a count, then at +8 the records, laid out as the MULEs' (+8 its id, +0x88 its entity).
+struct MechList {
+    std::size_t at, size;
+};
+constexpr MechList kMechLists[] = {{0x180, 0x160}, {0x190, 0x160}, {0x1A0, 0x160}, {0x1B0, 0x170}};
+
+struct Mech {
+    void* entity;
+    void* dmg;
+};
+
+std::vector<Mech> LoadedMechs() {
+    std::vector<Mech> out;
+    void* mgr = Rd<void*>(game::Get().ghostmech_manager, 0);
+    for (const MechList& l : kMechLists) {
+        const int n = mgr ? Rd<int>(mgr, l.at) : 0;
+        const char* arr = mgr ? Rd<const char*>(mgr, l.at + 8) : nullptr;
+        for (int i = 0; arr && i < n && i < 512; ++i) {
+            const char* r = arr + std::size_t(i) * l.size;
+            void* ent = Rd<std::int64_t>(r, 8) != -1 ? Rd<void*>(r, kMuleEntity) : nullptr;
+            void* dmg = ent ? ComponentLike(ent, "DamageComponent") : nullptr;
+            if (dmg && IsMechDamage(game::ClassName(dmg))) out.push_back({ent, dmg});
+        }
+    }
+    return out;
+}
+
+// Each mech near you once, and again when it is destroyed: its name to compare between two players' logs, and what moves it
+// (the walk of a followed mech is to be built on that).
+void MechCensus(const double* me) {
+    static std::unordered_set<std::string> s_seen;
+    const std::vector<Mech> mechs = LoadedMechs();
+    static std::size_t s_most = 0;
+    if (mechs.size() > s_most) s_most = mechs.size(), LOG("[mech] the game has %zu mech(s) loaded, the most so far", s_most);
+    for (const Mech& m : mechs) {
+        const Who w = Identify(m.entity);
+        Gauges g{};
+        if (!w.have_pos || Dist(w.pos, me) > kNear || !ReadGauges(m.dmg, &g)) continue;
+        const bool down = (g.flags[0] & 1) && g.cur[0] <= 0;
+        if (s_seen.size() >= 4000 || !s_seen.insert(w.uuid + w.cid + (down ? "0" : "1")).second) continue;
+        void* mover = ComponentLike(m.entity, "Mover");
+        const bool ground = mover && std::strstr(game::ClassName(mover), "DSNpcGroundMover");
+        void* controller = ground ? Rd<void*>(mover, 0xC10) : nullptr;
+        const std::string mover_cls = mover ? game::ClassName(mover) : "none";
+        const std::string controller_cls = controller ? game::ClassName(controller) : "none";
+        LOG("[mech] %s mech: uuid %s, cid %s, damage %s, at %.1f %.1f %.1f (%.0f m), gauges [%s], mover %s, controller %s",
+            down ? "destroyed" : "standing", w.uuid.c_str(), w.cid.c_str(), game::ClassName(m.dmg), w.pos[0], w.pos[1], w.pos[2],
+            Dist(w.pos, me), GaugeText(g).c_str(), mover_cls.c_str(), controller_cls.c_str());
+    }
+}
+
+// A hit for far more than its whole life, from nobody, given as a MULE's is (QueueHit). The game takes the damage off its life
+// (0x1887480), and at 0 it destroys the mech itself (0x19815B0). Its life is not written here: the game wants to see it go from
+// above 0 to 0. A mech that cannot be hurt now stays (0x18AF5B0). A BT takes it the same way (docs/re/watchers.md).
+bool DestroyByHit(void* dmg, float full) {
+    alignas(32) std::uint8_t info[kInfoCopy]{};
+    if (!DefaultHit(info)) return false;       // its attacker is nobody already
+    const float damage = full * 1000;          // the game may lower it by where and what it was hit with
+    std::memcpy(info, &damage, sizeof(damage));
+    info[0xFB] = 1;                            // no entry in your own record of deeds
+    return QueueHit(dmg, info);
+}
+
+std::vector<WaitingMech> g_waiting_mechs;  // game thread only
+
+void DestroyWaitingMechs(unsigned long long now) {
+    static unsigned long long s_ms = 0;
+    if (g_waiting_mechs.empty() || !g_outcomes || now - s_ms < 500) return;
+    s_ms = now;
+    const std::vector<Mech> mechs = LoadedMechs();
+    std::vector<Who> who;
+    for (const Mech& m : mechs) who.push_back(Identify(m.entity));
+    std::erase_if(g_waiting_mechs, [&](const WaitingMech& w) {
+        if (MechWaitOver(w, now) || !session::PlayerConnected(w.player)) return true;
+        const Mech* it = nullptr;
+        int same = 0;
+        for (std::size_t i = 0; i < mechs.size(); ++i)
+            if (who[i].has_uuid && who[i].uuid_raw == w.uuid) it = &mechs[i], ++same;
+        if (!same) return false;  // not loaded here yet
+        const std::string name = HexBytes(w.uuid.data(), 16);
+        if (same > 1) {
+            LOG("[mech] mech %s: %d here have that name, left alone", name.c_str(), same);
+            return true;
+        }
+        Gauges g{};
+        if (!ReadGauges(it->dmg, &g) || !(g.flags[0] & 1) || g.max[0] <= 0) return false;
+        if (g.cur[0] <= 0) return true;  // destroyed here already
+        if (g_queued.size() >= 256) return false;
+        const bool given = DestroyByHit(it->dmg, g.max[0]);
+        if (given) {
+            net::EnemyDefeat d;
+            d.family = net::EnemyFamily::mech, d.event = w.event, d.type = 0, d.since_ms = now;
+            d.flags = net::EnemyDefeat::kHasUuid, d.uuid = w.uuid;
+            g_queued[it->dmg] = {now, -1, d};  // its defeat is not told back
+        }
+        LOG("[mech] mech %s, destroyed by %s: the hit %s here (life was %.0f/%.0f, %.1f s after)", name.c_str(),
+            PlayerText(w.player).c_str(), given ? "is given" : "FAILED", g.cur[0], g.max[0], (now - w.since) / 1000.0);
+        return true;
+    });
 }
 
 // ---- A partner's kill of a floating BT, applied here ----
@@ -1492,6 +1617,12 @@ void LogPartnerDefeat(int p, const net::EnemyDefeat& d, const std::vector<net::E
     std::snprintf(what, sizeof(what), "%s %s a %s (%s), uuid %s, cid %s, %s", PlayerText(p).c_str(),
                   d.type == 0 ? "killed" : "knocked out", FamilyName(d.family), kDefeats[d.type <= 4 ? d.type : 4],
                   d.flags & net::EnemyDefeat::kHasUuid ? HexBytes(d.uuid.data(), 16).c_str() : "-", cid, where);
+    if (d.family == net::EnemyFamily::mech) {
+        const bool wait = g_outcomes && d.type == 0 && (d.flags & net::EnemyDefeat::kHasUuid);
+        LOG("[enemy] sync: %s; here: %s", what, wait ? "to be destroyed as soon as it is loaded" : "log only");
+        if (wait) WaitForMech(g_waiting_mechs, {d.uuid, p, d.event, GetTickCount64()});
+        return;
+    }
     if (d.family != net::EnemyFamily::mule) {  // a BT is found by its own name
         ++g_counts.not_looked;
         LOG("[enemy] sync: %s; here: %s", what,
@@ -1879,8 +2010,18 @@ struct Followed {
     int runner = -1;
     unsigned long long since = 0;  // when it became the runner here
     std::array<MuleClaim, 4> claims;
-    std::array<net::MulePos, 4> at;
-    std::array<std::array<double, 3>, 4> speed{};
+    std::array<WalkTrack, 4> tracks{};
+    double placed[3]{};
+    bool measured = false;
+    void* gesture = nullptr;  // its DSNpcGestureComponent
+    WalkOrder order;
+    Obeys obeys;
+    void* mech = nullptr;  // a mech's Low component; null for a MULE
+    unsigned long long first = 0;
+    FollowCheck check;
+    double goal[3]{};
+    LureClaim lure;                // it noticed a hologram of yours
+    unsigned long long drawn = 0;  // since when its runner claims it for a hologram
 };
 std::map<std::array<std::uint8_t, 16>, Followed> g_mules;
 struct FellAt {
@@ -1889,9 +2030,319 @@ struct FellAt {
     int type;               // kDefeats
 };
 std::map<std::array<std::uint8_t, 16>, FellAt> g_fallen;  // FallenMule
-constexpr double kRunWithin = 150.0, kFollowWithin = 300.0;
+constexpr double kFollowWithin = 300.0;
 
 double Heading(const game::WorldTransform& t) { return std::atan2(t.rot[4], t.rot[3]); }
+
+// ---- Its own walk (docs/re/mule-walk.md). The game's AI writes one movement command, its body object +0x120, and the MULE's ground
+// mover reads it in two updates a frame: it picks the walk, its speed and its turns from it. For a followed MULE ours stands there
+// while the mover reads, and the AI's own is put back at once: the AI never sees it, and nothing is left when an order ends. ----
+constexpr std::size_t kMoverEntity = 0x48, kMoverController = 0xC10, kMoverBodySlot = 0x170, kControllerUpdateSlot = 0x30;
+constexpr std::size_t kBodyCommand = 0x120, kEntityPlace = 0xE8;
+constexpr unsigned long long kOrderMs = 250;  // an order not renewed for this long is over
+#pragma pack(push, 1)
+struct MoveCommand {
+    double to[3];         // +0x00 the last point of the path
+    double goal[3];       // +0x18
+    float length;         // +0x30 of the path, m
+    std::uint32_t x34;
+    float face;           // +0x38 the way to face, or kNoFace: as it walks
+    std::uint8_t x3C[8];
+    float turn_speed;     // +0x44 rad/s
+    std::uint32_t x48;
+    float turn;           // +0x4C from its heading to the way it is to walk
+    std::uint32_t x50;
+    float path_turn;      // +0x54 the same for the path further on
+    std::uint8_t x58[0x30];
+    double target[3];     // +0x88 where it is to end up, or kNoPoint: it goes by `velocity`
+    std::uint8_t xA0[8];
+    double target_ahead[3];  // +0xA8 where it is to be a little before that, or kNoPoint
+    double look_at[3];    // +0xC0 what to face, or kNoPoint: the way it walks
+    std::uint8_t xD8[0x28];
+    float velocity[4];    // +0x100 m/s, in the world
+    std::uint8_t x110[4];
+    float speed;          // +0x114 m/s
+    std::uint8_t x118[0x0C];
+    float wanted;         // +0x124 m/s: the walk is picked by this one
+    std::uint8_t x128[0xF4];
+    std::uint8_t flags;   // +0x21C
+    std::uint8_t flags2;  // +0x21D
+};
+#pragma pack(pop)
+static_assert(offsetof(MoveCommand, target) == 0x88 && offsetof(MoveCommand, target_ahead) == 0xA8 &&
+              offsetof(MoveCommand, look_at) == 0xC0 && offsetof(MoveCommand, velocity) == 0x100);
+static_assert(offsetof(MoveCommand, face) == 0x38 && offsetof(MoveCommand, turn) == 0x4C && offsetof(MoveCommand, speed) == 0x114 &&
+              offsetof(MoveCommand, wanted) == 0x124 && offsetof(MoveCommand, flags) == 0x21C);
+constexpr std::uint8_t kCmdWalk = 1, kCmdTurn = 8;       // flags
+constexpr std::uint8_t kCmdStopsAtEnd = 2, kCmdSharpStart = 8;  // flags2
+constexpr float kNoFace = -3.4028235e38f;
+constexpr double kNoPoint = std::numeric_limits<float>::max();  // the game's own (0x2451E0); its test 0x374EB0
+
+struct GivenOrder {
+    void* entity = nullptr;
+    WalkOrder order;
+    double height = 0, facing = 0;  // its owner's
+};
+SRWLOCK g_orders_lock = SRWLOCK_INIT;  // the movers run on the game's worker threads
+std::array<GivenOrder, 64> g_orders;
+std::atomic<int> g_orders_n{0};
+std::atomic<unsigned long long> g_orders_ms{0};
+std::atomic<unsigned> g_by_graph{0}, g_by_matching{0}, g_other_mover{0};  // the commands read, by animation controller
+std::atomic<void*> g_other_vtable{nullptr};  // of the last controller that is neither, for its name
+
+void GiveOrders(const std::vector<GivenOrder>& list) {
+    AcquireSRWLockExclusive(&g_orders_lock);
+    const int n = static_cast<int>(std::min(list.size(), g_orders.size()));
+    std::copy_n(list.begin(), n, g_orders.begin());
+    g_orders_n = n, g_orders_ms = GetTickCount64();
+    ReleaseSRWLockExclusive(&g_orders_lock);
+}
+
+bool OrderFor(void* mover, GivenOrder* out) {
+    if (!g_orders_n.load(std::memory_order_relaxed) || GetTickCount64() - g_orders_ms.load(std::memory_order_relaxed) > kOrderMs)
+        return false;
+    void* entity = Rd<void*>(mover, kMoverEntity);
+    bool found = false;
+    AcquireSRWLockShared(&g_orders_lock);
+    for (int i = 0; entity && i < g_orders_n && !found; ++i)
+        if (g_orders[i].entity == entity) *out = g_orders[i], found = true;
+    ReleaseSRWLockShared(&g_orders_lock);
+    return found;
+}
+
+// The command this mover reads, or null: another animation controller than the two that were read, or no AI body.
+MoveCommand* CommandOf(void* mover) {
+    void* vtable = Rd<void*>(Rd<void*>(mover, kMoverController), 0);
+    const void* update = Rd<void*>(vtable, kControllerUpdateSlot);
+    const bool matching = update && update == game::Get().npc_mover_matching;
+    if (!matching && (!update || update != game::Get().npc_mover_graph)) {
+        ++g_other_mover, g_other_vtable = vtable;
+        return nullptr;
+    }
+    void* get = Rd<void*>(Rd<void*>(mover, 0), kMoverBodySlot);
+    if (!get) return nullptr;
+    __try {
+        char* body = reinterpret_cast<char*(__fastcall*)(void*)>(get)(mover);
+        if (!body) return nullptr;
+        ++(matching ? g_by_matching : g_by_graph);
+        return reinterpret_cast<MoveCommand*>(body + kBodyCommand);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// As the game's own walk (AISkillDSWalk, 0x1C59840) and wait (AISkillDSWait, 0x1C56440) write it. The graph controller walks by the
+// turn and the speed, the motion matching one by the velocity, as on a far walk (0x1C5B325): no target, nothing to look at.
+void WriteCommand(MoveCommand& c, const GivenOrder& g, const game::WorldTransform& at) {
+    const double heading = Heading(at);
+    c.flags &= ~(kCmdWalk | kCmdTurn);
+    c.turn_speed = 0;
+    std::fill_n(c.target, 3, kNoPoint), std::fill_n(c.target_ahead, 3, kNoPoint), std::fill_n(c.look_at, 3, kNoPoint);
+    std::fill_n(c.velocity, 4, 0.0f);
+    if (g.order.step == Step::turn) {
+        c.flags |= kCmdTurn;
+        c.face = static_cast<float>(TurnBy(1.5707963267948966, g.facing));  // the game counts from +y
+    } else if (g.order.step == Step::walk) {
+        const double dx = g.order.to[0] - at.pos[0], dy = g.order.to[1] - at.pos[1];
+        const double turn = TurnBy(heading, std::atan2(dy, dx));
+        c.flags |= kCmdWalk;
+        c.flags2 &= ~(kCmdStopsAtEnd | kCmdSharpStart);
+        c.to[0] = c.goal[0] = g.order.to[0], c.to[1] = c.goal[1] = g.order.to[1], c.to[2] = c.goal[2] = g.height;
+        c.length = static_cast<float>(std::hypot(dx, dy));
+        c.face = kNoFace;
+        c.turn = c.path_turn = static_cast<float>(turn);
+        c.turn_speed = static_cast<float>(std::clamp(4 * turn, -3.0, 3.0));
+        c.speed = c.wanted = static_cast<float>(g.order.speed);
+        if (c.length > 0) {
+            c.velocity[0] = static_cast<float>(dx / c.length * g.order.speed);
+            c.velocity[1] = static_cast<float>(dy / c.length * g.order.speed);
+        }
+    }
+}
+
+// The AI's own values back, only those WriteCommand touches: the mover changes others itself.
+void PutBack(MoveCommand& c, const MoveCommand& own) {
+    std::copy_n(own.to, 3, c.to), std::copy_n(own.goal, 3, c.goal);
+    c.length = own.length, c.face = own.face, c.turn_speed = own.turn_speed, c.turn = own.turn, c.path_turn = own.path_turn;
+    c.speed = own.speed, c.wanted = own.wanted;
+    std::copy_n(own.target, 3, c.target), std::copy_n(own.target_ahead, 3, c.target_ahead);
+    std::copy_n(own.look_at, 3, c.look_at), std::copy_n(own.velocity, 4, c.velocity);
+    const std::uint8_t f = kCmdWalk | kCmdTurn, f2 = kCmdStopsAtEnd | kCmdSharpStart;
+    c.flags = (c.flags & ~f) | (own.flags & f), c.flags2 = (c.flags2 & ~f2) | (own.flags2 & f2);
+}
+
+using MoverFn = void(__fastcall*)(void* mover, void* msg);
+MoverFn g_mover_update = nullptr, g_mover_animated = nullptr;
+
+void RunMover(MoverFn original, void* mover, void* msg) {
+    GivenOrder g;
+    MoveCommand own;
+    game::WorldTransform at{};
+    MoveCommand* c = OrderFor(mover, &g) ? CommandOf(mover) : nullptr;
+    if (!c || !game::ReadMemory(c, &own, sizeof(own)) || !game::ReadMemory(static_cast<char*>(g.entity) + kEntityPlace, &at, 60)) {
+        original(mover, msg);
+        return;
+    }
+    WriteCommand(*c, g, at);
+    original(mover, msg);
+    PutBack(*c, own);
+}
+void __fastcall MoverUpdateDetour(void* mover, void* msg) { RunMover(g_mover_update, mover, msg); }
+void __fastcall MoverAnimatedDetour(void* mover, void* msg) { RunMover(g_mover_animated, mover, msg); }
+
+// Both updates or none: with one alone the mover would pick a walk from our command and move by the AI's.
+bool g_orders_on = false;
+void InstallOrders() {
+    const auto& a = game::Get();
+    if (a.npc_mover_update && a.npc_mover_animated && a.npc_mover_graph && a.npc_mover_matching)
+        g_orders_on = hooks::Create("npc_mover_update", a.npc_mover_update, &MoverUpdateDetour, &g_mover_update) &&
+                      hooks::Create("npc_mover_animated", a.npc_mover_animated, &MoverAnimatedDetour, &g_mover_animated);
+    LOG("[mule] followed MULEs %s", g_orders_on ? "are told to walk to their place" : "are only pulled to their place: an address is missing");
+}
+
+// A mech goes along with the MULEs (docs/re/mech-sync.md) when the game walks it as it walks them: the ground mover, with one of the two
+// controllers that read our command. Otherwise why not, once for each.
+bool CanWalk(const Mech& m, const std::array<std::uint8_t, 16>& uuid) {
+    void* mover = ComponentLike(m.entity, "Mover");
+    const bool ground = mover && game::IsClass(mover, "DSNpcGroundMover");
+    void* controller = ground ? Rd<void*>(mover, kMoverController) : nullptr;
+    const void* update = Rd<void*>(Rd<void*>(controller, 0), kControllerUpdateSlot);
+    if (g_orders_on && update && (update == game::Get().npc_mover_graph || update == game::Get().npc_mover_matching)) return true;
+    static std::set<std::array<std::uint8_t, 16>> s_told;
+    if (s_told.size() < 500 && s_told.insert(uuid).second)
+        LOG("[mech] mech %s stays in each world on its own: mover %s, controller %s%s", HexBytes(uuid.data(), 16).c_str(),
+            mover ? game::ClassName(mover) : "none", controller ? game::ClassName(controller) : "none", g_orders_on ? "" : ", no walk orders");
+    return false;
+}
+// Up and on its own feet: +0x380 is 1 from its start (0x1907BB0), 2 while it is stunned, 3 destroyed. And here for a while: one that is
+// just being printed is left alone.
+bool MechWalks(const Followed& f, const Gauges& g, unsigned long long now) {
+    return (g.flags[0] & 1) && g.cur[0] > 0 && Rd<int>(f.mech, 0x380) == 1 && now - f.first >= 10000;
+}
+
+// Another player names one near you that you have not, for 10 s, while there are mechs here and no MULEs: the worlds' mechs have
+// other names.
+void CheckNames(int p, const net::Mules& got, const double* me, unsigned long long now) {
+    static std::array<unsigned long long, 4> s_since{};
+    int mechs = 0;
+    for (const auto& [uuid, f] : g_mules) {
+        if (!f.mech) return;
+        mechs += now - f.first >= 10000;
+    }
+    const auto unknown = std::find_if(got.list.begin(), got.list.end(), [&](const net::MulePos& m) {
+        const double at[3] = {m.pos[0], m.pos[1], m.pos[2]};
+        return Dist(at, me) < 100 && !g_mules.contains(m.uuid);
+    });
+    if (!mechs || unknown == got.list.end()) return void(s_since[p] = 0);
+    if (!s_since[p]) s_since[p] = now;
+    if (now - s_since[p] >= 10000)
+        selfcheck::Auto("mech-follow", false, "player %d has %s near you, no mech here has that name (%d here)", p,
+                        HexBytes(unknown->uuid.data(), 16).c_str(), mechs);
+}
+
+// ---- MULEs and mechs that noticed a hologram of yours (docs/re/decoy-sync.md, "Enemies"). Its AI keeps what it noticed in a set:
+// AIIndividual +0x4FD0 the DSAINoticeAndKnowledge, +0x260 the set (+0x28 count, +0x30 array of {int count, int room, entries*}), an entry
+// 0xD0 bytes: +0xB8 the content id of what it noticed, +0xC8 bit 0 in use. Only read. ----
+struct Lured {
+    std::uint64_t content = 0;
+    unsigned long long since = 0;
+    double from = 0, now = 0;  // metres from the hologram: when it noticed, and last
+};
+std::map<std::array<std::uint8_t, 16>, Lured> g_lured;
+
+// -1: what it noticed can't be read.
+int Noticed(void* entity, std::uint64_t content) {
+    void* mind = Rd<void*>(Rd<void*>(ComponentLike(entity, "AIIndividualComponent"), 0x50), 0x4FD0);
+    if (!mind || !game::IsKindOf(mind, ".?AVDSAINoticeAndKnowledge@@")) return -1;
+    struct Group {
+        int count, room;
+        const char* entries;
+    };
+    const auto* groups = Rd<const Group*>(mind, 0x260 + 0x30);
+    const int n = Rd<int>(mind, 0x260 + 0x28);
+    if (!groups || n < 0 || n > 255) return -1;
+    for (int i = 0; i < n; ++i) {
+        const Group g = Rd<Group>(groups, i * sizeof(Group));
+        for (int k = 0; g.entries && k < std::min(g.count, 64); ++k) {
+            const char* e = g.entries + std::size_t(k) * 0xD0;
+            if ((Rd<std::uint8_t>(e, 0xC8) & 1) && Rd<std::uint64_t>(e, 0xB8) == content) return 1;
+        }
+    }
+    return 0;
+}
+
+void NoticeHolograms(unsigned long long now) {
+    struct Stood {  // one hologram of yours
+        double pos[3]{};
+        unsigned long long near_ms = 0;  // so long an awake one was within 10 m
+        bool noticed = false, unread = false, there = false;
+    };
+    static std::map<std::uint64_t, Stood> s_stood;
+    static unsigned long long s_ms = 0;
+    const std::vector<decoys::Yours> yours = decoys::YourHolograms();
+    if ((yours.empty() && s_stood.empty()) || now - s_ms < 300) return;
+    const unsigned long long step = std::min(now - s_ms, 1000ull);
+    s_ms = now;
+    for (auto& [id, s] : s_stood) s.there = false;
+    for (const decoys::Yours& y : yours) {
+        Stood& s = s_stood[y.content];
+        std::copy_n(y.pos, 3, s.pos), s.there = true;
+    }
+    std::vector<net::EnemyCandidate> who;
+    std::vector<void*> ents;
+    if (!yours.empty()) MuleCandidates(&who, &ents);
+    if (!yours.empty())
+        for (const Mech& m : LoadedMechs()) {
+            const Who w = Identify(m.entity);
+            net::EnemyCandidate c;
+            c.uuid = w.uuid_raw, c.has_uuid = w.has_uuid, c.has_pos = w.have_pos;
+            for (int k = 0; k < 3; ++k) c.pos[k] = static_cast<float>(w.pos[k]);
+            who.push_back(c), ents.push_back(m.entity);
+        }
+    std::set<std::array<std::uint8_t, 16>> still;
+    std::set<std::uint64_t> near_one;
+    for (std::size_t i = 0; i < ents.size(); ++i) {
+        const net::EnemyCandidate& c = who[i];
+        if (!c.has_uuid || c.uuid == decltype(c.uuid){} || !c.has_pos || Rd<void*>(ents[i], 0x80)) continue;  // or in a vehicle
+        const double at[3] = {c.pos[0], c.pos[1], c.pos[2]};
+        for (const decoys::Yours& y : yours) {
+            const double d = Dist(at, y.pos);
+            if (d > 150 || still.contains(c.uuid)) continue;
+            Stood& s = s_stood[y.content];
+            const int is = Noticed(ents[i], y.content);
+            if (is <= 0) {
+                if (d < 10 && ProbeStanding(ents[i])) near_one.insert(y.content), s.unread |= is < 0;
+                continue;
+            }
+            still.insert(c.uuid);
+            Lured& l = g_lured[c.uuid];
+            if (l.content != y.content) {
+                l = {y.content, now, d, d};
+                const auto f = g_mules.find(c.uuid);
+                LOG("[decoy] %s noticed your hologram %u, %.1f m from it; %s", HexBytes(c.uuid.data(), 16).c_str(), y.id, d,
+                    f == g_mules.end() ? "shared with nobody" : f->second.runner == session::MyPlayer() ? "you run it already"
+                                                                                          : "taken over from its runner");
+            }
+            l.now = d;
+            if (!std::exchange(s.noticed, true)) selfcheck::Auto("decoy-noticed", true, "an enemy %.1f m away noticed your hologram", d);
+        }
+    }
+    std::erase_if(g_lured, [&](const auto& x) {
+        if (still.contains(x.first)) return false;
+        LOG("[decoy] %s is done with your hologram after %.1f s: it was %.1f m from it, now %.1f m", HexBytes(x.first.data(), 16).c_str(),
+            (now - x.second.since) / 1000.0, x.second.from, x.second.now);
+        return true;
+    });
+    for (std::uint64_t id : near_one) s_stood[id].near_ms += step;
+    std::erase_if(s_stood, [](const auto& x) {
+        const Stood& s = x.second;
+        if (s.there) return false;
+        if (!s.noticed && s.near_ms >= 5000)
+            selfcheck::Auto("decoy-noticed", false, "an awake enemy stood within 10 m of your hologram for %.0f s, %s", s.near_ms / 1000.0,
+                            s.unread ? "and what it noticed can't be read" : "and none noticed it");
+        return true;
+    });
+}
 
 void SyncMules(const double* me, unsigned long long now, unsigned long long since_faint) {
     static unsigned long long s_scan = 0, s_sent = 0, s_log = 0;
@@ -1902,6 +2353,7 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
     if (!g_outcomes || mine < 0 || mine > 3 || !session::PartnerConnected()) {
         g_mules.clear();
         g_fallen.clear();
+        g_orders_n = 0;
         return;
     }
     void* mgr = Rd<void*>(game::Get().bandit_manager, 0);
@@ -1919,8 +2371,25 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
             if (!w.has_uuid || w.uuid_raw == decltype(w.uuid_raw){} || !w.have_pos || !dmg || Dist(w.pos, me) > kFollowWithin)
                 continue;
             auto [it, fresh] = g_mules.try_emplace(w.uuid_raw);
-            if (fresh) it->second.runner = mine;
+            if (fresh || it->second.entity != ent || it->second.id != Rd<std::uint64_t>(ent, kEntityId)) {
+                it->second = Followed{};
+                it->second.runner = mine;
+            }
+            it->second.gesture = ComponentLike(ent, "NpcGestureComponent");
             it->second.index = i, it->second.entity = ent, it->second.dmg = dmg, it->second.id = Rd<std::uint64_t>(ent, kEntityId);
+        }
+        for (const Mech& m : LoadedMechs()) {
+            const Who w = Identify(m.entity);
+            void* low = ComponentLike(m.entity, "LowComponent");
+            if (!w.has_uuid || w.uuid_raw == decltype(w.uuid_raw){} || !w.have_pos || !low || Dist(w.pos, me) > kFollowWithin || !CanWalk(m, w.uuid_raw))
+                continue;
+            auto [it, fresh] = g_mules.try_emplace(w.uuid_raw);
+            Followed& f = it->second;
+            if (!fresh && f.index >= 0) continue;  // two with one name: the first
+            const auto id = Rd<std::uint64_t>(m.entity, kEntityId);
+            if (fresh || f.entity != m.entity || f.id != id) f = Followed{}, f.runner = mine, f.first = now;
+            f.gesture = ComponentLike(m.entity, "NpcGestureComponent");
+            f.index = 0, f.entity = m.entity, f.dmg = m.dmg, f.id = id, f.mech = low;
         }
         std::erase_if(g_mules, [](const auto& x) { return x.second.index < 0; });
     }
@@ -1931,12 +2400,10 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
             const auto it = g_mules.find(m.uuid);
             if (it == g_mules.end()) continue;
             Followed& f = it->second;
-            const double dt = (now - f.claims[p].ms) / 1000.0;
-            const bool known = f.claims[p].dist >= 0 && dt > 0.05 && dt < 1.0;
-            for (int k = 0; k < 3; ++k)
-                f.speed[p][k] = known ? 0.5 * f.speed[p][k] + 0.5 * std::clamp((m.pos[k] - f.at[p].pos[k]) / dt, -8.0, 8.0) : 0.0;
-            f.claims[p] = {m.dist, now}, f.at[p] = m;
+            f.tracks[p].Push(m.pos, m.heading, now);
+            f.claims[p] = {m.dist, now};
         }
+        CheckNames(p, got, me, now);
     }
     LARGE_INTEGER freq, tick;  // GetTickCount64 moves in steps of 15.6 ms, longer than a frame
     QueryPerformanceFrequency(&freq), QueryPerformanceCounter(&tick);
@@ -1944,16 +2411,28 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
     s_frame = frame_s;
     const bool send = now - s_sent >= 100;
     std::vector<net::MulePos> out;
+    static unsigned s_native = 0, s_stale = 0;
+    static std::array<unsigned, 4> s_told{};
+    static unsigned s_obeyed = 0;
+    static double s_ordered = 0, s_walked = 0, s_pulled = 0, s_far = 0;
+    std::vector<GivenOrder> orders;
     int following = 0;
     for (auto& [uuid, f] : g_mules) {
-        if (f.index >= n || Rd<void*>(arr + std::size_t(f.index) * kMuleSize, kMuleEntity) != f.entity ||
-            Rd<std::uint64_t>(f.entity, kEntityId) != f.id || Rd<void*>(f.entity, 0x80))  // gone, or in a vehicle
+        const bool measured = f.measured;
+        f.measured = false;
+        const WalkOrder told = f.order;
+        f.order = {};
+        if (f.mech ? game::EntityFromId(f.id) != f.entity
+                   : f.index >= n || Rd<void*>(arr + std::size_t(f.index) * kMuleSize, kMuleEntity) != f.entity)
+            continue;
+        if (Rd<std::uint64_t>(f.entity, kEntityId) != f.id || Rd<void*>(f.entity, 0x80))  // gone, or in a vehicle
             continue;
         Gauges g{};
         game::WorldTransform t{};
         if (Rd<std::uint8_t>(f.dmg, 0x59) || !ReadGauges(f.dmg, &g) || !game::GetWorldTransform(f.entity, &t))
             continue;  // in a scripted move
-        if (const int down = DefeatType(g); down != 4) {  // left alone, the knock-outs are shared on their own
+        if (f.mech && !MechWalks(f, g, now)) continue;
+        if (const int down = f.mech ? 4 : DefeatType(g); down != 4) {  // left alone, the knock-outs are shared on their own
             g_fallen[uuid] = {{t.pos[0], t.pos[1], t.pos[2]}, now, down};
             continue;
         }
@@ -1983,30 +2462,73 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
         }
         const double d = Dist(t.pos, me);
         const int was = f.runner;
-        f.runner = MuleRunner(was, mine, d, f.claims, now, now - f.since);
+        const double claim = kDevTools && f.lure.Update(g_lured.contains(uuid), d, now) ? kLured : d;
+        f.runner = MuleRunner(was, mine, claim, f.claims, now, now - f.since);
         if (f.runner != was) {
             f.since = now;
-            LOG("[mule] %s is run by %s now: you are %.1f m from it", HexBytes(uuid.data(), 16).c_str(),
+            LOG("[%s] %s is run by %s now: you are %.1f m from it", f.mech ? "mech" : "mule", HexBytes(uuid.data(), 16).c_str(),
                 f.runner == mine ? "you" : PlayerText(f.runner).c_str(), d);
         }
         if (f.runner == mine) {
             if (!send || d > kRunWithin) continue;
             net::MulePos m;
-            m.uuid = uuid, m.heading = static_cast<float>(Heading(t)), m.dist = static_cast<float>(d);
+            m.uuid = uuid, m.heading = static_cast<float>(Heading(t)), m.dist = static_cast<float>(claim);
             for (int k = 0; k < 3; ++k) m.pos[k] = static_cast<float>(t.pos[k]);
             out.push_back(m);
             continue;
         }
         ++following;
-        const net::MulePos& to = f.at[f.runner];
-        const double ahead = std::min((now - f.claims[f.runner].ms) / 1000.0, 0.4);
-        double goal[3];
-        for (int k = 0; k < 3; ++k) goal[k] = to.pos[k] + f.speed[f.runner][k] * ahead;
-        const double drift = Dist(t.pos, goal), share = FollowShare(drift, dt);
+        const auto& track = f.tracks[f.runner];
+        WalkTrack::Sample to;
+        if (!track.Read(now, to)) { ++s_stale; continue; }
+        const auto* goal = to.pos;
+        const double drift = Dist(t.pos, goal);
+        if (f.mech) {
+            if (std::abs(goal[2] - t.pos[2]) > 3) continue;  // one of the two is down in the tar, or on another floor
+            const double step = was == f.runner && measured ? Dist(goal, f.goal) : 0;
+            std::copy_n(goal, 3, f.goal);
+            if (const int is = f.check.Add(drift, step, dt)) {
+                selfcheck::Auto("mech-follow", is > 0, "mech %s stands %.1f m from its place in player %d's world", HexBytes(uuid.data(), 16).c_str(),
+                                drift, f.runner);
+                if (is > 0) selfcheck::Ask("mech-follow", "Does the mech near you walk on its feet, without sliding or jumping?");
+            }
+        }
+        if constexpr (kDevTools) {  // drawn by its runner's hologram: does this game's one go along?
+            if (f.claims[f.runner].dist != kLured) f.drawn = 0;
+            else if (!f.drawn) f.drawn = now;
+            else if (now - f.drawn >= 3000 && f.drawn != 1) {
+                f.drawn = 1;  // told once
+                selfcheck::Auto("mule-lure", drift <= 3, "%s, drawn by player %d's hologram, stands %.1f m from its place in their game",
+                                HexBytes(uuid.data(), 16).c_str(), f.runner, drift);
+                if (drift <= 3 && d < 60)
+                    selfcheck::Ask("mule-lure", "Did an enemy near you go to the hologram %s threw?", session::PlayerName(f.runner).c_str());
+            }
+        }
+        const bool native = measured && was == f.runner && track.InStep(f.placed, t.pos, dt, drift);
+        if (native) ++s_native;
+        // Did the game move it as told since the last frame? Then the pull is only a net.
+        const double mx = measured ? t.pos[0] - f.placed[0] : 0, my = measured ? t.pos[1] - f.placed[1] : 0;
+        f.obeys.Add(measured ? told : WalkOrder{}, mx, my, t.pos, dt);
+        const bool itself = f.obeys.Yes();
+        if (told.step == Step::walk && measured) s_ordered += told.speed * dt, s_walked += std::hypot(mx, my);
         s_worst = std::max(s_worst, drift);
         if (!std::isfinite(drift) || Dist(goal, me) > kFollowWithin) continue;
-        const double turn = FollowTurn(Heading(t), to.heading, share, dt);
-        if (share <= 0 && turn == 0) continue;
+        // Not while it plays a move of its own (a blow, a throw, a stagger).
+        if (g_orders_on && !(f.gesture && Rd<void*>(f.gesture, kGestureNow)))
+            f.order = NextStep(told.step == Step::walk, t.pos, Heading(t), to, track.vel);
+        ++s_told[static_cast<int>(f.order.step)];
+        if (itself) ++s_obeyed;
+        s_far = std::max(s_far, d);
+        if (f.order.step != Step::none) orders.push_back({f.entity, f.order, goal[2], to.heading});
+        const double share = native ? 0.0 : itself ? NetShare(drift, dt) : FollowShare(drift, dt);
+        // One told to walk or to turn turns itself: helped along slowly, not at all while it walks about the right way.
+        double turn = FollowTurn(Heading(t), to.heading, itself ? 0.0 : share, itself ? dt * 0.25 : dt);
+        if (itself && f.order.step == Step::walk && std::abs(TurnBy(Heading(t), to.heading)) < 0.5) turn = 0;
+        if (share <= 0 && turn == 0) {
+            std::copy_n(t.pos, 3, f.placed);
+            f.measured = true;
+            continue;
+        }
         const double c = std::cos(turn), s = std::sin(turn);
         if (share > 0)
             for (int k = 0; k < 3; ++k) t.pos[k] += (goal[k] - t.pos[k]) * share;
@@ -2015,10 +2537,16 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
             t.rot[col * 3] = static_cast<float>(c * x - s * y), t.rot[col * 3 + 1] = static_cast<float>(s * x + c * y);
         }
         if (!game::PlaceEntity(f.entity, t)) ++s_refused;
-        else if (share == 0) ++s_turns;
-        else if (share >= 1) ++s_jumps;
-        else ++s_moves;
+        else {
+            std::copy_n(t.pos, 3, f.placed);
+            f.measured = true;
+            s_pulled += drift * share;
+            if (share == 0) ++s_turns;
+            else if (share >= 1) ++s_jumps;
+            else ++s_moves;
+        }
     }
+    if (g_orders_on) GiveOrders(orders);
     if (send) {
         s_sent = now;
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.dist < b.dist; });
@@ -2026,6 +2554,17 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
         if (!out.empty()) session::PublishMules(out);
     }
     if (now - s_log >= 10000) {
+        if (s_native || s_stale) LOG("[mule] walking: %u native steps left alone, %u stale targets skipped", s_native, s_stale);
+        s_native = s_stale = 0;
+        const unsigned graph = g_by_graph.exchange(0), matching = g_by_matching.exchange(0), other = g_other_mover.exchange(0);
+        void* const other_vtable = g_other_vtable.exchange(nullptr);
+        if (s_told[1] || s_told[2] || s_told[3])
+            LOG("[mule] own walk: told to walk %u, stand %u, turn %u, nothing %u frames; %u did it themselves; walks ordered %.1f m, "
+                "walked %.1f m, pulled %.1f m; the game read %u commands (%u by motion matching, %u by the animation graph), "
+                "%u of another mover (%s); up to %.0f m from you", s_told[1], s_told[2], s_told[3], s_told[0],
+                s_obeyed, s_ordered, s_walked, s_pulled, matching + graph, matching, graph, other,
+                other_vtable ? game::ClassName(&other_vtable) : other ? "no controller" : "none", s_far);
+        s_told = {}, s_obeyed = 0, s_ordered = s_walked = s_pulled = s_far = 0;
         if (!g_mules.empty())
             LOG("[mule] %zu near: %d follow another player's world now; in 10 s %u small moves, %u jumps, %u refused, "
                 "furthest off %.1f m, %u turns in place", g_mules.size(), following, s_moves, s_jumps, s_refused, s_worst, s_turns);
@@ -2069,6 +2608,7 @@ bool Install(bool on, bool outcomes) {
     g_outcomes = outcomes;
     g_camp_alert = outcomes && a.cp_force_alert;
     if (outcomes) LoadTemplate();
+    if (outcomes) InstallOrders();
     LOG("[enemy] enemy_sync=%d: %s%s", outcomes ? 1 : 0,
         outcomes ? "a partner's MULE knock-out is applied to the same MULE here (a kill as a faint); a partner's camp "
                    "on Alert goes on Alert here when you are both within 150 m"
@@ -2148,7 +2688,9 @@ void Tick(void* local_entity, unsigned long long now) {
         return;
     }
     ApplyBtKills(now);
+    DestroyWaitingMechs(GetTickCount64());
     BossTick(me, local_entity, gs.lo, now);
+    if constexpr (kDevTools) NoticeHolograms(now);
     if (!game::PrivateRoom(gs)) SyncMules(me, now, since_faint);
     if (now - g_camps_ms >= 500) {
         g_camps_ms = now;
@@ -2168,6 +2710,7 @@ void Tick(void* local_entity, unsigned long long now) {
     if (now - g_census_ms >= 2000) {
         g_census_ms = now;
         Census(me);
+        MechCensus(me);
         BtCensus(me, now);
     }
     LogChase(me, now);
@@ -2175,6 +2718,38 @@ void Tick(void* local_entity, unsigned long long now) {
         g_tod_ms = now;
         TimeOfDay();
     }
+}
+
+int MuleState(const std::array<std::uint8_t, 16>& uuid) {
+    std::vector<net::EnemyCandidate> here;
+    std::vector<void*> ents;
+    MuleCandidates(&here, &ents);
+    for (std::size_t i = 0; i < here.size(); ++i) {
+        Gauges g{};
+        if (here[i].has_uuid && here[i].uuid == uuid) {
+            void* dmg = ComponentLike(ents[i], "DamageComponent");
+            return dmg && ReadGauges(dmg, &g) ? DefeatType(g) : -1;
+        }
+    }
+    return -1;
+}
+
+float BtLife(void* entity) {
+    Gauges g{};
+    void* dmg = ComponentLike(entity, "BTDamageComponent");
+    if (!dmg || !ReadGauges(dmg, &g) || !(g.flags[0] & 1) || g.max[0] <= 0) return -1;
+    return std::max(g.cur[0], 0.f) / g.max[0];
+}
+
+bool GiveBtDeadlyHit(void* entity) {
+    Gauges g{};
+    void* dmg = ComponentLike(entity, "BTDamageComponent");
+    if (!g_outcomes || !dmg || g_queued.size() >= 256 || !ReadGauges(dmg, &g) || !(g.flags[0] & 1) || g.cur[0] <= 0) return false;
+    if (!DestroyByHit(dmg, g.max[0])) return false;
+    net::EnemyDefeat d;
+    d.since_ms = GetTickCount64();
+    g_queued[dmg] = {d.since_ms, -1, d};
+    return true;
 }
 
 void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std::uint64_t>& ids) {

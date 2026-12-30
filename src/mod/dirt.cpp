@@ -10,6 +10,7 @@
 #include "mod/bodies_logic.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
+#include "mod/selfcheck.hpp"
 
 namespace ds2coop::game {
 
@@ -67,6 +68,8 @@ struct Applied {
     PaintTarget target;
     int repaints = 0;
     bool target_logged = false, not_ready_logged = false, parts_logged = false;
+    net::Dirt last;                 // the check below: what it is to look like, and since when
+    unsigned long long since = 0;
 };
 Applied g_applied[bodies::kSlots];
 Applied& St() { return g_applied[CurrentBodySlot()]; }
@@ -156,9 +159,7 @@ bool ReadDirt(void* player, net::Dirt* out) {
             for (std::size_t t = 0; t < kTypes; ++t) {
                 float p = 0;
                 std::memcpy(&p, comp + kRecords + (t * kSpheres + s) * kRecordSize + kPower, sizeof(p));
-                if (!std::isfinite(p)) p = 0;
-                const float f = p / max < 0 ? 0 : p / max > 1 ? 1 : p / max;
-                d.level[t][s] = static_cast<std::uint8_t>(std::lround(f * 255));
+                d.level[t][s] = net::DirtLevel(p, max);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -181,18 +182,42 @@ void LogLevels(const char* comp, const char* cfg, float max, const net::Dirt& di
     int len = 0, stuck = 0;
     for (std::size_t t = 0; t < kTypes; ++t) {
         int theirs = 0;
-        float ours = 0;
+        int ours = 0;
         for (std::size_t s = 0; s < kSpheres; ++s) {
             if (!cfg[s * kSphereCfgSize]) continue;
             theirs += dirt.level[t][s];
-            ours += Read<float>(comp, kRecords + (t * kSpheres + s) * kRecordSize + kPower) / max * 255;
+            ours += net::DirtLevel(Read<float>(comp, kRecords + (t * kSpheres + s) * kRecordSize + kPower), max);
         }
-        if ((theirs || ours >= 1) && len < 220)
-            len += std::snprintf(line + len, sizeof(line) - len, " type %d %.0f/%d", static_cast<int>(t), ours, theirs);
+        if ((theirs || ours) && len < 220)
+            len += std::snprintf(line + len, sizeof(line) - len, " type %d %d/%d", static_cast<int>(t), ours, theirs);
     }
     for (std::size_t s = 0; s < kSpheres; ++s)
         stuck += comp[kSphereFlags + s * kSphereStride] || comp[kSphereFlags + s * kSphereStride + 1];
     LOG("[dirt] body %d, copy/player:%s; %d sphere(s) pending", CurrentBodySlot(), len ? line : " both clean", stuck);
+}
+
+// The copy's own records against what its player told, once that has not changed for 6 s. They go up only when the game has painted.
+// Light: what an even step of 1/255 with its tolerance lost before (under 0.15 of 15).
+void CheckLight(const char* comp, const char* cfg, float max, const net::Dirt& dirt, unsigned long long now) {
+    if (!dirt.SameAs(St().last) || !St().since) {
+        St().last = dirt, St().since = now;
+        return;
+    }
+    if (now - St().since < 6000) return;
+    int light = 0, wrong = 0, type = -1, sphere = -1;
+    float have = 0;
+    for (std::size_t t = 0; t < kTypes; ++t)
+        for (std::size_t s = 0; s < kSpheres; ++s) {
+            const std::uint8_t level = dirt.level[t][s];
+            if (!cfg[s * kSphereCfgSize] || !level || net::DirtPower(level, max) >= 0.15f) continue;
+            ++light;
+            const float h = Read<float>(comp, kRecords + (t * kSpheres + s) * kRecordSize + kPower);
+            if (net::DirtMissing(level, h, max) != 0) ++wrong, type = static_cast<int>(t), sphere = static_cast<int>(s), have = h;
+        }
+    if (!light) return;
+    if (wrong) selfcheck::Auto("dirt-light", false, "body %d: %d of %d light stains are not right; type %d on sphere %d has %.3f, not %.3f", CurrentBodySlot(), wrong,
+                               light, type, sphere, have, net::DirtPower(dirt.level[type][sphere], max));
+    else selfcheck::Auto("dirt-light", true, "body %d has all %d light stains of its player", CurrentBodySlot(), light);
 }
 
 void ApplyDirt(void* body, const net::Dirt& dirt, unsigned long long now) {
@@ -212,7 +237,6 @@ void ApplyDirt(void* body, const net::Dirt& dirt, unsigned long long now) {
     if (!Parts(body, &comp, &max, &cfg)) return;
     LogLevels(comp, cfg, max, dirt, now);
     alignas(16) static const float kZero[4] = {0, 0, 0, 0};
-    const float tol = max * 2.5f / 255 > 0.006f ? max * 2.5f / 255 : 0.006f;
     int washes = 0, removes = 0, adds = 0, refused = 0, waiting = 0, drained = 0;
     std::uint16_t types = 0;
     auto* lock = reinterpret_cast<CRITICAL_SECTION*>(static_cast<char*>(body) + 0x2A8);
@@ -263,8 +287,8 @@ void ApplyDirt(void* body, const net::Dirt& dirt, unsigned long long now) {
                         ++washes;
                         continue;
                     }
-                    const float d = dirt.level[t][s] / 255.0f * max - have;
-                    if ((mode == 1 && d > -tol) || (mode == 0 && d < tol)) continue;
+                    const float d = net::DirtMissing(dirt.level[t][s], have, max);
+                    if (mode == 1 ? d >= 0 : d <= 0) continue;
                     if (!reinterpret_cast<PaintSphereFn>(Get().paint_sphere)(comp, static_cast<int>(s), 0, kZero, t,
                                                                              mode, mode ? -d : d, 0)) {
                         ++refused;
@@ -275,6 +299,7 @@ void ApplyDirt(void* body, const net::Dirt& dirt, unsigned long long now) {
                 }
             }
         drained += Drain(comp);
+        CheckLight(comp, cfg, max, dirt, now);
     } __finally {
         LeaveCriticalSection(lock);
     }

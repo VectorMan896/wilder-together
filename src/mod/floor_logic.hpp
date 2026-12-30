@@ -12,6 +12,13 @@
 
 namespace ds2coop::floor {
 
+// The host's game cannot give an order's piece away now. Claims wait while its cargo menu is open (floor.cpp Tick), so this is
+// asked when one is handled, not when it comes: refused for the menu alone, a piece the guest has already moved was there twice.
+inline bool OrderBusy(bool known, bool loading, bool scene, std::uint64_t lo) {
+    constexpr auto menus = (1ull << 4) | (1ull << 5); // BaggageSelect and HandcuffDevice
+    return !known || loading || scene || (lo & menus) != 0;
+}
+
 // A MULE post is a reservation for this guest. A new request, an old
 // snapshot or a missing owner flag is never withdrawal authority.
 inline bool StoredGrant(bool in_snapshot, std::uint8_t flags, bool pending) {
@@ -30,6 +37,10 @@ inline bool MayPutAway(bool in_snapshot, bool drop_pending) {
 inline bool AskHostToDeliver(std::uint64_t host_link, std::uint64_t local_id, const std::vector<std::uint64_t>& offered) {
     return host_link && std::find(offered.begin(), offered.end(), local_id) == offered.end();
 }
+
+// Guest, at a terminal: whether cargo on a truck or bike `m` metres away may be asked for. Only what is far off is left out: whether it
+// stands near enough is for the host's game to say, by its own rule.
+inline constexpr double kTerminalBedM = 60;
 
 // A pending detach may already have succeeded before lock contention postponed
 // the transform. Never take a record out of a different carrier on retry.
@@ -133,8 +144,9 @@ private:
     std::vector<Told> told_;
 };
 
-// Guest: the open claims, published in full every tick (the session repeats them). Closed by the host's answer or
-// given up after kGiveUpMs.
+// Guest: the open claims, published in full every tick (the session repeats them). Closed by the host's answer. Only those that move
+// no piece are given up after kGiveUpMs: the host answers the others when its cargo menu closed or its world is loaded, however long
+// that takes, and an answer to a take that was given up left the piece with both players.
 struct OpenClaim {
     net::FloorClaim claim;
     std::uint64_t sent_ms = 0;
@@ -167,11 +179,13 @@ public:
         }
         return false;
     }
-    // Claims open for kGiveUpMs: removed and returned (the caller logs them).
+    // Settle, wear and deliver claims open for kGiveUpMs: removed and returned (the caller logs them).
     std::vector<OpenClaim> Expire(std::uint64_t now) {
         std::vector<OpenClaim> out;
         for (auto it = open_.begin(); it != open_.end();) {
-            if (now - it->sent_ms >= kGiveUpMs) out.push_back(*it), it = open_.erase(it);
+            const net::ClaimOp op = it->claim.op;
+            const bool moves = op != net::ClaimOp::settle && op != net::ClaimOp::wear && op != net::ClaimOp::deliver;
+            if (!moves && now - it->sent_ms >= kGiveUpMs) out.push_back(*it), it = open_.erase(it);
             else ++it;
         }
         return out;
@@ -334,6 +348,68 @@ inline std::vector<Match> MatchPieces(const std::vector<Spot>& entries, const st
 inline constexpr double kHostNearM = 500, kHostAwayM = 600, kListMarginM = 30;
 inline bool KeepAside(bool aside, double host_m, double center_m, double radius) {
     return aside ? host_m <= kHostAwayM : host_m <= kHostNearM && center_m <= radius - kListMarginM;
+}
+
+// Guest, at each snapshot: a piece in your hands that the host does not hold for you (it picked it up in the same moment, or its refusal
+// came when nothing could be done with it) is asked for again, once: the host's answer says whose it is. `reserved`: the snapshot
+// has it as yours.
+inline bool AskAgain(bool in_hands, bool stored, bool waiting, bool reserved, bool claim_open, bool asked) {
+    return in_hands && !stored && !waiting && !reserved && !claim_open && !asked;
+}
+
+// Guest: may a loose piece the host's floor does not have be put aside? Not your own order's cargo. In a copy of the host's world every
+// copied piece is the host's: one missing on its floor is with another player.
+inline bool MayPutAside(bool order, bool lost, bool copied) { return !order || lost || copied; }
+
+// Guest: what is done with your copy of a host piece that is on a truck's bed here (`on_bed`), or lies loose here.
+//   on: the host has it on its truck, so it goes on yours
+//   down: the host's lies on the ground (`aside`: yours is out of sight)
+//   off: nobody has it on a truck or on the floor any more: out of sight. `in_range`: the host's list covers that truck
+enum class BedStep { none, on, off, down };
+inline BedStep NextBedStep(bool on_bed, bool aside, bool in_snapshot, std::uint8_t flags, bool in_range) {
+    if (!in_snapshot) return on_bed && in_range ? BedStep::off : BedStep::none;
+    if (flags & net::kGroundHeldByGuest) return BedStep::none;
+    if (net::GroundOnBed(flags)) return on_bed ? BedStep::none : BedStep::on;
+    return on_bed || aside ? BedStep::down : BedStep::none;
+}
+
+// Guest: a piece of the bed lies loose. Your doing (told to the host) only from a truck that still stands here and that no other player
+// drives: a truck that is gone, or one that follows its driver, lost it in your game alone, and it is put on again.
+inline bool YouUnloaded(bool truck_here, bool others_drive) { return truck_here && !others_drive; }
+
+// Host: the place told for a truck's cargo. Each change is a new list for every guest, so not at every step while it drives.
+struct BedPlace {
+    double told[3] = {}, last[3] = {};
+    bool known = false;
+    void Update(const double now[3]) {
+        if (!known || Distance(now, last) < 0.1 || Distance(now, told) > 20) std::copy(now, now + 3, told);
+        std::copy(now, now + 3, last);
+        known = true;
+    }
+};
+
+// Both carry their copy of one shared piece: the player with the lower number keeps it.
+inline bool YieldsTo(int me, int other) { return other < me; }
+
+// The extra gear made with the parcel of the second order (0000010100000014): metals, ceramics, resins and a ladder, on the floor beside it
+// and not linked to the order. One call makes all five, so their serial numbers (the id's low 41 bits) follow the parcel's.
+inline constexpr std::uint32_t kFirstGear[] = {0x1FC4BB90, 0x1FA9E883, 0x77C78A58, 0x3A7CA5B6};
+inline bool IsFirstGear(std::uint32_t name, std::uint64_t id, std::uint64_t parcel) {
+    constexpr std::uint64_t kSerial = (1ull << 41) - 1;
+    const std::uint64_t after = (id & kSerial) - (parcel & kSerial);
+    return parcel && after >= 1 && after <= 8 && std::find(std::begin(kFirstGear), std::end(kFirstGear), name) != std::end(kFirstGear);
+}
+
+// Where a piece of a guest who left goes (the owner, 2026-12-29): a locker nearby, else a truck nearby with room, else the ground there.
+enum class LeftAt { locker, truck, ground };
+inline LeftAt PlaceForLeft(bool movable, bool locker_fits, bool truck_fits) {
+    return !movable ? LeftAt::ground : locker_fits ? LeftAt::locker : truck_fits ? LeftAt::truck : LeftAt::ground;
+}
+
+// Where the n-th piece of a guest who left lies, beside the first (x, y in metres): not all in one spot.
+inline void SpreadOut(int n, double* x, double* y) {
+    const double r = 0.5 * std::sqrt(static_cast<double>(n)), a = 2.39996 * n;  // a sunflower's: no two close, no gaps
+    *x = r * std::cos(a), *y = r * std::sin(a);
 }
 
 }  // namespace ds2coop::floor

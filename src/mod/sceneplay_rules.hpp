@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 
 namespace ds2coop::sceneplay {
 
@@ -102,6 +103,26 @@ public:
 private:
     bool busy_ = false, played_ = false, late_ = false, stuck_ = false;
     unsigned long long asked_ = 0, none_since_ = 0, busy_since_ = 0;
+};
+
+// The cutscenes joined to their end, each a network's key and a node: its next start here is passed over, once (the host's own
+// hand-in at that terminal, after the rest, played it again, 2026-12-26 23:37:09).
+template <class Key>
+class Watched {
+public:
+    void Over(const Key& key, int node) { at_[key] = node; }
+    // It is joined again: the terminals use the same network and node for many orders.
+    void Joined(const Key& key) { at_.erase(key); }
+    // Whether this start is passed over. `own`: the cutscene of a story order handed in here, or nobody else is here.
+    bool Take(const Key& key, int node, bool own) {
+        const auto it = at_.find(key);
+        if (it == at_.end() || it->second != node) return false;
+        at_.erase(it);
+        return !own;
+    }
+
+private:
+    std::map<Key, int> at_;
 };
 
 }  // namespace ds2coop::sceneplay

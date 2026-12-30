@@ -227,6 +227,27 @@ void* __fastcall MenuDetour(void* self, void* node, void* a3, void* a4) {
     return r;
 }
 
+// 0x156B980 (record B): its logo in the cargo lists. The game takes it from the kind of the order B+0x28 names; a guest's copy of
+// the host's cargo has none there and got the plain one (the owner, 2026-12-28). Asked with the host's order instead.
+using IconFn = void*(__fastcall*)(std::uint8_t kind);
+IconFn g_icon_of_kind = nullptr;
+Fn4 g_icon = nullptr;
+void* __fastcall IconDetour(void* b, void* a2, void* a3, void* a4) {
+    if (b && !Rd<std::uint64_t>(b, kOrder) && Rd<std::uint8_t>(Rd<const void*>(b, kItem), 0x48) != 1) {
+        const std::uint64_t id = Rd<std::uint64_t>(b, kId);
+        std::uint64_t link = floor::OrderLinkOf(id);
+        if (!link) link = floor::LostOrderOf(id).handle;
+        const std::uint8_t kind = OrderIconKind(link);
+        if (void* icon = kind ? g_icon_of_kind(kind) : nullptr) {
+            if (FirstTime((std::uint64_t{6} << 60) ^ id) && g_n_shown.fetch_add(1) < kMaxDetail)
+                LOG("[label] your copy %llX of the host's cargo: the lists show the logo of order %016llX (kind %u)",
+                    static_cast<unsigned long long>(id), static_cast<unsigned long long>(link), kind);
+            return icon;
+        }
+    }
+    return g_icon(b, a2, a3, a4);
+}
+
 // DSUIHoloName3DHUDLogic, vtable slot 10 (0x1681610): the floating holo names. Its logic resource ([this+8]) has
 // parts (+0x88 count, +0x90 array); each part's +0x20 is what it is attached to.
 void* __fastcall HoloDetour(void* self, void* a2, void* a3, void* a4) {
@@ -267,14 +288,19 @@ void Install(bool on) {
     if (a.lost_order_dtor) hook("mission_by_handle", a.mission_by_handle, &ByHandleDetour, &g_by_handle);
     hook("label_cargo_detail", a.label_cargo_detail, &DetailDetour, &g_detail);
     hook("label_menu_text", a.label_menu_text, &MenuDetour, &g_menu);
+    // Its last call, "jmp the logo of a kind", at +0xE9.
+    if (const char* at = static_cast<const char*>(a.cargo_icon); at && Rd<std::uint8_t>(at, 0xE9) == 0xE9) {
+        g_icon_of_kind = reinterpret_cast<IconFn>(const_cast<char*>(at) + 0xEE + Rd<std::int32_t>(at, 0xEA));
+        hook("cargo_icon", a.cargo_icon, &IconDetour, &g_icon);
+    }
     if (!on) {
-        LOG("[label] label_probe=0: the label probe is off (%d of 3 hooks stay on: the host's order cargo in the menu)", n);
+        LOG("[label] label_probe=0: the label probe is off (%d of 4 hooks stay on: the host's order cargo in the menu)", n);
         return;
     }
     hook("label_username_lookup", a.label_username_lookup, &LookupDetour, &g_lookup);
     hook("label_cargo_porters", a.label_cargo_porters, &PortersDetour, &g_porters);
     hook("label_holo_names", a.label_holo_names, &HoloDetour, &g_holo);
-    LOG("[label] label probe on: %d of 6 hooks (who shows player names, and what a cargo record carries)", n);
+    LOG("[label] label probe on: %d of 7 hooks (who shows player names, and what a cargo record carries)", n);
 }
 
 }  // namespace ds2coop::labelprobe

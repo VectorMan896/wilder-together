@@ -6,12 +6,12 @@
 namespace ds2coop::floor {
 
 // Only an explicitly tracked, live main-pool record can override the
-// display-copy filter. Do not alter a terminal or another real carrier.
+// display-copy filter (link 0: ordinary cargo). Do not alter a terminal or another real carrier.
 inline bool RecoverMission(std::span<char> out, std::span<const char, 64> ground,
                            std::uint64_t expected, std::uint64_t current, std::uint64_t link,
                            std::uint64_t current_link, std::uint32_t flags, bool body) {
     if (out.size() < 0x172 || !expected || expected == ~0ull || expected != current ||
-        !link || link == ~0ull || link != current_link || (flags & 0xA)) return false;
+        link == ~0ull || link != current_link || (flags & 0xA)) return false;
     std::uint64_t saved = 0;
     std::memcpy(&saved, out.data() + 0xD0, sizeof(saved));
     if (saved != expected || (body ? out[0x171] != 2 : out[0x171] != 1)) return false;

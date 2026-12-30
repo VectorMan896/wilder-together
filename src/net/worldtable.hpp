@@ -2,7 +2,7 @@
 // The host's orders and facilities as tables, for guests who visit its world (docs/re/join-leave.md): each game has the same
 // world there, so a difference that stays is a fault, and the guest's game is corrected. Pure logic, no sockets.
 // Message type 43, host -> guests only, not relayed, the whole table every kTableEveryMs. Little endian:
-//   [0] 43  [1] kind (1 orders, 2 facilities, 3 corpus, 4 roads and monorails)  [2] page  [3] pages (1..)  [4] rows (0..kTableRows)  [5] round u8  [6..9] world u32
+//   [0] 43  [1] kind (1 orders, 2 facilities, 3 corpus, 4 roads and monorails, 5 lost destinations)  [2] page  [3] pages (1..)  [4] rows (0..kTableRows)  [5] round u8  [6..9] world u32
 //   then rows x 13 bytes: key u64, value i32, level u8
 //   orders: key the handle, value kInProgress | kDone, level 0; one that is neither is left out
 //   corpus: key number / 32 + 1, value 32 entries, a set bit is open, level 0
@@ -22,7 +22,12 @@ inline constexpr std::uint8_t kMsgTable = 43;
 inline constexpr std::size_t kTableHeader = 10, kTableRow = 13, kTableRows = 83;
 inline constexpr std::uint64_t kTableEveryMs = 5000;
 inline constexpr std::int32_t kInProgress = 1, kDone = 2;
-enum class Table : std::uint8_t { orders = 1, facilities = 2, corpus = 3, tracks = 4 };
+enum class Table : std::uint8_t { orders = 1, facilities = 2, corpus = 3, tracks = 4, lost = 5 };
+
+// Optional display metadata. Never resolve a host per-save handle in the guest's mission registry.
+inline bool LostKey(std::uint64_t key) {
+    return ((key >> 32) & 63) == 7 && (key & 0x10000000u) && !(key & (0x1ffull << 52));
+}
 
 struct TableRow {
     std::uint64_t key = 0;
@@ -50,7 +55,7 @@ private:
         std::uint32_t world = 0;
         std::vector<std::optional<std::vector<TableRow>>> pages;
     };
-    std::array<Round, 4> rounds_;
+    std::array<Round, 5> rounds_;
 };
 
 // The keys whose rows differ, or that only one side has (a missing row is value 0, level 0).

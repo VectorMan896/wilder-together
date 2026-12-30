@@ -3,18 +3,14 @@
 #include <cstring>
 #include <windows.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
-#include <map>
-#include <string>
-#include <utility>
-#include <vector>
 
 #include "mod/backpack.hpp"
+#include "mod/creatures.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -214,76 +210,11 @@ void SandTick(unsigned long long now) {
     g_sandstorm = in;
 }
 
-// #47, log only: the chiral creatures that are on you, up to 8 entities in a list of their own; +0xF0 of the component is the
-// number of its state, in the order its init (0xF9D630) makes them.
-void CreatureTick(void* player, unsigned long long now) {
-    static const char* const kStates[] = {"none", "idle", "follows", "sticks to the camera", "sticks to you", "climbs up you",
-                                          "clings to you", "on your head", "on your face", "shaken off"};
-    static unsigned long long s_ms = 0;
-    static int s_logs = 0;
-    static std::map<void*, std::uint8_t> s_on;
-    const char* code = static_cast<const char*>(game::Get().player_creatures);
-    if (!player || !code || now - s_ms < 200) return;
-    s_ms = now;
-    std::int32_t rel = 0, count = 0;
-    const char* list = nullptr;
-    if (!game::ReadMemory(code + 17, &rel, sizeof(rel)) || !game::ReadMemory(code + 21 + rel, &list, sizeof(list)) || !list ||
-        !game::ReadMemory(list + 0x310, &count, sizeof(count)) || count < 0 || count > 8)
-        return;
-    std::map<void*, std::uint8_t> on;
-    for (int i = 0; i < count; ++i) {
-        void* e = nullptr;
-        std::uint8_t state = 0;
-        if (!game::ReadMemory(list + 0x2D0 + i * 8, &e, sizeof(e)) || !e) continue;
-        const char* comp = static_cast<const char*>(game::FindComponent(e, "DSPlayerChiralCreatureComponent"));
-        if (comp && game::ReadMemory(comp + 0xF0, &state, sizeof(state)) && state < std::size(kStates)) on[e] = state;
-    }
-    for (const auto& [e, state] : on)
-        if (const auto was = s_on.find(e); (was == s_on.end() || was->second != state) && s_logs++ < 400)
-            LOG("[creature] %p on you: %s -> %s (%d in all)", e, was == s_on.end() ? "new" : kStates[was->second], kStates[state], count);
-    for (const auto& [e, state] : s_on)
-        if (!on.contains(e) && s_logs++ < 400) LOG("[creature] %p on you: %s -> gone (%d left)", e, kStates[state], count);
-    s_on.swap(on);
-}
-
-// #47, log only: the creatures of the world, a swarm or a single one, each an entity with one of these.
-std::vector<void*> g_swarms;
-bool IsSwarm(void* e) { return game::FindComponent(e, "DSChiralCreatureComponent") || game::FindComponent(e, "DSSingleChiralCreatureComponent"); }
-
-void SwarmTick(void* player, bool loading, unsigned long long now) {
-    static bool s_loading = false, s_near = false;
-    static unsigned long long s_ms = 0;
-    static int s_logs = 0;
-    if (loading && !s_loading) g_swarms.clear();  // the load frees them
-    s_loading = loading;
-    game::WorldTransform me{}, t{};
-    if (!player || loading || now - s_ms < 10000 || s_logs >= 400 || !game::GetWorldTransform(player, &me)) return;
-    s_ms = now;
-    std::erase_if(g_swarms, [](void* e) { return !game::IsKindOf(e, ".?AVEntity@@") || !IsSwarm(e); });
-    std::vector<std::pair<double, std::string>> near_you;
-    for (void* e : g_swarms) {
-        if (!game::GetWorldTransform(e, &t)) continue;
-        const double d = std::hypot(t.pos[0] - me.pos[0], t.pos[1] - me.pos[1], t.pos[2] - me.pos[2]);
-        if (d > 80) continue;
-        char b[96];
-        std::snprintf(b, sizeof(b), "; %s at %.0f %.0f %.0f, %s", game::FindComponent(e, "DSChiralCreatureComponent") ? "swarm" : "single", t.pos[0], t.pos[1], t.pos[2],
-                      game::EntityVisible(e) ? "shown" : "not shown");
-        near_you.push_back({d, b});
-    }
-    if (near_you.empty() && !s_near) return;
-    s_near = !near_you.empty();
-    std::sort(near_you.begin(), near_you.end());
-    std::string s;
-    for (std::size_t i = 0; i < near_you.size() && i < 10; ++i) s += near_you[i].second;
-    ++s_logs;
-    LOG("[swarm] %zu within 80 m of you at %.0f %.0f %.0f (%zu in the world)%s", near_you.size(), me.pos[0], me.pos[1], me.pos[2], g_swarms.size(), s.c_str());
-}
-
 }  // namespace
 
-void NoteEntity(void* entity) {
-    if (IsSwarm(entity) && g_swarms.size() < 1024 && std::find(g_swarms.begin(), g_swarms.end(), entity) == g_swarms.end()) g_swarms.push_back(entity);
-}
+int Sandstorm() { return g_sandstorm; }
+
+void NoteEntity(void* entity) { creatures::NoteEntity(entity); }  // castload.cpp calls it here
 
 void Install() {
     const auto& a = game::Get();
@@ -387,9 +318,7 @@ void Tick(void* local_entity, unsigned long long now) {
     WheelTick(local_entity, gs, now);
     GearFlipTick(local_entity, now);
     if (local_entity) SandTick(now);
-    CreatureTick(local_entity, now);
     game::LogBackpackPlace(local_entity, now);
-    SwarmTick(local_entity, gs.loading, now);
     if (local_entity) game::HurtTick(local_entity, now);
 }
 

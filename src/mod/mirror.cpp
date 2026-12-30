@@ -18,6 +18,7 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/scanglow.hpp"
+#include "mod/wind_rules.hpp"
 
 namespace ds2coop::game {
 
@@ -246,6 +247,27 @@ void KeepHoodDown(void* player, bool down) {
     const bool folding = Read<std::uint32_t>(mc, kHoodState) != 0;
     Write32(gear, kAsked, folding);
     Write32(gear, kSeconds, folding ? 0x3F800000 : 0);
+}
+
+// +0x2D00 is the type the hood's update (0xEC53E0) took over from +0x2D01 when it put it on. For the mask it shows one of two
+// shields by bit 10 of slots 0x53 (open) and 0x54 (closed).
+int ShownMask(void* player) {
+    const char* mc = static_cast<const char*>(Read<void*>(player, 0x5720));
+    if (!mc) return -1;
+    const auto state = Read<std::uint32_t>(mc, kHoodState);
+    if (state == 0) return 0;
+    if (state != 2) return -1;
+    if (Read<std::uint8_t>(mc, 0x2D00) != 1) return 0;
+    const bool open = (Read<std::uint64_t>(mc, 0x840) >> 10 & 1) != 0, closed = (Read<std::uint64_t>(mc, 0x848) >> 10 & 1) != 0;
+    return open == closed ? -1 : wind::MaskLook(true, open);
+}
+
+void NoteOwnMask(void* player) {
+    static int s_last = 0, s_logs = 0;
+    const int look = ShownMask(player);
+    if (look < 0 || look == s_last || s_logs >= 60) return;
+    s_last = look, ++s_logs;
+    LOG("[mask] you: %s", look == 0 ? "off" : look == 1 ? "on, shield closed" : "on, shield open");
 }
 
 void ApplyHood(void* body, bool up, std::uint8_t type) {

@@ -24,6 +24,10 @@ void NoteSlotSyncDone(int number);
 // facts.cpp's hooks on the fact setters, before the game's: logged once installed. kind: 1 bool, 2 int, 3 enum.
 void NoteFact(int kind, std::uint64_t context, std::uint64_t fact, std::uint64_t value, const void* caller);
 
+// Whether the pages that scripts open are seen, and when one last opened the ring menu (the route tutorial), 0: never.
+bool SeesScriptPages();
+std::uint64_t RingPageMs();
+
 // Start-up thread, after game::Resolve and hooks::Init, before hooks::EnableAll. Each hook is optional.
 void Install(bool diagnostics);
 // Game thread, every frame (only does anything once installed).

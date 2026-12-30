@@ -22,7 +22,7 @@ void EncodeGear(const Gear& gear, std::uint8_t out[kGearSize]) {
     }
     if (gear.flags & Gear::kHasEquip) {
         out[48] = gear.exo;
-        out[49] = static_cast<std::uint8_t>((gear.exo_light ? 1 : 0) | (gear.mask_light ? 2 : 0));
+        out[49] = static_cast<std::uint8_t>((gear.exo_light ? 1 : 0) | (gear.mask_light ? 2 : 0) | (gear.mask_open ? 4 : 0));
         out[50] = gear.exo_wear;
         out[51] = gear.mask_wear;
     }
@@ -60,7 +60,7 @@ bool DecodeGear(std::span<const std::uint8_t> in, Gear* out) {
     const bool pitch = (in[1] & Gear::kHasScanDir) && (shown & Gear::kFlashlight);
     if ((in[1] & ~kKnown) || (in[40] & ~0x0F) || in[41] > Gear::kColours || (in[46] & ~0x0F) || (in[47] && !pitch)) return false;
     if (!(in[1] & Gear::kHasLights) && in[46]) return false;
-    if (in[49] & ~3) return false;
+    if (in[49] & ~7) return false;
     if (!(in[1] & Gear::kHasEquip) && (in[48] || in[49] || in[50] || in[51])) return false;
     if (in[1] & Gear::kHasLook) {
         if (in[42] > 8 || in[43] > 15) return false;
@@ -79,7 +79,7 @@ bool DecodeGear(std::span<const std::uint8_t> in, Gear* out) {
     g.colour = in[41];
     g.suit = in[42], g.camo = in[43], g.hair = in[44], g.skeleton = in[45];
     g.suit_light = in[46] & 3, g.battery_light = (in[46] >> 2) & 3;
-    g.exo = in[48], g.exo_light = (in[49] & 1) != 0, g.mask_light = (in[49] & 2) != 0;
+    g.exo = in[48], g.exo_light = (in[49] & 1) != 0, g.mask_light = (in[49] & 2) != 0, g.mask_open = (in[49] & 4) != 0;
     g.exo_wear = in[50], g.mask_wear = in[51];
     g.scan_yaw = static_cast<std::uint16_t>(in[52] | in[53] << 8);
     g.equip_shown = shown;

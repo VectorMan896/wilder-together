@@ -12,10 +12,34 @@
 //   - Both of you have the same piece (taken at the same moment): logged, nothing moved; your own stays yours.
 // Everything it does is logged ([sharedcargo]).
 #include <cstdint>
+#include <vector>
 
 namespace ds2coop::sharedcargo {
 
 // Game thread, every frame (after floor::Tick). `entity`: the local player's character (null while loading or dead).
 void Tick(void* entity, std::uint64_t now);
+
+// Game thread: this game has its own copy of a piece of that order put away for another player, so their hand-in is repeated here (3.) and
+// finishes the order with its cargo.
+bool HandsInToo(std::uint64_t handle);
+// Game thread: the game refused that hand-in here, it is not tried again.
+bool HandInRefused(std::uint64_t handle);
+
+// A piece of another player's hand-in that waits here. `group`: what is handed in together (its first piece's number).
+struct WaitingPiece {
+    std::size_t group = 0;
+    bool here = false;           // this game has its record
+    std::uint64_t next = 0;      // tried again from then
+};
+// The first group with all its pieces here that may be tried now, or -1: one that waits for a record or a second try holds up no other.
+inline int NextHandIn(const std::vector<WaitingPiece>& all, std::uint64_t now) {
+    for (std::size_t g = 0; g < all.size(); ++g) {
+        if (all[g].group != g) continue;
+        bool ok = true;
+        for (const WaitingPiece& w : all) ok &= w.group != g || (w.here && w.next <= now);
+        if (ok) return static_cast<int>(g);
+    }
+    return -1;
+}
 
 }  // namespace ds2coop::sharedcargo

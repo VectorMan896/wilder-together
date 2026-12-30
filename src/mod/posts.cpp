@@ -5,6 +5,7 @@
 #include "mod/storage.hpp"
 #include "mod/floor.hpp"
 #include "mod/bodies_logic.hpp"
+#include "mod/edition.hpp"
 #include "mod/constructprobe.hpp"
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -26,7 +28,9 @@
 #include "mod/log.hpp"
 #include "mod/session.hpp"
 #include "mod/visit.hpp"
+#include "mod/worldsync.hpp"
 #include "net/posts.hpp"
+#include "net/structures.hpp"
 
 namespace ds2coop::posts {
 namespace {
@@ -50,8 +54,10 @@ constexpr std::size_t kId = 0x18, kItem = 0x38, kPos = 0x40, kState = 0x83, kCas
 // keeps for a record's node, MULE node handles can differ between saves. A slot: +0 slot type, +8 its node.
 constexpr std::size_t kNodeCarrier = 0x10, kNodeKey = 0x18, kNodeId = 0x20, kNodeParent = 0x40, kSlotNode = 0x8;
 // A box: a postbox (7), or a station's terminal (8; ids the same on every PC, logs 2026-12-22 to 12-24: 53 seen by two PCs).
-// Of a box only the shared locker (Public 0x1C) is shared; its Private one and the rest stay each player's.
-constexpr std::uint8_t kCarrierPost = 7, kCarrierStation = 8, kCarrierMulePost = 9, kSlotPublic = 0x1C;
+// Of a box both lockers are shared, Public and Private (the owner, 2026-12-28: a guest plays in a copy of the host's world, so a private
+// piece taken there was there twice); its other slots are not.
+constexpr std::uint8_t kCarrierPost = 7, kCarrierStation = 8, kCarrierMulePost = 9;
+constexpr std::uint8_t kCarrierMineShelf = 23;  // a mine's output, not shared: only watched (docs/re/mines.md)
 constexpr bool IsBox(std::uint8_t carrier) { return carrier == kCarrierPost || carrier == kCarrierStation; }
 constexpr double kHostRadius = 300, kGuestRadius = 200;
 constexpr ULONGLONG kPollMs = 1000, kSettleMs = 4000, kViewFreshMs = 4000;
@@ -133,7 +139,9 @@ void* ById(void* mgr, std::uint64_t id) {
 // Whether this slot is one the players share.
 bool SharedSlot(const void* slot) {
     const auto c = Rd<std::uint8_t>(Rd<void*>(slot, kSlotNode), kNodeCarrier);
-    return c == kCarrierMulePost || (IsBox(c) && Rd<std::uint8_t>(slot, 0) == kSlotPublic);
+    if (c == kCarrierMulePost) return true;
+    const auto type = Rd<std::uint8_t>(slot, 0);
+    return IsBox(c) && (type == kSlotPublic || (type == kSlotPrivate && (session::MyPlayer() == 0 || visit::Here())));
 }
 
 // A box a player built has an id of its own on each PC, and two can have the same: the host's key says 1 in `node`, a guest's
@@ -149,6 +157,11 @@ net::PostKey KeyOf(const void* node) {
     if (!IsBox(Rd<std::uint8_t>(node, kNodeCarrier))) k.node = Rd<std::uint64_t>(node, kNodeKey);
     else if (constructprobe::IsBuiltBox(k.id)) k.node = g_host ? kBuiltHost : kBuiltHere;
     return k;
+}
+// The key of the post this slot is: a box has one for each locker, KeyOf is its Public one's.
+net::PostKey SlotKey(const void* slot) {
+    const void* node = Rd<const void*>(slot, kSlotNode);
+    return IsBox(Rd<std::uint8_t>(node, kNodeCarrier)) ? LockerKey(KeyOf(node), Rd<std::uint8_t>(slot, 0)) : KeyOf(node);
 }
 
 // One post of this world: its slot, and the pieces in it.
@@ -167,6 +180,9 @@ struct LocalPost {
     bool ambiguous = false;
 };
 
+// Test tools: what lies on the mines' shelves, id -> the shelf's node id, from the last scan.
+std::map<std::uint64_t, std::uint32_t> g_on_shelves;
+
 // Every record in a post or MULE post slot, by post. Reads only.
 bool Scan(void* mgr, std::map<net::PostKey, LocalPost>& out) {
     std::vector<void*> recs;
@@ -181,14 +197,16 @@ bool Scan(void* mgr, std::map<net::PostKey, LocalPost>& out) {
     }
     if (recs.empty()) return false;
     std::unordered_set<void*> seen;
+    g_on_shelves.clear();
     for (void* b : recs) {
         if (!b || Rd<std::uint8_t>(b, kState) != 2 || (Rd<std::uint32_t>(b, kFlags) & 0xA)) continue;
         void* slot = Rd<void*>(b, kSlot);
         void* node = Rd<void*>(slot, kSlotNode);
         const std::uint8_t carrier = Rd<std::uint8_t>(node, kNodeCarrier);
+        if (kDevTools && carrier == kCarrierMineShelf) g_on_shelves[Rd<std::uint64_t>(b, kId)] = KeyOf(node).id;
         if (!SharedSlot(slot)) continue;
         if (!seen.insert(b).second || ById(mgr, Rd<std::uint64_t>(b, kId)) != b) continue;
-        LocalPost& p = out[KeyOf(node)];
+        LocalPost& p = out[SlotKey(slot)];
         if (!p.node) {
             p.node = node, p.slot = slot, p.slot_type = Rd<std::uint8_t>(slot, 0), p.carrier = carrier;
             game::ReadMemory(static_cast<char*>(b) + kPos, p.pos, sizeof(p.pos));
@@ -209,7 +227,9 @@ void* NodeByKey(void* mgr, const net::PostKey& key) {
         for (std::int32_t i = 0; list && i < n && i < 8192; ++i) {
             void* node = Rd<void*>(list, std::size_t(i) * 8);
             const std::uint8_t c = Rd<std::uint8_t>(node, kNodeCarrier);
-            if ((IsBox(c) || c == kCarrierMulePost) && KeyOf(node) == key) return node;
+            if (!IsBox(c) && c != kCarrierMulePost) continue;
+            const auto k = KeyOf(node);
+            if (k == key || (IsBox(c) && LockerKey(k, kSlotPrivate) == key)) return node;
         }
     }
     return nullptr;
@@ -231,6 +251,13 @@ std::string KeyText(const net::PostKey& k) {
 }
 
 // ---- State ----
+// Menu callbacks may run under the cargo lock. This lock protects values only.
+std::mutex g_labels_mu;
+// Neither has a time limit: both stand still while a menu is open here.
+std::map<std::uint64_t, std::uint64_t> g_labels;  // the link of a piece made here
+std::map<std::uint64_t, std::uint32_t> g_destinations;
+std::uint32_t g_label_world = 0;
+
 std::mutex g_guard;
 Claims g_claims;
 struct Binding {
@@ -249,6 +276,8 @@ net::PostKey WireKey(net::PostKey local) {
 // only this world has them, so the guest takes them freely (the MULE case, 2026-12-11). A piece put in later is
 // not here: it waits for the host's copy and its binding, then goes through a reservation.
 std::map<std::uint64_t, net::PostKey> g_originals;
+// Guest: pieces in boxes that are the host's, or on their way to it: not free to take until they mirror a piece of the host's.
+std::unordered_set<std::uint64_t> g_waiting;
 std::map<std::uint64_t, Request> g_requests;
 std::uint32_t g_ticket = 0, g_epoch[4]{};
 bool g_hook = false;
@@ -306,6 +335,8 @@ std::map<net::PostKey, ULONGLONG> g_host_post_ms;
 std::set<net::PostKey> g_host_keys;  // the host's posts near this guest that hold anything
 ULONGLONG g_host_keys_ms = 0;
 std::unordered_set<std::uint64_t> g_made;  // local ids the mod made (never sent as PUT)
+std::unordered_set<std::uint64_t> g_copied;  // what lay in the boxes when this copy of the host's world stood: the host's
+bool g_copied_known = false;
 // Guest: pieces asked for that did not show within kMakeWaitMs; deleted if they show up later (a second one was
 // asked for meanwhile: kept, it would be doubled in the post). Forgotten after 5 minutes.
 std::unordered_map<std::uint64_t, ULONGLONG> g_late;
@@ -316,6 +347,7 @@ struct MoveIn {
     std::uint64_t id;
     net::PostKey key;
     std::uint8_t slot_type;
+    bool seen = false;  // it appeared, and a poll was made for it at once
 };
 std::vector<MoveIn> g_move_in;
 // Guest: host pieces MULEs took from you, asked into the host's post: your copy -> last asked, tries. Not takeable
@@ -335,7 +367,56 @@ struct PostLocation {
 std::map<net::PostKey, PostLocation> g_locations;
 std::map<net::PostKey, std::string> g_pair_report;
 
+// Test tools: the mines' shelves here and at the host, and how each piece leaves one: by the cargo menu (a take the host can decide,
+// as in a locker) or by hand (one nobody is asked about). docs/re/mines.md says what is built from it.
+struct Shelf {
+    std::uint32_t list_id = 0;
+    int pieces = 0, sum = 0, host_pieces = -1, host_sum = 0;  // host_*: under g_guard
+    std::string said;
+};
+std::map<std::uint32_t, Shelf> g_shelves;
+std::map<std::uint64_t, std::uint32_t> g_shelf_before;
+
+void WatchShelves(void* mgr, ULONGLONG since_menu) {
+    static int s_lines = 0;
+    for (const auto& [id, node] : g_shelf_before) {
+        if (g_on_shelves.contains(id) || s_lines++ >= 300) continue;
+        void* b = ById(mgr, id);
+        void* to = Rd<void*>(Rd<void*>(b, kSlot), kSlotNode);
+        char where[40] = "nowhere: it is gone";
+        if (b) std::snprintf(where, sizeof(where), to ? "carrier %u" : "the ground", Rd<std::uint8_t>(to, kNodeCarrier));
+        LOG("[mine] shelf %08X: piece %llX left it for %s, the cargo menu was open %llu ms ago", node, static_cast<unsigned long long>(id), where,
+            static_cast<unsigned long long>(since_menu));
+    }
+    g_shelf_before = g_on_shelves;
+    std::vector<net::ListItem> items;
+    std::lock_guard lock(g_guard);
+    for (auto& [node, s] : g_shelves) s.pieces = s.sum = 0;
+    for (const auto& [id, node] : g_on_shelves) {
+        Shelf& s = g_shelves[node];
+        ++s.pieces, s.sum ^= static_cast<int>((id ^ (id >> 23) ^ (id >> 41)) & 0x7FFFFF);
+    }
+    for (auto& [node, s] : g_shelves) {
+        char now[120];
+        if (g_host) {
+            if (!s.list_id) s.list_id = worldsync::NewId();
+            items.push_back({s.list_id, 0, {net::StationEvent({net::kMineShelf, 0, node, {s.pieces, s.sum}})}});
+            std::snprintf(now, sizeof(now), "%d piece(s)", s.pieces);
+        } else if (s.host_pieces < 0) {
+            std::snprintf(now, sizeof(now), "%d piece(s) here, the host has said nothing of it", s.pieces);
+        } else {
+            std::snprintf(now, sizeof(now), "%d piece(s) here, %d at the host: %s", s.pieces, s.host_pieces,
+                          s.pieces == s.host_pieces && s.sum == s.host_sum ? "the same ones" : "NOT the same");
+        }
+        if (s.said != now && s_lines++ < 300) LOG("[mine] shelf %08X: %s", node, now);
+        s.said = now;
+    }
+    if (g_host && !items.empty()) worldsync::Publish(worldsync::kShelves, items);
+}
+
 void Reset() {
+    Destinations(0, {});
+    g_shelves.clear(), g_shelf_before.clear();
     g_locations.clear();
     g_pair_report.clear();
     {
@@ -344,6 +425,7 @@ void Reset() {
         g_shared_posts.clear();
         g_aliases.clear();
         g_originals.clear();
+        g_waiting.clear();
         g_stowing.clear();
         for (auto& [id, r] : g_requests)
             if (r.op.kind == net::PostOpKind::reserve) r.op.kind = net::PostOpKind::cancel;
@@ -354,6 +436,7 @@ void Reset() {
     g_deposits.clear();
     g_host_makes.clear(), g_gposts.clear(), g_host_posts.clear(), g_host_post_ms.clear(), g_host_keys.clear();
     g_host_keys_ms = 0, g_made.clear(), g_to_delete.clear(), g_late.clear();
+    g_copied.clear(), g_copied_known = false;
 }
 
 // One node may be in both registration lists and the live scan.
@@ -384,12 +467,22 @@ void* VerifiedSlot(void* node, std::uint8_t type) {
 // Advertise the last withdrawal explicitly. Never infer empty from an unloaded node.
 void IncludeEmpty(void* mgr, std::map<net::PostKey, LocalPost>& posts) {
     for (const auto& [key, p] : posts)
-        if (p.carrier == kCarrierMulePost && !p.ambiguous)
+        if ((p.carrier == kCarrierMulePost || IsBox(p.carrier)) && !p.ambiguous)
             g_locations.try_emplace(key, PostLocation{p.slot_type, {p.pos[0], p.pos[1], p.pos[2]}, {}});
     if (g_locations.empty()) return;
     const auto nodes = MuleNodes(mgr, posts);
     for (const auto& [key, loc] : g_locations) {
-        if (posts.contains(key) || !nodes.contains(key.id)) continue;
+        if (posts.contains(key)) continue;
+        // A box: the game keeps the pieces of every box of the world, near or not, so one without any is empty.
+        if (void* node = nodes.contains(key.id) ? nullptr : NodeByKey(mgr, key)) {
+            if (void* slot = VerifiedSlot(node, loc.type)) {
+                auto& p = posts[key];
+                p.node = node, p.slot = slot, p.slot_type = loc.type, p.carrier = Rd<std::uint8_t>(node, kNodeCarrier);
+                std::copy(loc.pos.begin(), loc.pos.end(), p.pos);
+            }
+            continue;
+        }
+        if (!nodes.contains(key.id)) continue;
         for (void* node : nodes.at(key.id)) {
             if (KeyOf(node) != key) continue;
             void* slot = VerifiedSlot(node, loc.type);
@@ -481,9 +574,8 @@ void HostOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, ULONGLONG now)
                 net::PostOp reply = o;
                 reply.kind = net::PostOpKind::receipt;
                 void* record = ById(mgr, o.host_id);
-                void* node = Rd<void*>(Rd<void*>(record, kSlot), kSlotNode);
                 const bool there = it != posts.end() && !it->second.ambiguous && SharedSlot(Rd<void*>(record, kSlot)) &&
-                    KeyOf(node) == o.key && !(Rd<std::uint32_t>(record, kFlags) & 0xA) &&
+                    SlotKey(Rd<void*>(record, kSlot)) == o.key && !(Rd<std::uint32_t>(record, kFlags) & 0xA) &&
                     std::any_of(it->second.pieces.begin(), it->second.pieces.end(),
                                 [&](const Piece& x) { return x.id == o.host_id; });
                 const bool order = Rd<std::uint64_t>(record, kLink) != 0 && floor::IsHost();
@@ -524,7 +616,7 @@ void HostOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, ULONGLONG now)
                     continue;
                 }
                 void* node = it != posts.end() ? it->second.node : NodeByKey(mgr, o.key);
-                if (!node && o.key.node == kBuiltHost) continue;  // the box was taken away: the guest keeps its piece
+                if (!node && BuiltLocker(o.key, kBuiltHost)) continue;  // the box was taken away: the guest keeps its piece
                 const bool mule = node && Rd<std::uint8_t>(node, kNodeCarrier) == kCarrierMulePost;
                 const auto answer = [&](std::uint64_t made) {
                     if (!mule) return;
@@ -660,7 +752,7 @@ void CountBoxes(const std::map<net::PostKey, LocalPost>& posts, ULONGLONG now) {
     std::lock_guard lock(g_guard);
     g_box_holds.clear(), g_box_ms = now;
     for (const auto& [key, p] : posts) {
-        if (!IsBox(p.carrier) || (key.node != kBuiltHost && key.node != kBuiltHere)) continue;
+        if (!IsBox(p.carrier) || (!BuiltLocker(key, kBuiltHost) && !BuiltLocker(key, kBuiltHere))) continue;
         BoxHolds& h = g_box_holds[key.id];
         for (const Piece& x : p.pieces) ++h.pieces, h.unshared += !g_bindings.contains(x.id);
     }
@@ -668,15 +760,16 @@ void CountBoxes(const std::map<net::PostKey, LocalPost>& posts, ULONGLONG now) {
 
 // Host: every built box goes out, an empty one too: the guests know it only by this.
 void IncludeBuilt(void* mgr, std::map<net::PostKey, LocalPost>& posts) {
-    for (const auto& b : constructprobe::BuiltBoxes()) {
-        const net::PostKey key{b.node, kBuiltHost};
+    for (const auto& b : constructprobe::BuiltBoxes())
+    for (const std::uint8_t type : kLockers) {
+        const net::PostKey key = LockerKey({b.node, kBuiltHost}, type);
         auto it = posts.find(key);
         if (it == posts.end()) {
             void* node = NodeByKey(mgr, key);
-            void* slot = VerifiedSlot(node, kSlotPublic);
+            void* slot = VerifiedSlot(node, type);
             if (!slot) continue;
             it = posts.emplace(key, LocalPost{}).first;
-            it->second.node = node, it->second.slot = slot, it->second.slot_type = kSlotPublic;
+            it->second.node = node, it->second.slot = slot, it->second.slot_type = type;
             it->second.carrier = Rd<std::uint8_t>(node, kNodeCarrier);
         }
         std::copy(std::begin(b.pos), std::end(b.pos), it->second.pos);
@@ -686,22 +779,23 @@ void IncludeBuilt(void* mgr, std::map<net::PostKey, LocalPost>& posts) {
 // Guest: this world's built boxes under the key of the host's at the same place. One the host does not have is only yours.
 void PairBuilt(void* mgr, std::map<net::PostKey, LocalPost>& posts, Aliases* aliases, ULONGLONG now) {
     const bool fresh = g_host_keys_ms && now - g_host_keys_ms <= kViewFreshMs;
-    for (const auto& b : constructprobe::BuiltBoxes()) {
-        const net::PostKey local{b.node, kBuiltHere};
+    for (const auto& b : constructprobe::BuiltBoxes())
+    for (const std::uint8_t type : kLockers) {
+        const net::PostKey local = LockerKey({b.node, kBuiltHere}, type), wanted = LockerKey({0, kBuiltHost}, type);
         auto found = posts.extract(local);
         if (!fresh) continue;
         for (const net::PostKey& key : g_host_keys) {
             const auto v = g_host_posts.find(key);
-            if (key.node != kBuiltHost || v == g_host_posts.end() || !IsBox(v->second.carrier) || Dist(b.pos, v->second.pos) > 0.7) continue;
+            if (key.node != wanted.node || v == g_host_posts.end() || !IsBox(v->second.carrier) || Dist(b.pos, v->second.pos) > 0.7) continue;
             if (found) {
                 found.key() = key;
                 posts.insert(std::move(found));
             } else {
                 void* node = NodeByKey(mgr, local);
-                void* slot = VerifiedSlot(node, kSlotPublic);
+                void* slot = VerifiedSlot(node, type);
                 if (!slot) break;
                 LocalPost& p = posts[key];
-                p.node = node, p.slot = slot, p.slot_type = kSlotPublic, p.carrier = Rd<std::uint8_t>(node, kNodeCarrier);
+                p.node = node, p.slot = slot, p.slot_type = type, p.carrier = Rd<std::uint8_t>(node, kNodeCarrier);
             }
             std::copy(std::begin(b.pos), std::end(b.pos), posts.at(key).pos);
             aliases->emplace(local, key);
@@ -767,7 +861,8 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
             continue;
         }
         gp.no_post_logged = 0;
-        const bool mule_post = here.carrier == kCarrierMulePost;
+        const bool mule_post = here.carrier == kCarrierMulePost, box = IsBox(here.carrier);
+        const auto ordered = [](const void* b) { return Rd<std::uint64_t>(b, kLink) != 0; };
         std::unordered_map<std::uint64_t, const Piece*> local;
         for (const Piece& x : here.pieces) local[x.id] = &x;
         if (!gp.first_seen) gp.first_seen = now;
@@ -838,7 +933,7 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
                 void* record = ById(mgr, m.local);
                 // A copy of a built box that was made again: the pieces in the old one went with it.
                 if (record) m.lost_ms = 0;
-                else if (key.node == kBuiltHost && here.slot) {
+                else if (BuiltLocker(key, kBuiltHost) && here.slot) {
                     if (!m.lost_ms) m.lost_ms = now;
                     if (now - m.lost_ms > 10000) {
                         g_made.erase(m.local);
@@ -856,6 +951,7 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
                 // The reservation service retries TAKE until the host acknowledges.
                 gp.taken[it->first] = now;
                 g_made.erase(m.local);  // yours now: shared again if MULEs take it
+                g_copied.erase(m.local);  // or if you put it into a box
                 if (m.link) floor::AdoptTaken(it->first, m.local, m.link);
                 it = gp.mirrors.erase(it);
                 continue;
@@ -877,13 +973,14 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
             const bool complete = gone && host_has && host.size() < net::kPostPiecesMax &&
                                   g_host_keys.size() < net::kPostKeysMax;
             const bool confirmed = !mule || MissingTwice(complete, g_host_post_ms[key], gp.missing[it->first]);
-            const bool pairedLoot = mule && !m.made && CampStock(local.at(m.local)->b, m.local);
+            // Or the copy of the host's piece in a box: its order would fail without it, so order cargo stays (the host refuses it).
+            const bool pairedLoot = !m.made && (mule ? CampStock(local.at(m.local)->b, m.local) : box && !ordered(local.at(m.local)->b));
             if (gone && (!confirmed || !MayRemoveMirror(m.made || pairedLoot, host_has, host.size(), false))) {
                 mapped_local.insert(m.local), ++it;
                 continue;
             }
             if (!host_ids.count(it->first)) {
-                g_to_delete.push_back({m.local, key, !m.made});
+                g_to_delete.push_back({m.local, key, mule && !m.made});
                 if (mule) {
                     gp.taken[it->first] = now;
                     gp.old.erase(m.local);
@@ -902,13 +999,20 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
             if (const auto m = gp.mirrors.find(h.host_id); m != gp.mirrors.end()) m->second.link = h.link;
             if (gp.mirrors.count(h.host_id) || gp.taken.count(h.host_id)) continue;
             const Piece* found = nullptr;
-            for (const Piece& x : here.pieces)
-                if (!mapped_local.count(x.id) && MatchStock(x.name, x.a, h, here.carrier == kCarrierMulePost,
-                    storage::WasCarried(x.b) || g_deposits.contains(x.id) || Rd<std::uint64_t>(x.b, 0x28) != 0,
-                    floor::StoredMirror(x.id) != floor::StorageAccess::untracked)) {
-                    found = &x;
-                    break;
+            if (const auto same = local.find(h.host_id); box && same != local.end() && !mapped_local.count(h.host_id) &&
+                g_copied.contains(h.host_id) && same->second->name == h.name)
+                found = same->second;  // the very piece, as it came with the copy
+            // By name: a piece put in here first; one of the copy only if the host's box does not have that very one.
+            for (const bool copied : {false, true}) {
+                for (const Piece& x : here.pieces) {
+                    if (found || mapped_local.count(x.id)) continue;
+                    if (box && (g_copied.contains(x.id) != copied || (copied && host_ids.count(x.id)))) continue;
+                    if (MatchStock(x.name, x.a, h, here.carrier == kCarrierMulePost,
+                                   storage::WasCarried(x.b) || g_deposits.contains(x.id) || Rd<std::uint64_t>(x.b, 0x28) != 0,
+                                   floor::StoredMirror(x.id) != floor::StorageAccess::untracked))
+                        found = &x;
                 }
+            }
             if (found) {
                 gp.mirrors[h.host_id] = {found->id, g_made.contains(found->id), 0, h.link};
                 if (here.carrier == kCarrierMulePost) {
@@ -934,7 +1038,7 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
         // 3. Pieces of ours that mirror nothing: new ones were put in here (PUT), originals are preserved. Not in a MULE
         // box: each game fills it by chance, so what only this one rolled goes, and the box is the host's (the owner,
         // 2026-12-20). Deleting a lost parcel ends its order as broken cargo, the game's own way (docs/re/posts-sync.md).
-        const bool whole = mule_post && host_has && host.size() < net::kPostPiecesMax && g_host_keys.size() < net::kPostKeysMax;
+        const bool whole = (mule_post || box) && host_has && host.size() < net::kPostPiecesMax && g_host_keys.size() < net::kPostKeysMax;
         for (const Piece& x : here.pieces) {
             if (mapped_local.count(x.id) || g_made.count(x.id)) continue;
             const bool stolen = Stolen(x, mule_post);
@@ -942,7 +1046,18 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
                 if (now - gp.put[x.id] > (stolen ? 5000u : 15000u)) gp.put.erase(x.id);  // no answer: sent again next poll
                 continue;
             }
-            if (gp.old.count(x.id)) {  // a remote snapshot never owns our originals, a MULE box's untouched stock aside
+            const auto unmatched = box ? Unmatched(g_copied.contains(x.id), ordered(x.b)) : BoxPiece::keep;
+            if (box) {
+                if (unmatched == BoxPiece::keep) continue;
+                if (unmatched == BoxPiece::check_gone) {
+                    if (!MissingTwice(whole, g_host_post_ms[key], gp.extra[x.id])) continue;
+                    LOG("[posts] %llX (name %08X) in post %s is not in the host's any more: taken out",
+                        static_cast<unsigned long long>(x.id), x.name, KeyText(key).c_str());
+                    g_to_delete.push_back({x.id, key, false});
+                    gp.extra.erase(x.id);
+                    continue;
+                }
+            } else if (gp.old.count(x.id)) {  // a remote snapshot never owns our originals, a MULE box's untouched stock aside
                 if (!MissingTwice(whole && CampStock(x.b, x.id), g_host_post_ms[key], gp.extra[x.id])) continue;
                 LOG("[posts] %llX (name %08X, order %016llX) in MULE post %s is not in the host's: taken out",
                     static_cast<unsigned long long>(x.id), x.name,
@@ -952,7 +1067,7 @@ void GuestOps(void* mgr, std::map<net::PostKey, LocalPost>& posts, const double 
                 continue;
             }
             if (floor::StoredMirror(x.id) != floor::StorageAccess::untracked) continue;  // step 0
-            if (!stolen && !MayDeposit(here.carrier == kCarrierMulePost, g_deposits.contains(x.id) || storage::WasCarried(x.b),
+            if (!box && !stolen && !MayDeposit(here.carrier == kCarrierMulePost, g_deposits.contains(x.id) || storage::WasCarried(x.b),
                             floor::StoredMirror(x.id) != floor::StorageAccess::untracked)) {
                 // This world's own, like an original: the guest takes it back freely.
                 gp.old.insert(x.id);
@@ -1011,10 +1126,17 @@ void SetMoveHook(bool installed) {
     g_hook = installed;
 }
 
-net::PostKey KeyOfNode(const void* node) { return KeyOf(node); }
+bool Shared(const void* slot) { return SharedSlot(slot); }
+void HostShelf(std::uint32_t node, int pieces, int sum) {
+    if (!kDevTools) return;
+    std::lock_guard lock(g_guard);
+    Shelf& s = g_shelves[node];
+    s.host_pieces = pieces, s.host_sum = sum;
+}
+net::PostKey KeyOfSlot(const void* slot) { return SlotKey(slot); }
 
 bool NotInSave(std::uint64_t id, std::uint32_t node, std::uint32_t slot_type) {
-    if ((slot_type & 0xFF) != kSlotPublic) return false;
+    if ((slot_type & 0xFF) != kSlotPublic && (slot_type & 0xFF) != kSlotPrivate) return false;
     std::lock_guard lock(g_guard);
     const auto i = g_not_saved.find(id);
     return i != g_not_saved.end() && i->second == node;
@@ -1052,6 +1174,7 @@ bool CheckMove(int player, const net::PostKey& localPost, std::uint64_t local, b
     const auto i = g_bindings.find(local);
     // A previous pickup is not authority to take a shared record again.
     if (i == g_bindings.end()) {
+        if (g_waiting.contains(local)) return false;
         const auto o = g_originals.find(local);
         return MayTakeUnbound(own, g_requests.contains(local), g_shared_posts.contains(post),
                               o != g_originals.end() && o->second == post);
@@ -1102,7 +1225,7 @@ void GuestReservations(void* mgr, bool menu, ULONGLONG now) {
                 const bool body = node && (Rd<std::uint32_t>(node, kNodeId) & bodies::kBodyIdBit) &&
                                   node != Rd<void*>(mgr, 0x24288) && node != Rd<void*>(mgr, 0x24290);
                 const bool post = SharedSlot(Rd<void*>(record, kSlot));
-                r.Observe(post && WireKey(KeyOf(node)) == r.op.key, TakenToCarrier(node, post, body));
+                r.Observe(post && WireKey(SlotKey(Rd<void*>(record, kSlot))) == r.op.key, TakenToCarrier(node, post, body));
                 if (r.op.kind == net::PostOpKind::take) g_bindings.erase(id);
             }
             if (r.Allowed() || (r.sent && now - r.sent < 750)) continue;
@@ -1115,6 +1238,11 @@ void GuestReservations(void* mgr, bool menu, ULONGLONG now) {
         LOG("[posts] %s %llX ticket %u", op.kind == net::PostOpKind::reserve ? "reserve" :
             op.kind == net::PostOpKind::cancel ? "cancel" : "take", static_cast<unsigned long long>(op.host_id), op.ticket);
     }
+}
+
+bool Takes(int slot, std::uint64_t id) {
+    std::lock_guard lock(g_guard);
+    return g_claims.HeldBy(slot, id);
 }
 
 // The menu asks once per press whether the move may go, but the host's answer takes 0.1 to 0.7 s: every first press
@@ -1140,6 +1268,30 @@ bool AwaitGrants(unsigned ms) {
     }
 }
 
+void Destinations(std::uint32_t world, std::span<const net::TableRow> rows) {
+    std::lock_guard lock(g_labels_mu);
+    if (g_label_world != world) g_labels.clear();
+    g_label_world = world;
+    g_destinations.clear();
+    for (const auto& row : rows) g_destinations[row.key] = static_cast<std::uint32_t>(row.value);
+}
+
+std::uint64_t DisplayLink(std::uint64_t local) {
+    if (!visit::Here() || !local) return 0;
+    std::lock_guard lock(g_labels_mu);
+    const auto it = g_labels.find(local);
+    if (!g_label_world || g_label_world != session::World() || it == g_labels.end()) return 0;
+    return it->second;
+}
+
+std::uint32_t Destination(std::uint64_t handle) {
+    if (!visit::Here() || !net::LostKey(handle)) return 0;
+    std::lock_guard lock(g_labels_mu);
+    const auto it = g_destinations.find(handle);
+    if (!g_label_world || g_label_world != session::World() || it == g_destinations.end()) return 0;
+    return it->second;
+}
+
 void Tick(void* local_entity, unsigned long long now) {
     if (g_off) return;
     const auto& a = Get();
@@ -1147,7 +1299,8 @@ void Tick(void* local_entity, unsigned long long now) {
         !a.baggage_slot_by_type || !a.baggage_item_by_name || !a.baggage_manager || !a.menu_work_global)
         return;
     if (game::InPartnerScope()) return;
-    const bool wanted = session::Active() && session::PartnerConnected() && session::MyPlayer() >= 0 && !visit::Apart();
+    const bool wanted = session::Active() && session::PartnerConnected() && session::MyPlayer() >= 0 && !visit::Apart() &&
+                        (session::MyPlayer() == 0 || visit::Here());  // a guest's boxes: only in the copy of the host's world
     if (!wanted) {
         if (g_active) {
             LOG("[posts] off (not connected)");
@@ -1222,13 +1375,26 @@ void Tick(void* local_entity, unsigned long long now) {
     if (menu) menu_ms = now;
     if (!g_host) GuestReservations(mgr, menu != 0 || now - menu_ms < 300, now);
     if (!g_host && now - menu_ms < 300) return;
-    if (menu || now - g_poll_ms < kPollMs) return;
+    if (menu) return;
+    // A made piece appears loose above its post: into it now, not at the next poll (it lay on the ground for up to a second, 2026-12-28).
+    bool appeared = false;
+    for (MoveIn& x : g_move_in)
+        if (!x.seen && ById(mgr, x.id)) x.seen = appeared = true;
+    if (!appeared && now - g_poll_ms < kPollMs) return;
     g_poll_ms = now;
     WorldTransform me{};
     if (!game::GetWorldTransform(local_entity, &me)) return;
 
     std::map<net::PostKey, LocalPost> posts;
     if (!Scan(mgr, posts)) return;
+    if (!g_host && !g_copied_known) {
+        g_copied_known = true;
+        for (const auto& [key, p] : posts)
+            if (IsBox(p.carrier))
+                for (const Piece& x : p.pieces) g_copied.insert(x.id);
+        LOG("[posts] the host's world came with %zu piece(s) in its lockers", g_copied.size());
+    }
+    if (kDevTools) WatchShelves(mgr, menu_ms ? now - menu_ms : ~0ull);
     CountBoxes(posts, now);
     {   // What each MULE box here holds, on change (#124: "mule boxes empty").
         static std::map<net::PostKey, std::size_t> s_held;
@@ -1262,10 +1428,30 @@ void Tick(void* local_entity, unsigned long long now) {
         PairBuilt(mgr, posts, &aliases, now);
         IncludeEmptyPostboxes(mgr, posts);
         GuestOps(mgr, posts, me.pos, now);
+        // Publish only a live host record paired with our generated mirror.
+        // Never relabel pre-existing personal inventory by item name.
+        std::map<std::uint64_t, std::uint64_t> labels;
+        for (const auto& [key, gp] : g_gposts) {
+            const auto post = g_host_posts.find(key);
+            if (post == g_host_posts.end() || !g_host_keys.contains(key) ||
+                now - g_host_keys_ms > kViewFreshMs || now - g_host_post_ms[key] > kViewFreshMs) continue;
+            for (const auto& piece : post->second.pieces) {
+                const auto it = gp.mirrors.find(piece.host_id);
+                if (it == gp.mirrors.end()) continue;
+                const auto& m = it->second;
+                if (m.made && !m.made_ms && m.link && m.link == piece.link)
+                    labels[m.local] = m.link;
+            }
+        }
+        {
+            std::lock_guard lock(g_labels_mu);
+            g_labels.swap(labels);
+        }
         {
             std::lock_guard lock(g_guard);
             g_bindings.clear();
             g_originals.clear();
+            g_waiting = g_copied;
             // A pairing stays until the link drops (g_aliases.clear on a new connection) or the same local post pairs
             // with another host post: a poll whose host view is stale or that is skipped returns none, and dropping
             // the pairing then blocked every take in that gap (2026-12-14 13:53:30, "move blocked ... source <local>
@@ -1280,6 +1466,11 @@ void Tick(void* local_entity, unsigned long long now) {
             for (const auto& [key, gp] : g_gposts) {
                 for (const auto& [host, m] : gp.mirrors)
                     if (!m.made_ms) g_bindings[m.local] = {key, host};
+                // In a box nothing is only this world's: it came with the copy, or waits for the host's.
+                if (const auto p = posts.find(key); p != posts.end() && IsBox(p->second.carrier)) {
+                    for (const auto& [id, ms] : gp.put) g_waiting.insert(id);
+                    continue;
+                }
                 for (const std::uint64_t id : gp.old)
                     if (!g_bindings.contains(id)) g_originals[id] = key;
             }

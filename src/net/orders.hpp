@@ -3,7 +3,7 @@
 // completes a mission, it tells the others which one (its handle, stable across saves for missions from game data, and
 // its resource's ObjectUUID); each other game logs what it has of the same mission. Sent by every player, relayed by
 // the host. One notice per message, 36 bytes:
-//   [0] 12  [1] what (1 accepted, 2 completed, 3 to 6 below)  [2..3] the sender's mission state u16  [4..7] event u32 (the sender's
+//   [0] 12  [1] what (1 accepted, 2 completed, 3 to 6 below)  [2..3] the sender's mission state u16 (what 1 reserves bit 15 for terminal acceptance)  [4..7] event u32 (the sender's
 //   counter, random start)  [8..15] handle u64  [16..31] the resource's ObjectUUID
 //   [32..35] world u32: the host's world it was told in (net/roster.hpp); one of another world is not used
 // A story order's finish is shared, so that its cutscene plays for everyone at once (#99): 3 mine is about to finish and

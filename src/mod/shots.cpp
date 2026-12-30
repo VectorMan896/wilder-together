@@ -16,7 +16,10 @@
 #include "mod/bodies_logic.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
+#include "mod/truckguns.hpp"
+#include "mod/specials.hpp"
 #include "mod/weapons.hpp"
 
 namespace ds2coop::shots {
@@ -103,15 +106,19 @@ CuePlayer g_cues;
 void EnableAudio(bool enabled) { g_audio = enabled; }
 bool Replaying() { return t_replaying; }
 
-void OnYourBullet(const void* record) {
+bool ReadShot(const void* record, net::Shot* out) {
     std::array<std::uint8_t, kRecord> b{};
-    if (!game::ReadMemory(record, b.data(), kRecord)) return;
-    net::Shot s;
+    if (!game::ReadMemory(record, b.data(), kRecord)) return false;
+    net::Shot& s = *out;
     std::memcpy(s.head.data(), b.data() + net::kShotHead, net::kShotHeadSize);
     std::memcpy(s.body.data(), b.data() + net::kShotBody, net::kShotBodySize);
     for (int i = 0; i < 3; ++i)
-        if (!std::isfinite(s.Start(i)) || !std::isfinite(s.Velocity(i))) return;
-    session::QueueShot(s);
+        if (!std::isfinite(s.Start(i)) || !std::isfinite(s.Velocity(i))) return false;
+    return true;
+}
+
+void OnYourBullet(const void* record) {
+    if (net::Shot s; ReadShot(record, &s)) session::QueueShot(s);
 }
 
 namespace {
@@ -149,7 +156,7 @@ const char* Replay(const net::Shot& s, void* body) {
         g_replay = false;
         return "FAULT firing it: bullet replay off for this game run";
     }
-    return "fired from their copy";
+    return kFired;
 }
 
 // The copy's own gun plays the shot as the game does when its player fires (DSGunBehaviorComponent's fire step,
@@ -209,12 +216,29 @@ void StopSprays(unsigned long long now) {
 
 }  // namespace
 
+const char* FireFrom(const net::Shot& s, void* shooter, void* weapon) {
+    if (!g_replay) return "not fired (bullet replay off)";
+    void* comp = g_effects ? game::FindComponentKindOf(weapon, ".?AVDSWeaponBehaviorComponent@@") : nullptr;
+    if (comp && !CallFireEffects(comp)) g_effects = false;
+    return Replay(s, shooter);
+}
+
+bool FireEffects(int slot, std::uint16_t gun) {
+    void* comp = g_effects ? CopyGunBehavior(slot, gun) : nullptr;
+    if (comp && !CallFireEffects(comp)) comp = nullptr, g_effects = false;
+    return comp != nullptr;
+}
+
 void Tick(unsigned long long now) {
     std::vector<session::PartnerShot> in;
     session::TakePartnerShots(&in);
     const int me = session::MyPlayer();
     for (const session::PartnerShot& p : in) {
         const net::Shot& s = p.shot;
+        if (truckguns::Mounted(s.Gun())) {  // out of their truck, not out of their hands
+            truckguns::Shot(p.player, s);
+            continue;
+        }
         ++g_kinds[static_cast<std::uint32_t>(p.player) << 16 | s.Gun()];
         // Session players count from 0 (the host), body slots from the 1-based player numbers (frame.cpp).
         const int slot = me >= 0 ? bodies::SlotOfPlayer(p.player + 1, me + 1) : 0;
@@ -262,6 +286,12 @@ void Tick(unsigned long long now) {
                 }
             }
         }
+        if (gap >= 0 && s.Gun() != kRepairSprayGun && (session::ReadParty(p.player).pose.flags & net::Pose::kSeated)) {  // out of a vehicle (public #49)
+            const bool fired = std::strcmp(what, kFired) == 0;
+            selfcheck::Auto("ride-shots", fired, "player %d shot from a vehicle, gun %u, %.1f m from their copy: %s", p.player + 1, s.Gun(), gap, what);
+            if (fired) selfcheck::Ask("ride-shots", "%s is shooting from a vehicle: do you see and hear the shots?", session::DisplayName(p.player).c_str());
+        }
+        if (std::strcmp(what, "fired from their copy") == 0) specials::NoteShot(p.player, s.Gun());
         if (g_logged >= kMaxLogged) continue;
         ++g_logged;
         const double speed = std::sqrt(double(s.Velocity(0)) * s.Velocity(0) + double(s.Velocity(1)) * s.Velocity(1) +

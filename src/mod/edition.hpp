@@ -9,4 +9,7 @@ inline constexpr char kEdition[] = "ds2coop-edition:public";
 inline constexpr bool kDevTools = true;
 inline constexpr char kEdition[] = "ds2coop-edition:dev";
 #endif
+// The first story orders shared (own linked cargo for everyone, the long first scene together, each player's own finish of "Return Home"): in
+// the players' edition too (the owner, 2026-12-30). false: the players' one goes back to what c5ac6ed did.
+inline constexpr bool kSharedStory = true;
 }  // namespace ds2coop

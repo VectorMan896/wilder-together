@@ -13,6 +13,7 @@ namespace ds2coop::weather {
 
 // Start-up thread, before hooks::EnableAll.
 void Install();
+int ActiveMap();
 // Game thread, each frame, with the player in the world: the probe, and the sync (host: send; guest: apply).
 void Tick(unsigned long long now_ms);
 // Ten-second live weather at the cast position. One slot per source, local player = -1.

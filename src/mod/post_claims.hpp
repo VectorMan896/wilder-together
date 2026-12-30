@@ -31,6 +31,12 @@ public:
         closed[player].clear();
     }
 
+    // The host said yes to this player, whose take has not been carried out here yet.
+    bool HeldBy(int player, std::uint64_t id) const {
+        const auto it = held.find(id);
+        return it != held.end() && it->second.player == player;
+    }
+
     bool Owns(int player, const net::PostOp& op) const {
         const auto it = held.find(op.host_id);
         return it != held.end() && it->second.player == player &&

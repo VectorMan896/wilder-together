@@ -14,6 +14,8 @@
 // the vehicle's file when a partner drives it: castload::VehicleResource), placed from the updates (a little ahead between them). When you get out the
 // copy stays parked where you left it; it goes when the link drops or after 30 s with no news while riding.
 
+#include <vector>
+
 #include "net/events.hpp"
 
 namespace ds2coop::vehicleprobe {
@@ -26,6 +28,34 @@ void Apply(int player, const net::WorldEvent& e);
 
 // Game thread, after Tick: the vehicle nearest to `pos` that somebody drives here, you or another player. Null: none within 30 m.
 void* DrivenNear(const double* pos);
+
+// Game thread: the trucks and bikes that stand in your world and can carry cargo.
+struct Bed {
+    void* node = nullptr;  // its own baggage carrier (vehicle +0x5F8 -> +0x50)
+    double pos[3] = {};    // the vehicle's
+    bool bike = false;
+    bool copy = false;     // another player's, only shown here: it is removed when they leave
+    bool theirs = false;   // another player drives it now
+};
+std::vector<Bed> Beds();
+
+// Game thread, after Tick: the truck you sit in and tell the others about, or null (a truck another player drives with you in it too).
+void* YourTruck();
+// The truck that player (0 the host) drives here, or null. *own: it is one of your own world that stands in for theirs.
+inline constexpr int kPretended = 3;  // the pretended partner of "A copy of my truck drives my last ride again"
+void* TheirTruck(int player, bool* own);
+// That ride, alone: how many moments of yours are kept, and which one is shown again now.
+struct Again {
+    std::size_t kept = 0, at = 0;
+    bool plays = false;
+};
+Again LastRide();
+
+// Any thread: it is a copy whose driver boosts now.
+bool Boosts(const void* vehicle);
+
+// Any thread: how far a truck's cabin is above where it stands on a level road with the truck awake (metres). A bike: 0.
+float CabinUp(const void* vehicle);
 
 // Dev edition, alone, any thread: a copy of your truck waits where your last ride began, and drives it again once you sit in it, as
 // if a partner drove. Pressed again: the driver gets out, and an empty copy goes.

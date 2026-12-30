@@ -8,5 +8,7 @@ namespace ds2coop::stationprobe {
 
 // Frame thread, each frame (the player entity, or null).
 void Tick(void* local_entity, unsigned long long now_ms);
+// The cargo node of the nearest station, shelter, safe house or postbox within `metres`, or null. An empty one too.
+void* CargoNodeNear(const double pos[3], double metres);
 
 }  // namespace ds2coop::stationprobe

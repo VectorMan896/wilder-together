@@ -4,7 +4,7 @@
 // its own posts match, and sends what it takes out or puts in (its death's lost cargo included) to the host.
 //   type 19 POST (host -> one guest): one post's pieces.
 //     [0] 19  [1] zero  [2] piece count (0..kPostPiecesMax)  [3] slot type; key id u32, key node u64 (node +0x20 and
-//     +0x18, the ids the save keeps; node 0 for a post of the game's own, 1 for one a player built), carrier u8 (7 post, 8 station, 9 MULE post), zero x3, position f32 x3; per piece 32 bytes:
+//     +0x18, the ids the save keeps; node 0 for a box of the game's own, 1 for one a player built, 0x100 more for its Private locker), carrier u8 (7 post, 8 station, 9 MULE post), zero x3, position f32 x3; per piece 32 bytes:
 //     host record id u64, name u32, case f32, contents f32, amount f32, order link u64 (0: not order cargo).
 //   type 20 POST_KEYS (host -> one guest): every post near that guest that holds anything (at most kPostKeysMax);
 //     an omitted key is not proof that a post is empty.

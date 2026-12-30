@@ -15,6 +15,7 @@ std::vector<std::uint8_t> EncodeOrderCargo(const OrderCargo& c) {
     std::vector<std::uint8_t> out(kOrderCargoHeader + n * kOrderCargoEntry);
     out[0] = kMsgOrderCargo;
     std::memcpy(out.data() + 2, &c.seq, 4);
+    std::memcpy(out.data()+8,&c.world,4);
     out[6] = static_cast<std::uint8_t>(n);
     for (std::size_t k = 0; k < n; ++k) {
         std::uint8_t* e = out.data() + kOrderCargoHeader + k * kOrderCargoEntry;
@@ -35,6 +36,7 @@ bool DecodeOrderCargo(std::span<const std::uint8_t> in, OrderCargo* out) {
     if (n > kOrderCargoMax || in.size() != kOrderCargoHeader + n * kOrderCargoEntry) return false;
     OrderCargo c;
     std::memcpy(&c.seq, in.data() + 2, 4);
+    std::memcpy(&c.world,in.data()+8,4);
     for (std::size_t k = 0; k < n; ++k) {
         const std::uint8_t* e = in.data() + kOrderCargoHeader + k * kOrderCargoEntry;
         OrderPiece p;

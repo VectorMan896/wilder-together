@@ -38,8 +38,12 @@
 #include "mod/orders.hpp"
 #include "mod/score.hpp"
 #include "mod/session.hpp"
+#include "mod/vehicleprobe.hpp"
 #include "mod/visit.hpp"
 #include "mod/storage.hpp"
+#include "mod/stationprobe.hpp"
+#include "mod/edition.hpp"
+#include "mod/selfcheck.hpp"
 #include "net/floor.hpp"
 
 namespace ds2coop::floor {
@@ -107,6 +111,23 @@ std::uint8_t CallMoveInto(void* slot, void* b) {  // context L for the stash; a 
     }
     g_in_game_call = false;
     return r;
+}
+// The game's own answer, as its cargo menu asks it (kind of cargo, room, a truck's too). MoveInto itself never refuses.
+bool CallFits(void* slot, void* b) {
+    struct List {
+        void* pieces[0x2400];
+        std::int32_t count;
+        std::int32_t pad;
+    };
+    static List s_in, s_out;  // game thread only; 72 KB each
+    static_assert(offsetof(List, count) == 0x12000);
+    if (!slot || !b || !Get().baggage_fits) return false;
+    s_in.pieces[0] = b, s_in.count = 1, s_out.count = 0;
+    __try {
+        return reinterpret_cast<std::uint8_t(__fastcall*)(List*, void*, List*)>(Get().baggage_fits)(&s_in, slot, &s_out) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 void CallFirstPick(void* b) {  // context L
     g_in_game_call = true;
@@ -292,12 +313,15 @@ void* ById(void* mgr, std::uint64_t id) {
 }
 
 // Shareable(B) (spec "Data"): a loose piece on the ground, not deleted or a display copy, of a kind that is shared.
-bool Shareable(void* mgr, const void* b, const Rec& r, std::uint32_t* name) {
+// `in_slot`: the truck slot it may be in (ShareableOnBed).
+// The parcel of the second order while its cargo is split (orders::ShareFirstCargo), or 0: each player keeps the gear made with it.
+std::uint64_t g_first_parcel = 0;
+bool Shareable(void* mgr, const void* b, const Rec& r, std::uint32_t* name, const void* in_slot = nullptr) {
     if (posts::PendingPlacement(r.At<std::uint64_t>(kId))) return false;
     // Lost cargo (E8 bits 5 and 12) is shared too (owner, 2026-12-12: "lets not hide lost cargo or quest cargo"): one
     // piece for everyone, the host's. It is never stashed (the Detach out of the stash would consume it): the host
     // hides a piece a guest takes where it lies, and the guest deletes its mirror when the host's leaves the floor.
-    if (r.At<std::uint8_t>(kState) != 1 || r.At<void*>(kSlot) || (r.At<std::uint32_t>(kFlags) & 0xA) ||
+    if ((!in_slot && r.At<std::uint8_t>(kState) != 1) || r.At<void*>(kSlot) != in_slot || (r.At<std::uint32_t>(kFlags) & 0xA) ||
         r.At<std::uint64_t>(kId) == ~0ull || (r.At<std::uint32_t>(kFlags2) & kNotShared2))
         return false;
     // A shared order's piece (order_cargo=1): every game has its own copy, moved by sharedcargo.cpp, never this floor.
@@ -308,8 +332,52 @@ bool Shareable(void* mgr, const void* b, const Rec& r, std::uint32_t* name) {
     const auto n = Rd<std::uint32_t>(item, kItemName);
     for (std::uint32_t never : kNeverShared)
         if (n == never) return false;
+    // Yours until you have carried it; put down after that, it is on everyone's floor like any other cargo.
+    if (!in_slot && IsFirstGear(n, r.At<std::uint64_t>(kId), g_first_parcel) && !storage::WasCarried(b)) return false;
     if (name) *name = n;
     return true;
+}
+
+// ---- Cargo on a truck's bed (docs/re/vehicles.md, "Cargo on the bed, shared") ----
+// A bike's bed is taken as a truck's (docs/re/vehicles.md, "Cargo on bikes"), in the dev edition only: not run in the game yet.
+constexpr std::uint8_t kBikeKind = 5, kTruckKind = 6, kBedSlotType = 0;  // EDSBaggageCarrierType Bike, Truck; EDSBaggageSlotType Default
+constexpr double kBedNearM = 6;         // a truck stands within this of where the other game has it
+std::vector<vehicleprobe::Bed> g_beds;  // the trucks and bikes here, read each frame before the lock
+bool OnBed(const void* slot) {
+    const auto kind = slot && Rd<std::uint8_t>(slot, 0) == kBedSlotType ? Rd<std::uint8_t>(Rd<void*>(slot, 8), 0x10) : 0;
+    return kind == kTruckKind || (kDevTools && kind == kBikeKind);
+}
+// `node` is the carrier `root` or hangs under it (node +0x48 count, +0x50 list, as cargo.cpp's AddNode).
+bool PartOf(const void* node, const void* root, int depth = 0) {
+    if (!node || !root || depth > 4) return false;
+    if (node == root) return true;
+    const auto n = Rd<std::int32_t>(root, 0x48);
+    const void* const* children = Rd<const void* const*>(root, 0x50);
+    for (std::int32_t i = 0; children && i < n && i < 64; ++i)
+        if (PartOf(node, Rd<const void*>(children, std::size_t(i) * 8), depth + 1)) return true;
+    return false;
+}
+const vehicleprobe::Bed* BedOf(const void* node) {
+    const auto it = std::find_if(g_beds.begin(), g_beds.end(), [&](const auto& bed) { return PartOf(node, bed.node); });
+    return it == g_beds.end() ? nullptr : &*it;
+}
+const vehicleprobe::Bed* BedNear(const double pos[3], bool copies, bool bike) {
+    const vehicleprobe::Bed* best = nullptr;
+    double best_m = kBedNearM;
+    for (const auto& bed : g_beds)
+        if (const double d = Distance(bed.pos, pos); d <= best_m && bed.bike == bike && (copies || !bed.copy)) best = &bed, best_m = d;
+    return best;
+}
+// For the log: a truck's own number in the baggage manager (node +0x20). Whether it is the same in both games is not known yet.
+unsigned BedId(const void* node) { return Rd<std::uint32_t>(node, 0x20); }
+bool CopiedCargo(const void* item);
+// On a bed, and one the players share: parcels and materials. The game puts the weapons and tools you carry on the truck by itself when
+// you get in, and gives them back when you get out: those stay yours. Lost cargo of two flags is used up by taking it out of a slot.
+bool ShareableOnBed(void* mgr, const void* b, const Rec& r, std::uint32_t* name) {
+    void* const slot = r.At<void*>(kSlot);
+    return OnBed(slot) && r.At<std::uint8_t>(kState) != 0 && r.At<std::uint8_t>(kState) != 3 &&
+           (r.At<std::uint32_t>(kFlags) & kConsumedOnDetach) != kConsumedOnDetach && CopiedCargo(r.At<const void*>(kItem)) &&
+           Shareable(mgr, b, r, name, slot);
 }
 
 void* EntityOf(const void* b);
@@ -365,6 +433,49 @@ std::vector<void*> LiveList(void* mgr) {
     return out;
 }
 
+// The records on a truck's bed. Those in a slot are in either of the manager's lists.
+std::vector<std::uint64_t> BedRecords(void* mgr) {
+    std::vector<std::uint64_t> out;
+    if (g_beds.empty()) return out;
+    for (const std::size_t offset : {kLiveCount, std::size_t{0x80}}) {
+        const auto n = Rd<std::int32_t>(mgr, offset);
+        void* const* list = Rd<void* const*>(mgr, offset + 8);
+        for (std::int32_t i = 0; list && i < n && i < 0x8000; ++i) {
+            const void* b = Rd<const void*>(list, std::size_t(i) * 8);
+            void* const slot = b ? Rd<void*>(b, kSlot) : nullptr;
+            if (OnBed(slot) && BedOf(Rd<void*>(slot, 8))) out.push_back(Rd<std::uint64_t>(b, kId));
+            // Whether a bike keeps its cargo in the kind of slot a truck does is not read yet: say so either way.
+            if (kDevTools && slot && Rd<std::uint8_t>(Rd<void*>(slot, 8), 0x10) == kBikeKind)
+                selfcheck::Auto("bike-bed", OnBed(slot) && BedOf(Rd<void*>(slot, 8)), "cargo on a bike is in a slot of type %u, %s", Rd<std::uint8_t>(slot, 0),
+                                !OnBed(slot) ? "not shared: another type than a truck's" : BedOf(Rd<void*>(slot, 8)) ? "as on a truck" : "on a bike that is not found");
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Onto that truck or bike. A bike may have more than one place for cargo: the next is tried when the first takes nothing.
+bool OntoBed(void* b, const vehicleprobe::Bed& bed, std::string* what) {
+    if (MovePiece(b, PieceMove::onto, nullptr, bed.node, what, kBedSlotType)) return true;
+    if (!bed.bike) return false;
+    std::vector<void*> slots;
+    const auto add = [&](const auto& self, const void* node, int depth) -> void {
+        const auto n = Rd<std::int32_t>(node, 0x28), below = Rd<std::int32_t>(node, 0x48);
+        char* const list = Rd<char*>(node, 0x30);
+        for (std::int32_t i = 0; list && i < n && i < 64; ++i)
+            if (char* const slot = list + std::size_t(i) * 0x1D0; OnBed(slot)) slots.push_back(slot);
+        const void* const* children = Rd<const void* const*>(node, 0x50);
+        for (std::int32_t i = 0; children && depth < 4 && i < below && i < 64; ++i) self(self, Rd<const void*>(children, std::size_t(i) * 8), depth + 1);
+    };
+    add(add, bed.node, 0);
+    for (std::size_t i = 1; i < slots.size() && !Rd<void*>(b, kSlot); ++i) {
+        CallMoveInto(slots[i], b);
+        if (Rd<void*>(b, kSlot) == slots[i]) return *what += "; there in place " + std::to_string(i + 1), true;
+    }
+    return false;
+}
+
 double Dist(const double a[3], const double b[3]) { return Distance(a, b); }
 
 // ---- State shared by both roles ----
@@ -386,6 +497,7 @@ void FlushReceipts(ULONGLONG now) {
 }
 bool g_active = false;          // floor state belongs to connection g_conn
 std::uint32_t g_conn = 0;
+std::uint32_t g_world = 0;      // host: the world it began in
 void* g_mgr = nullptr;          // the manager and local entity of the last ready frame: a change is a load
 void* g_entity = nullptr;
 bool g_need_settle = true;      // a load (or the first frame) since floor work last ran
@@ -449,6 +561,7 @@ struct ViewEntry {
     WorldTransform ground;
     bool drop = false;
     std::uint64_t recovery_link = 0;
+    bool recover = recovery_link != 0;  // written as a ground piece even from a body's slot
 };
 std::unordered_map<const void*, ViewEntry> g_view;  // under g_view_lock
 std::atomic<int> g_view_rewrites{0};
@@ -476,7 +589,7 @@ void __fastcall SaveRecordDetour(void* out, const void* b) {
     if (mine) v = it->second;
     ReleaseSRWLockShared(&g_view_lock);
     const bool body = node_id != ~0u && bodies::IsBodyId(node_id);
-    if (mine && v.recovery_link &&
+    if (mine && v.recover &&
         RecoverMission({static_cast<char*>(out), 0x172},
                        std::span<const char, 64>(reinterpret_cast<const char*>(&v.ground), 64),
                        v.id, Rd<std::uint64_t>(b, kId), v.recovery_link, Rd<std::uint64_t>(b, kMission),
@@ -494,7 +607,7 @@ void __fastcall SaveRecordDetour(void* out, const void* b) {
         ++g_view_rewrites;
         return;
     }
-    if (!mine || v.recovery_link || Rd<std::uint64_t>(b, kId) != v.id) return;
+    if (!mine || v.recover || Rd<std::uint64_t>(b, kId) != v.id) return;
     char* o = static_cast<char*>(out);
     ++g_view_rewrites;
     if (v.drop) {
@@ -562,6 +675,8 @@ struct HostPiece {
     Presence presence;
     bool here = false;  // seen this poll
     bool guest_placed = false;  // this view's guest put it here (DROP): its position is that guest's (kGroundGuestPlaced)
+    bool bed = false;           // on a truck of yours (net::GroundOnBed)
+    bool bike = false;          // or a bike
 };
 HeldIdentity IdentityOf(void* b) {
     if (!b || (Rd<std::uint32_t>(b, kFlags) & 8)) return {};
@@ -588,6 +703,9 @@ struct GuestView {
     int polls = 0;  // since the view started (or the last load): its snapshot is published from the second poll on
 };
 GuestView g_views[4];  // slots 1..3
+std::vector<std::uint64_t> g_bed_ids;  // what is on your trucks, looked for every 250 ms
+ULONGLONG g_bed_ids_ms = 0;
+std::unordered_map<const void*, BedPlace> g_bed_places;  // by the truck's carrier node
 struct GuestPose {
     net::Pose pose;
     bool have = false;
@@ -608,6 +726,12 @@ struct OffBody {
     ViewEntry recovery{};
 };
 std::vector<OffBody> g_off_body;
+struct LeftPiece {  // of a guest who left, on the ground here since this frame
+    std::uint64_t id;
+    int owner;
+    double at[3];
+};
+std::vector<LeftPiece> g_left_pieces;
 struct HostHandIn {
     int slot;
     std::uint64_t id;
@@ -623,13 +747,14 @@ struct HostAsk {
     int slot;
     std::uint32_t terminal;
     ULONGLONG since;
+    std::uint64_t on_bed = 0;       // a piece on the truck beside it: what lies on that truck counts too
     const char* waiting = nullptr;  // the last wait reason logged
 };
 std::vector<HostAsk> g_host_asks;
 // Mission pieces a guest used up (GONE): kept hidden where they lie and out of every snapshot (the order can still
-// find the id). Kept across connections; forgotten at a load (the records are read again from the save).
-std::unordered_set<std::uint64_t> g_used_up;
-// Pieces a guest used up or left with while the host's record was not in its world (PutAwayOnReturn). Kept across
+// find the id). Kept across connections. A load reads the records again from the save: they go to g_left until they are back.
+std::unordered_map<std::uint64_t, Held> g_used_up;
+// Pieces a guest used up while the host's record was not in its world (PutAwayOnReturn, a load). Kept across
 // connections and loads, until the record returns or the title screen.
 std::unordered_map<std::uint64_t, Held> g_left;
 // NEW_DROP: a guest's own piece it put down, made in this world after the unlock (Request takes the lock itself).
@@ -677,6 +802,7 @@ void HostOwners(void* mgr, ULONGLONG now) {
         }
     }
 }
+unsigned g_views_anew = 0;  // GuestLoadsWorld: a bit per guest
 int g_restore_owner = 0;  // HostRestore: whose held records are left with their guest (0: everyone's)
 
 int HolderOf(std::uint64_t id) {
@@ -700,6 +826,7 @@ const char* OpName(net::ClaimOp op) {
     case net::ClaimOp::wear: return "wear";
     case net::ClaimOp::store: return "store";
     case net::ClaimOp::deliver: return "deliver";
+    case net::ClaimOp::load: return "load";
     }
     return "?";
 }
@@ -847,6 +974,15 @@ void* EntityOf(const void* b) {
     char* e = Rd<char*>(b, kEntity);
     return e ? e - 0x20 : nullptr;
 }
+// A sticky gun has the piece, a hand's or a truck's: from the moment it sticks until it lies in a slot or is let go (docs/re/vehicle-combat.md).
+// Its record says nothing of it: still loose, in no slot. The manager counts them (+0x24548), the entity's component has it at +0x320.
+bool AnyCaught(const void* mgr) { return kDevTools && Rd<std::int32_t>(mgr, 0x24548) > 0; }
+bool Caught(const void* mgr, const void* b) {
+    void* e = AnyCaught(mgr) ? EntityOf(b) : nullptr;
+    const void* c = e ? game::FindComponent(e, "DSRealizedBaggageComponent") : nullptr;
+    return c && Rd<std::uint8_t>(c, 0x320) != 0;
+}
+constexpr ULONGLONG kLandMs = 1000;  // the game lets go of a piece and asks for its slot in one step (0x11BFFC8): the slot comes a little later
 // The piece's entity and what is attached below it (first child +0x88, next sibling +0x90): a weapon case's gun and a
 // blood bag's white case are entities of their own, and stayed on the host's ground when a guest took the piece
 // (2026-12-11: the hidden override does not reach them).
@@ -952,7 +1088,7 @@ net::ClaimResult HostDrop(void* mgr, int slot, const net::FloorClaim& c, const c
     }
     if (on_body)  // off the body where the guest put it, shown (HostBodies, this frame, without the lock)
         g_off_body.push_back({c.host_id, PieceMove::down, true, t, false, "a guest put it down", it->second.on_slot,
-                              {c.host_id, t, false, it->second.link}});
+                              {c.host_id, t, false, it->second.link, true}});
     else
         ShowHeld(c.host_id, b, t, "a guest put it down");
     WriteLives(b, c.place);
@@ -1037,9 +1173,9 @@ net::ClaimResult HostGone(void* mgr, int slot, const net::FloorClaim& c, const c
     const bool on_body = b && on_slot && Rd<void*>(b, kSlot) == on_slot;
     if (on_body && !(mission && c.terminal)) {  // off the body first, then as below (a hand-in takes it from the body)
         g_off_body.push_back({c.host_id, PieceMove::away, false, {}, !mission, "the guest used it up", on_slot, recovery});
-        if (mission) g_used_up.insert(c.host_id);
+        if (mission) g_used_up[c.host_id] = gone;
     } else if (mission) {
-        g_used_up.insert(c.host_id);
+        g_used_up[c.host_id] = gone;
     } else if (b && !Rd<void*>(b, kSlot)) {
         g_host_deletes.push_back(c.host_id);
     }
@@ -1057,16 +1193,29 @@ net::ClaimResult HostGone(void* mgr, int slot, const net::FloorClaim& c, const c
     return net::ClaimResult::ok;
 }
 
+// Your truck or bike that this order piece of yours lies on, null if it lies on none or a guest has it.
+const vehicleprobe::Bed* OrderBed(std::uint64_t id) {
+    void* b = g_held.count(id) || g_used_up.count(id) ? nullptr : ById(g_mgr, id);
+    void* const slot = b && Rd<std::uint64_t>(b, kMission) ? Rd<void*>(b, kSlot) : nullptr;
+    const vehicleprobe::Bed* bed = OnBed(slot) ? BedOf(Rd<void*>(slot, 8)) : nullptr;
+    return bed && !bed->copy ? bed : nullptr;
+}
+
 // DELIVER (protocol 40; the owner, 2026-12-23: "mule box lost cargo is only deliverable by host, same for the quest"):
 // guest `slot` opened a terminal while it holds your order pieces, which its own game does not offer there.
 net::ClaimResult HostDeliver(int slot, const net::FloorClaim& c, const char** why) {
     const auto it = g_held.find(c.host_id);
-    if (it == g_held.end() || it->second.owner != slot || !it->second.link)
+    bool on_bed = false;
+    if constexpr (kDevTools) on_bed = it == g_held.end() && OrderBed(c.host_id) != nullptr;
+    if (!on_bed && (it == g_held.end() || it->second.owner != slot || !it->second.link))
         return *why = " (not an order piece this guest holds)", net::ClaimResult::stale;
     if (!c.terminal) return *why = " (no terminal)", net::ClaimResult::refused;
-    for (const HostAsk& a : g_host_asks)
-        if (a.slot == slot && a.terminal == c.terminal) return net::ClaimResult::ok;
-    if (g_host_asks.size() < 16) g_host_asks.push_back({slot, c.terminal, GetTickCount64()});
+    for (HostAsk& a : g_host_asks)
+        if (a.slot == slot && a.terminal == c.terminal) {
+            if (on_bed && !a.on_bed) a.on_bed = c.host_id;
+            return net::ClaimResult::ok;
+        }
+    if (g_host_asks.size() < 16) g_host_asks.push_back({slot, c.terminal, GetTickCount64(), on_bed ? c.host_id : 0});
     return net::ClaimResult::ok;
 }
 
@@ -1086,24 +1235,32 @@ std::vector<std::uint64_t> PiecesOnBodies(int* of_slot = nullptr, int slot = 0) 
 // The hand-in from the bodies, with the guest whose lost cargo each piece is (`slot`: for a piece not in g_held): its likes
 // are that guest's (score.hpp).
 handinprobe::HandIn HandInForGuests(std::uint32_t terminal, const std::vector<std::uint64_t>& ids, int slot, std::string* why,
-                                    std::vector<std::uint64_t>* handed) {
+                                    std::vector<std::uint64_t>* handed, void* vehicle = nullptr) {
     std::vector<std::uint64_t> orders;
     for (std::uint64_t id : ids) {
         const auto it = g_held.find(id);
         orders.push_back(Rd<std::uint64_t>(ById(g_mgr, id), kMission) & kLinkMask);
         score::Carried(orders.back(), it == g_held.end() ? slot : it->second.owner);
     }
-    const handinprobe::HandIn r = handinprobe::HandInFromBodies(terminal, ids, why, handed);
+    const handinprobe::HandIn r = handinprobe::HandInFromBodies(terminal, ids, why, handed, vehicle);
     if (r != handinprobe::HandIn::done)
         for (std::uint64_t o : orders) score::Carried(o, 0);
     return r;
 }
 
 // Your game handed these in from the guests' bodies: no longer held; each guest is told, and its copy goes.
-void HostDelivered(const std::vector<std::uint64_t>& handed) {
+// `off_bed`: those that lay on your truck, which nobody held; guest `slot` opened the terminal.
+void HostDelivered(const std::vector<std::uint64_t>& handed, const std::vector<std::uint64_t>& off_bed = {}, int slot = 0) {
     int count[4] = {};
     for (std::uint64_t id : handed) {
         const auto it = g_held.find(id);
+        if (it == g_held.end() && std::find(off_bed.begin(), off_bed.end(), id) != off_bed.end()) {
+            for (int s = 1; s <= 3; ++s)
+                if (g_views[s].served) g_views[s].ledger.Tell(id), g_views[s].ground.erase(id);  // each has a copy on its truck
+            g_host_receipts.Forget(id);
+            g_owner.erase(id);
+            ++count[slot];
+        }
         if (it == g_held.end()) continue;
         const int owner = it->second.owner;
         LOG("[floor] your piece %llX was handed in from guest %d's body: told to that guest",
@@ -1130,8 +1287,16 @@ void HostAsks(ULONGLONG now) {
         g_host_asks.erase(g_host_asks.begin());
     };
     int theirs = 0;
-    const std::vector<std::uint64_t> ids = PiecesOnBodies(&theirs, a.slot);
-    const char* wait = !theirs ? "none of them is on its body" : handinprobe::HandInBusyWhy();
+    std::vector<std::uint64_t> ids = PiecesOnBodies(&theirs, a.slot), off_bed;
+    void* vehicle = nullptr;
+    if (const auto* bed = a.on_bed ? OrderBed(a.on_bed) : nullptr) {
+        vehicle = bed->node;
+        for (const std::uint64_t id : g_bed_ids)
+            if (const auto* on = OrderBed(id); on && on->node == vehicle) off_bed.push_back(id);
+        ids.insert(ids.end(), off_bed.begin(), off_bed.end());
+        theirs += static_cast<int>(off_bed.size());
+    }
+    const char* wait = !theirs ? "none of them is on its body or on your truck" : handinprobe::HandInBusyWhy();
     if (wait) {
         if (now - a.since > (theirs ? 60000u : 5000u)) return finish((std::string("given up: ") + wait).c_str());
         if (a.waiting != wait) LOG("[floor] guest %d at terminal %u: your game waits (%s)", a.slot, a.terminal, wait);
@@ -1140,9 +1305,21 @@ void HostAsks(ULONGLONG now) {
     }
     std::string why;
     std::vector<std::uint64_t> handed;
-    const handinprobe::HandIn r = HandInForGuests(a.terminal, ids, a.slot, &why, &handed);
+    const handinprobe::HandIn r = HandInForGuests(a.terminal, ids, a.slot, &why, &handed, vehicle);
     if (r == handinprobe::HandIn::busy) return;
-    if (r == handinprobe::HandIn::done) HostDelivered(handed);
+    if (r == handinprobe::HandIn::refused && vehicle && ids.size() > off_bed.size()) {  // then what is on the bodies, without the truck's
+        LOG("[floor] guest %d at terminal %u: not with the truck's cargo (%s): what the bodies carry alone", a.slot, a.terminal, why.c_str());
+        return void(a.on_bed = 0);
+    }
+    if (r == handinprobe::HandIn::done) {
+        int gone = 0, still = 0;
+        for (const std::uint64_t id : handed)
+            if (std::find(off_bed.begin(), off_bed.end(), id) != off_bed.end()) ++(OrderBed(id) ? still : gone);
+        if (gone + still)
+            selfcheck::Auto("truck-deliver", !still, "guest %d at terminal %u: your game handed in %d piece(s) from your truck, %d of them still on it", a.slot,
+                            a.terminal, gone + still, still);
+        HostDelivered(handed, off_bed, a.slot);
+    }
     finish(why.c_str());
 }
 
@@ -1181,6 +1358,8 @@ void HostHandIns(ULONGLONG now) {
     for (const HostHandIn& h : batch) {
         void* b = ById(g_mgr, h.id);
         std::string what;
+        // Handed in from the truck: off yours, then onto their body as any other.
+        if (void* on = b ? Rd<void*>(b, kSlot) : nullptr; on && on == h.on_slot && OnBed(on)) MovePiece(b, PieceMove::away, nullptr, nullptr, &what);
         if (b && Rd<void*>(b, kSlot)) {
             // Already on their body (real cargo on the body): only from the very slot it was in on that body; any
             // other slot (yours, a shelf, the stash) is not this hand-in's piece.
@@ -1268,11 +1447,97 @@ void DrainOffBody() {
     }
 }
 
+// The cargo of a guest who left, out of harm's way: PlaceForLeft. After DrainOffBody, without the manager lock (MovePiece).
+void StoreLeft() {
+    if (!kDevTools || g_left_pieces.empty() || !g_off_body.empty() || !g_mgr) return;
+    constexpr double kLockerM = 50, kTruckM = 30;
+    constexpr std::uint8_t kPublicLocker = 0x1C;
+    int in[3] = {}, wrong = 0;
+    const int owner = g_left_pieces.front().owner;
+    for (const LeftPiece& p : g_left_pieces) {
+        void* const b = ById(g_mgr, p.id);
+        if (!b || Rd<void*>(b, kSlot)) continue;  // gone, or somebody has it
+        void* const node = stationprobe::CargoNodeNear(p.at, kLockerM);
+        void* const locker = node ? CallSlotByType(node, kPublicLocker) : nullptr;
+        const vehicleprobe::Bed* truck = nullptr;
+        double truck_m = kTruckM;
+        for (const auto& bed : g_beds)
+            if (const double d = Distance(bed.pos, p.at); d <= truck_m && !bed.bike && !bed.copy) truck = &bed, truck_m = d;
+        void* const bed = truck ? CallSlotByType(truck->node, kBedSlotType) : nullptr;
+        // Taking a piece with both flags out of a slot would use it up.
+        const LeftAt to = PlaceForLeft((Rd<std::uint32_t>(b, kFlags) & kConsumedOnDetach) != kConsumedOnDetach, CallFits(locker, b), CallFits(bed, b));
+        std::string what = "stays on the ground";
+        const bool ok = to == LeftAt::ground || MovePiece(b, PieceMove::onto, nullptr, to == LeftAt::locker ? node : truck->node, &what,
+                                                          to == LeftAt::locker ? kPublicLocker : kBedSlotType);
+        ++in[ok ? static_cast<int>(to) : static_cast<int>(LeftAt::ground)], wrong += !ok;
+        LOG("[floor] guest %d left: %llX %s (locker nearby %s, truck nearby %s): %s", p.owner, static_cast<unsigned long long>(p.id),
+            to == LeftAt::locker ? "into the locker" : to == LeftAt::truck ? "onto the truck" : "on the ground", locker ? "yes" : "no", truck ? "yes" : "no", what.c_str());
+    }
+    g_left_pieces.clear();
+    if (!(in[0] + in[1] + in[2])) return;
+    std::string where;
+    const char* const names[] = {"in the shared locker", "on the truck", "on the ground"};
+    for (int i = 0; i < 3; ++i)
+        if (in[i]) where += (where.empty() ? "" : ", ") + std::to_string(in[i]) + " " + names[i];
+    feed::Post("Player %d left. Their cargo: %s", owner + 1, where.c_str());
+    selfcheck::Auto("left-cargo", !wrong, "guest %d left, cargo: %s; %d piece(s) could not be moved", owner, where.c_str(), wrong);
+    if (in[0] + in[1]) selfcheck::Ask("left-cargo", "Player %d left. Is their cargo %s?", owner + 1, where.c_str());
+}
+
+// Between your trucks and the guests: what a guest took off a truck leaves its slot, what one loaded goes onto it. Without the manager
+// lock, as every move in or out of a slot (MovePiece).
+void HostBeds() {
+    for (auto it = g_held.begin(); it != g_held.end();) {
+        const std::uint64_t id = it->first;
+        Held& h = it->second;
+        void* b = h.b && (h.off_bed || h.to_bed) ? ById(g_mgr, id) : nullptr;
+        ++it;
+        if (!b) continue;
+        std::string what;
+        if (h.off_bed) {
+            if (Rd<void*>(b, kSlot) == h.on_slot) MovePiece(b, PieceMove::away, nullptr, nullptr, &what);
+            if (Rd<void*>(b, kSlot) == h.on_slot) continue;  // next frame
+            h.on_slot = nullptr, h.off_bed = false;
+            PublishSaveView();
+            LOG("[floor] %llX off your truck, guest %d has it: %s", static_cast<unsigned long long>(id), h.owner, what.c_str());
+        }
+        if (!h.to_bed) continue;
+        if (h.on_slot) {
+            if (Rd<void*>(b, kSlot) == h.on_slot) MovePiece(b, PieceMove::away, nullptr, nullptr, &what);
+            if (Rd<void*>(b, kSlot) == h.on_slot) continue;
+            h.on_slot = nullptr;
+        }
+        h.to_bed = false;
+        const vehicleprobe::Bed* bed = BedNear(h.bed_at, false, h.bed_bike);
+        const bool ok = bed && !Rd<void*>(b, kSlot) && OntoBed(b, *bed, &what);
+        LOG("[floor] %llX, which guest %d loaded, onto your truck %08X: %s%s", static_cast<unsigned long long>(id), h.owner,
+            bed ? BedId(bed->node) : 0u, bed ? what.c_str() : "it is not there any more", ok ? "" : "; it stays with the guest");
+        if (!ok) continue;
+        ShowOnBody(b);
+        Rec r;
+        GuestView& v = g_views[h.owner];
+        HostPiece& p = v.ground[id];  // in its next list at once, as a drop
+        p = HostPiece{};
+        p.b = b, p.name = h.name, p.mission = h.mission, p.link = h.link, p.bed = true, p.bike = bed->bike;
+        if (ReadRec(b, &r)) p.place = PlaceOf(r);
+        std::memcpy(p.place.pos, bed->pos, sizeof(p.place.pos));
+        p.dist = Dist(p.place.pos, v.center);
+        p.presence.present = true, p.here = true;
+        g_bed_ids_ms = 0;
+        g_owner.erase(id);
+        g_host_receipts.Forget(id);
+        g_held.erase(id);  // `it` is past it
+        PublishSaveView();
+    }
+}
+
 void HostBodies(ULONGLONG now) {
     DrainOffBody();
     if (game::ReadGameState().loading) return;
+    StoreLeft();
+    HostBeds();
     for (auto& [id, h] : g_held) {
-        if (!h.b) continue;
+        if (!h.b || h.off_bed || h.to_bed) continue;
         if (h.stored) {
             // Engine detach must run outside the baggage lock. Retry while the same
             // body slot is still occupied, never pull from a different carrier.
@@ -1296,9 +1561,9 @@ void HostBodies(ULONGLONG now) {
             // In a hand: the hand slots take no real piece, so it stays on the back, unseen, and the body has a copy in its hand.
             std::uint8_t carried = 0;
             const bool in_hand = puppet::HostPieceSlotType(h.owner, static_cast<std::uint32_t>(id), &carried) && net::HandSlot(carried);
-            if (const bool room = in_hand || puppet::InRoom(h.owner); room != h.room_hidden || (room && now - h.room_ms >= 250)) {
+            if (const bool room = in_hand || puppet::InRoom(h.owner); room || h.room_hidden) {
                 const bool change = room != h.room_hidden;
-                h.room_hidden = room, h.room_ms = now;
+                h.room_hidden = room;
                 void* b = ById(g_mgr, id);
                 if (void* e = b && Rd<void*>(b, kSlot) == h.on_slot ? EntityOf(b) : nullptr;
                     e && (change || !game::EntityHiddenOverride(e))) {
@@ -1464,8 +1729,43 @@ void HostCreates(void* mgr, ULONGLONG now) {
     }
 }
 
-// Game state bits: BaggageSelect, HandcuffDevice, Cutscene, CutsceneGameContentInvisible.
-constexpr std::uint64_t kHostBusyWithOrder = 1ull << 4 | 1ull << 5 | 1ull << 6 | 1ull << 7;
+// LOAD: guest `slot` put a piece it holds on the truck that stands at the claim's place. Yours is that truck in your world: the piece
+// goes onto it (HostBeds) and is nobody's from then on, whoever leaves. No such truck here: it stays the guest's.
+net::ClaimResult HostLoad(void* mgr, int slot, const net::FloorClaim& c, const char** why) {
+    const auto it = g_held.find(c.host_id);
+    if (it == g_held.end() || it->second.owner != slot) return *why = " (not held by this guest)", net::ClaimResult::refused;
+    Held& h = it->second;
+    void* b = ById(mgr, c.host_id);
+    if (!h.b || !b) return *why = " (not in this world now)", net::ClaimResult::stale;
+    if (h.name != c.name) return *why = " (different item)", net::ClaimResult::refused;
+    if (h.off_bed) return *why = " (still coming off a truck)", net::ClaimResult::stale;
+    if ((Rd<std::uint32_t>(b, kFlags) & kConsumedOnDetach) == kConsumedOnDetach) return *why = " (taking it off again would use it up)", net::ClaimResult::refused;
+    if (!BedNear(c.place.pos, false, c.terminal == 1)) return *why = " (no truck of yours stands there)", net::ClaimResult::refused;
+    h.to_bed = true, h.bed_bike = c.terminal == 1, h.stored = false;
+    std::memcpy(h.bed_at, c.place.pos, sizeof(h.bed_at));
+    WriteLives(b, c.place);
+    return net::ClaimResult::ok;
+}
+
+// The pieces your own sticky gun pulls in, until each has landed: then it is yours alone.
+std::unordered_map<std::uint64_t, ULONGLONG> g_hooked;  // when it was last seen on its way
+void HostHooked(void* mgr, ULONGLONG now) {
+    std::erase_if(g_hooked, [&](const auto& piece) {
+        const std::uint64_t id = piece.first;
+        void* b = ById(mgr, id);
+        if (b && !Rd<void*>(b, kSlot) && now - piece.second < kLandMs) return false;
+        if (b && Rd<void*>(b, kSlot))
+            selfcheck::Auto("hook-one-owner", !g_held.count(id), "your sticky gun brought %llX in, %s", static_cast<unsigned long long>(id),
+                            g_held.count(id) ? "and a guest holds it too" : "no guest holds it");
+        else LOG("[floor] your sticky gun let %llX go", static_cast<unsigned long long>(id));
+        return true;
+    });
+}
+
+bool OrderBusyNow() {
+    const auto state = game::ReadGameState();
+    return OrderBusy(state.known, state.loading, state.cutscene, state.lo);
+}
 
 void HostClaim(void* mgr, int slot, const net::FloorClaim& c, ULONGLONG now) {
     net::ClaimResult result = net::ClaimResult::refused;
@@ -1480,6 +1780,7 @@ void HostClaim(void* mgr, int slot, const net::FloorClaim& c, ULONGLONG now) {
             if (h.name != c.name) why = " (different item)", result = net::ClaimResult::stale;
             else {
                 h.deferred_drop.reset();  // picked back up before the original streamed in
+                h.to_bed = false;         // or off the truck again before it was on yours
                 if (h.stored != store) {
                     h.stored = store;
                     h.body_tries = 0;
@@ -1498,13 +1799,17 @@ void HostClaim(void* mgr, int slot, const net::FloorClaim& c, ULONGLONG now) {
             std::uint32_t name = 0;
             if (g_used_up.contains(c.host_id)) {
                 why = " (already consumed or reserved for recovery)", result = net::ClaimResult::stale;
-            } else if (!b || !ReadRec(b, &r) || !Shareable(mgr, b, r, &name)) {
+            } else if (!b || !ReadRec(b, &r) || !(Shareable(mgr, b, r, &name) || (!store && ShareableOnBed(mgr, b, r, &name)))) {
                 // Refused: somebody carries it, and the guest gives its copy up. Not in this world now: the guest keeps it.
                 why = NotLooseWhy(mgr, c.host_id);
                 if (!b) result = net::ClaimResult::stale;
+                // Its take out of the box is on its way: refused, the guest put away what it had just taken (2026-12-28 22:52:00).
+                else if (posts::Takes(slot, c.host_id)) why = " (this guest is taking it out of a post)", result = net::ClaimResult::stale;
             } else if (name != c.name) {
                 why = " (different item)", result = net::ClaimResult::stale;
-            } else if (r.At<std::uint64_t>(kMission) && (game::ReadGameState().lo & kHostBusyWithOrder)) {
+            } else if (Caught(mgr, b) || g_hooked.count(c.host_id)) {
+                why = " (your sticky gun has it)";  // hidden now, it would still land on your truck: there twice
+            } else if (r.At<std::uint64_t>(kMission) && OrderBusyNow()) {
                 // A guest took an order's five pieces while the host's scene showed how to load them: the host's cargo
                 // screen opened with nothing to load and never closed (2026-12-19 22:16).
                 why = " (order cargo, and the host is in a cutscene, the ring menu or the cargo screen)";
@@ -1523,7 +1828,12 @@ void HostClaim(void* mgr, int slot, const net::FloorClaim& c, ULONGLONG now) {
                     LOG("[floor] restored mission %llX to returning guest %d",
                         static_cast<unsigned long long>(c.host_id), slot);
                 }
-                g_held[c.host_id] = {b, name, r.At<std::uint64_t>(kMission) != 0, r.At<std::uint64_t>(kMission), PlaceOf(r), slot, store};
+                Held& held = g_held[c.host_id] = {b, name, r.At<std::uint64_t>(kMission) != 0, r.At<std::uint64_t>(kMission), PlaceOf(r), slot, store};
+                if (void* const from = r.At<void*>(kSlot)) {  // off your truck: out of its slot after the lock (HostBeds)
+                    held.on_slot = from, held.off_bed = true;
+                    if (const auto* bed = BedOf(Rd<void*>(from, 8))) std::memcpy(held.taken_at.pos, bed->pos, sizeof(bed->pos));
+                    LOG("[floor] guest %d takes %llX off your truck %08X", slot, static_cast<unsigned long long>(c.host_id), BedId(Rd<void*>(from, 8)));
+                }
                 PublishSaveView();  // at once: a save may start before the end of this frame
                 // Off every guest's floor at once: the others put their mirror away and see it on this guest's body.
                 for (GuestView& v : g_views) v.ground.erase(c.host_id);
@@ -1555,6 +1865,8 @@ void HostClaim(void* mgr, int slot, const net::FloorClaim& c, ULONGLONG now) {
         result = HostWear(mgr, slot, c, &why);
     } else if (c.op == net::ClaimOp::deliver) {
         result = HostDeliver(slot, c, &why);
+    } else if (c.op == net::ClaimOp::load) {
+        result = HostLoad(mgr, slot, c, &why);
     } else {  // new_drop
         result = HostNewDrop(mgr, slot, c, &why);
     }
@@ -1572,6 +1884,7 @@ struct Loose {
     bool mission;
     std::uint64_t link;
     net::FloorPlace place;
+    bool bed = false, bike = false;
 };
 
 // One served guest's view against this poll's loose pieces: the 150 m (guest) / 60 m (host) test and the 2-poll
@@ -1584,7 +1897,8 @@ void PollView(void* mgr, int slot, GuestView& v, const std::vector<Loose>& loose
         const double d = Dist(l.place.pos, v.center);
         if (d > kGuestRadius && Dist(l.place.pos, g_me) > kHostRadius) continue;
         HostPiece& p = v.ground[l.id];
-        p.b = l.b, p.name = l.name, p.mission = l.mission, p.link = l.link, p.place = l.place, p.dist = d;
+        p.b = l.b, p.name = l.name, p.mission = l.mission, p.link = l.link, p.place = l.place, p.dist = d, p.bed = l.bed, p.bike = l.bike;
+        if (l.bed) p.guest_placed = false;
         p.here = true;
     }
     std::string added, removed;
@@ -1635,10 +1949,10 @@ void PutAwayLeft(void* mgr, ULONGLONG) {
             continue;
         }
         if (action == HeldAction::bind) {
-            if (h.mission) g_used_up.insert(it->first), HideRecord(b, true);
+            if (h.mission) g_used_up[it->first] = h, HideRecord(b, true);
             else g_host_deletes.push_back(it->first);
         }
-        LOG("[floor] %llX is back in your world after guest %d used it up or left with it: %s",
+        LOG("[floor] %llX is back in your world after guest %d used it up: %s",
             static_cast<unsigned long long>(it->first), h.owner,
             action != HeldAction::bind ? "another piece or carrier, left alone"
             : h.mission                ? "a mission piece, kept hidden"
@@ -1647,8 +1961,33 @@ void PutAwayLeft(void* mgr, ULONGLONG) {
     }
 }
 
+// Finds that parcel, and looks once whether its gear is here to be taken. Context L.
+void WatchFirstCargo(void* mgr, ULONGLONG now) {
+    static ULONGLONG s_next = 0, s_since = 0;
+    if (now < s_next) return;
+    s_next = now + 100;
+    if (!orders::IsShared(orderlog::kSecondOrder)) return void(g_first_parcel = 0);
+    std::uint64_t parcel = 0;
+    int gear = 0;
+    const auto n = Rd<std::int32_t>(mgr, 0x80);  // every record
+    void* const* list = Rd<void* const*>(mgr, 0x88);
+    for (std::int32_t i = 0; list && i < n && i < 0x8000; ++i) {
+        const void* b = Rd<void*>(list, std::size_t(i) * 8);
+        const auto state = Rd<std::uint8_t>(b, kState);
+        if (!b || state == 0 || state == 3) continue;
+        const auto id = Rd<std::uint64_t>(b, kId);
+        if ((Rd<std::uint64_t>(b, kMission) & kLinkMask) == orderlog::kSecondOrder) parcel = id;
+        else gear += IsFirstGear(Rd<std::uint32_t>(Rd<void*>(b, kItem), kItemName), id, g_first_parcel) && !RecordHidden(b);
+    }
+    if (parcel && parcel != g_first_parcel) g_first_parcel = parcel, s_since = now;
+    if (!s_since || now - s_since < 8000 || game::ReadGameState().cutscene) return;  // a scene hides all cargo
+    s_since = 0;
+    selfcheck::Auto("first-gear", gear == 4, "%d of the 4 pieces of extra gear made with the first delivery are here to take", gear);
+}
+
 void HostLocked(void* mgr, ULONGLONG now) {
     CacheStash(mgr);
+    WatchFirstCargo(mgr, now);
     RunFollowups(mgr, now);
     PutAwayLeft(mgr, now);
     // 3. Held records: still there, still loose, still hidden (a new entity is hidden again).
@@ -1751,7 +2090,7 @@ void HostLocked(void* mgr, ULONGLONG now) {
         ++it;
     }
     for (auto it = g_used_up.begin(); it != g_used_up.end();) {
-        void* b = ById(mgr, *it);
+        void* b = ById(mgr, it->first);
         if (!b || Rd<void*>(b, kSlot)) {
             it = g_used_up.erase(it);
             continue;
@@ -1767,9 +2106,32 @@ void HostLocked(void* mgr, ULONGLONG now) {
         std::uint32_t name = 0;
         if (!ReadRec(b, &r) || !Shareable(mgr, b, r, &name)) continue;
         const std::uint64_t id = r.At<std::uint64_t>(kId);
+        if (Caught(mgr, b) && !std::exchange(g_hooked[id], now))
+            LOG("[floor] your sticky gun has %llX%s", static_cast<unsigned long long>(id), g_held.count(id) ? ", which a guest holds" : "");
         if (g_held.count(id) || g_used_up.count(id)) continue;
         loose.push_back({id, b, name, r.At<std::uint64_t>(kMission) != 0, r.At<std::uint64_t>(kMission), PlaceOf(r)});
     }
+    HostHooked(mgr, now);
+    // What is on your trucks, by the truck's place.
+    if (now - g_bed_ids_ms >= 250) g_bed_ids_ms = now, g_bed_ids = BedRecords(mgr);
+    std::erase_if(g_bed_places, [](const auto& p) { return !BedOf(p.first); });
+    for (const auto& bed : g_beds)
+        if (!bed.copy) g_bed_places[bed.node].Update(bed.pos);
+    const std::size_t on_floor = loose.size();
+    for (const std::uint64_t id : g_bed_ids) {
+        void* b = ById(mgr, id);
+        Rec r;
+        std::uint32_t name = 0;
+        if (g_held.count(id) || g_used_up.count(id) || !ReadRec(b, &r) || !ShareableOnBed(mgr, b, r, &name)) continue;
+        const auto* bed = BedOf(Rd<void*>(r.At<void*>(kSlot), 8));
+        const auto at = bed ? g_bed_places.find(bed->node) : g_bed_places.end();
+        if (at == g_bed_places.end()) continue;  // the copy of another player's truck: it goes when they do
+        loose.push_back({id, b, name, r.At<std::uint64_t>(kMission) != 0, r.At<std::uint64_t>(kMission), PlaceOf(r), true, bed->bike});
+        std::memcpy(loose.back().place.pos, at->second.told, sizeof(at->second.told));
+    }
+    static std::size_t s_on_beds = 0;
+    if (const std::size_t n = loose.size() - on_floor; n != s_on_beds)
+        s_on_beds = n, LOG("[floor] %zu piece(s) on your truck(s) are shared with the guests", n);
     // How far from you your game still has cargo lying: the guest's 500 m (KeepAside) rests on it.
     static ULONGLONG s_reach_ms = 0;
     static double s_reach = 0;
@@ -1796,7 +2158,7 @@ void HostLocked(void* mgr, ULONGLONG now) {
     HostOwners(mgr, now);
     g_loose_ids.clear();
     for (const auto& piece : loose)
-        if (g_owner.count(piece.id) && !g_held.count(piece.id) && !g_used_up.count(piece.id))
+        if (!piece.bed && g_owner.count(piece.id) && !g_held.count(piece.id) && !g_used_up.count(piece.id))
             g_loose_ids[piece.id] = {piece.place.pos[0], piece.place.pos[1], piece.place.pos[2]};
     g_first_poll_after_load = false;
 }
@@ -1843,7 +2205,7 @@ void HostPublish(ULONGLONG now) {
             net::GroundEntry e;
             e.host_id = id, e.name = p.name, e.place = p.place, e.link = p.link, e.dest = LostDest(p.link, now);
             e.flags = static_cast<std::uint8_t>((p.mission ? net::kGroundMission : 0) |
-                                                (p.guest_placed ? net::kGroundGuestPlaced : 0));
+                                                (p.guest_placed ? net::kGroundGuestPlaced : 0) | (p.bed ? net::kGroundStored | (p.bike ? net::kGroundBike : 0) : 0));
             if (g_loose_ids.count(id)) g_owner.at(id).Label(e, slot, v.conn);
             if (p.mission)
                 if (auto* receipt = g_host_receipts.Find(id, p.link, p.name)) e.guest_key = receipt->ticket;
@@ -1882,39 +2244,38 @@ WorldTransform RestoreSpot(const Held& h) {
     return t;
 }
 
-// Context L: the held records of the guest that left. Ordinary pieces are its own now (deleted here); mission pieces
-// stay hidden for the order (the guest keeps its copy). Body detaches run after the manager lock is released.
+// Context L: what the guest that left (or loads this world anew) held lies on the floor again where it stood. Its own copies are gone
+// with the copy of the world it played in; after a short drop of the line it gives them up itself (GuestRestoreLocked). Kept hidden
+// or deleted here, as with two worlds, the pieces were nobody's. Body detaches run after the manager lock is released.
 void HostRestore(void* mgr, ULONGLONG) {
     CacheStash(mgr);
+    int n = 0;
     for (auto it = g_held.begin(); it != g_held.end();) {
         if (g_restore_owner && it->second.owner != g_restore_owner) {
             ++it;
             continue;
         }
         const std::uint64_t id = it->first;
+        const Held h = it->second;
         void* b = ById(mgr, id);
-        if (!it->second.b || ResolveHeld({id, it->second.name, it->second.link}, IdentityOf(b), false, false) != HeldAction::bind)
-            b = nullptr;
-        if (PutAwayOnReturn(it->second, b)) g_left[id] = it->second;
-        // Mission pieces belong to the host order. Never classify a disconnect as consumption.
-        const bool mission = it->second.mission;
-        if (mission && b && Rd<std::uint64_t>(b, kMission) != it->second.link) {
-            LOG("[floor] disconnected guest's piece %llX changed order: left alone", static_cast<unsigned long long>(id));
-        } else if (b && it->second.on_slot && Rd<void*>(b, kSlot) == it->second.on_slot) {
-            // The guest's game keeps its copy in its carriers (GuestRestoreLocked): yours stays hidden, not on your
-            // floor, or both of you have the order cargo (the owner: no doubles; review of #63, 2026-12-13).
-            g_off_body.push_back({id, PieceMove::away, false, {}, !mission, "the guest left", it->second.on_slot});
-            if (mission) g_used_up.insert(id);
-        } else if (b && mission && !Rd<void*>(b, kSlot)) {
-            g_used_up.insert(id);
-            LOG("[floor] guest %d left holding your mission piece %llX: kept hidden for your order (the guest keeps "
-                "its copy)", it->second.owner, static_cast<unsigned long long>(id));
-        } else if (!b || Rd<void*>(b, kSlot))
-            LOG("[floor] guest %d left: held %llX is gone or in a slot: left as it is", it->second.owner,
-                static_cast<unsigned long long>(id));
-        else
-            g_host_deletes.push_back(id);  // the guest keeps it: deleted here after the unlock (HostDeletes)
+        const HeldIdentity live = IdentityOf(b);
+        void* slot = b ? Rd<void*>(b, kSlot) : nullptr;
+        const bool same = h.b && ResolveHeld({id, h.name, ExpectedLink(h, b, live.link)}, live, slot && slot != h.on_slot, false) == HeldAction::bind;
+        g_host_receipts.Forget(id);
         it = g_held.erase(it);
+        if (!same) {  // not in this world now: it comes back with its save, on the ground
+            LOG("[floor] guest %d left: held %llX is gone or in a slot: left as it is", h.owner, static_cast<unsigned long long>(id));
+            continue;
+        }
+        WorldTransform t = RestoreSpot(h);
+        // Not one who loads this world anew, and takes it up again.
+        if (const unsigned bit = 1u << h.owner; !(g_views_anew & bit) && !(session::FloorGuests() & bit))
+            g_left_pieces.push_back({id, h.owner, {t.pos[0], t.pos[1], t.pos[2]}});
+        double x = 0, y = 0;
+        SpreadOut(n++, &x, &y);
+        t.pos[0] += x, t.pos[1] += y;
+        if (slot) g_off_body.push_back({id, PieceMove::down, true, t, false, "the guest left", slot, {id, t, false, h.link, true}});
+        else ShowHeld(id, b, t, "the guest that held it left");
     }
 }
 
@@ -1925,19 +2286,19 @@ void PublishGuestView(std::unordered_map<const void*, ViewEntry>& v, std::vector
 // mirrors (published after each poll and each create, so a save sees a new mirror at most one frame late).
 void PublishSaveView() {
     std::unordered_map<const void*, ViewEntry> v;
-    // Ordinary cargo stays in the guest save. The host's original mission record
-    // gets a recovery position instead of being discarded with display copies.
+    // A guest keeps nothing of its visit, so what it carries is in this save or nowhere: left out, it was gone for good after a
+    // death of the host (its record never came back).
     std::vector<const void*> no_tags;  // hidden where they lay: no floating tag either (issue #34)
     std::vector<std::uint64_t> no_markers;  // another player carries them: no order's marker
     for (const auto& [id, h] : g_held)
         if (h.b) {
-            v[h.b] = {id, RestoreSpot(h), !h.mission, h.link};
+            v[h.b] = {id, RestoreSpot(h), false, h.link, true};
             no_markers.push_back(id);
             if (!h.on_slot) no_tags.push_back(h.b);  // on the body: its tag may show there (the owner: on a scan)
         }
     // Keep the recovery entry across DROP and the pause before terminal commit.
     auto preserve = [&](const ViewEntry& entry) {
-        if (entry.recovery_link && g_mgr)
+        if (entry.recover && g_mgr)
             if (void* record = ById(g_mgr, entry.id)) v[record] = entry;
     };
     for (const auto& move : g_off_body) preserve(move.recovery);
@@ -1958,7 +2319,7 @@ void PublishSaveView() {
 
 // ---- Guest ----
 enum class Origin { adopted, created };
-enum class MState { creating, ground, held, away, gone };
+enum class MState { creating, ground, held, away, gone, bed };  // bed: on a truck here, as the host's is on its own
 const char* StateName(MState s) {
     switch (s) {
     case MState::creating: return "creating";
@@ -1966,12 +2327,14 @@ const char* StateName(MState s) {
     case MState::held: return "held";
     case MState::away: return "away";
     case MState::gone: return "gone";
+    case MState::bed: return "on a truck";
     }
     return "?";
 }
 struct Mirror {
     std::uint64_t host_id = 0, local_id = 0;  // local_id 0: not requested yet
     bool stored = false;
+    bool asked = false;  // AskAgain, since the host last held it for you
     GuestCarry carry;
     ULONGLONG store_retry = 0;
     std::uint32_t ticket = 0;
@@ -1992,6 +2355,15 @@ struct Mirror {
     float wear_case = 0, wear_contents = 0;
     bool wear_known = false;
     ULONGLONG wear_hold = 0;
+    // On a truck: when it is next told that you loaded it, and when your copy is next moved; it is out of sight, off a truck.
+    ULONGLONG load_retry = 0, bed_retry = 0;
+    bool bed_aside = false;
+    WorldTransform off_at{};    // where it came off the truck: kept there, unseen, until it is put away (HoldOffBed)
+    double off_fell = 0;        // how far it got from there at most, and how often the game showed it again
+    int off_shown = 0;
+    void* bed = nullptr;  // that truck's carrier node
+    ULONGLONG caught_ms = 0;               // your sticky gun had it then
+    bool caught = false, give_up = false;  // your sticky gun pulls it in; the host refused it meanwhile
 };
 // Requests not seen in 3 s, by local id -> the host piece they were for. A late one (test 2026-12-13 18:22: all four
 // of a guest's requests showed up 12-22 s late, after both tries were given up, and were deleted as strays, so the
@@ -2104,6 +2476,16 @@ void TellPickedNow(void* b) {
     LOG("[floor] %llX: your order is told you picked it up%s", static_cast<unsigned long long>(Rd<std::uint64_t>(b, kId)),
         (*flags & kPicked) ? "" : " (NOT taken by the game)");
 }
+}  // namespace
+bool CountPick(void* b) {
+    if (!b || !Get().baggage_first_pick || !Rd<std::uint64_t>(b, kMission) || (Rd<std::uint32_t>(b, kFlags2) & kNoPick)) return false;
+    auto* flags = reinterpret_cast<std::uint32_t*>(static_cast<char*>(b) + kFlags);
+    if (*flags & kPicked) return false;
+    *flags |= kPickShown;  // no pick-up message: it is not on you
+    CallFirstPick(b);
+    return (*flags & kPicked) != 0;
+}
+namespace {
 void TellPicked(Mirror& m) {
     if (!g_lock_held) return TellPickedNow(m.b);
     const std::uint64_t id = Rd<std::uint64_t>(m.b, kId);
@@ -2136,12 +2518,12 @@ void SetState(Mirror& m, MState s, const char* why) {
         LinkHeld(m, true);
         m.carry = {Rd<std::uint64_t>(m.b, kMission)};
     }
-    else if (m.state == MState::held && (s == MState::ground || s == MState::away)) LinkHeld(m, false);  // not gone: used up
+    else if ((m.state == MState::held || m.state == MState::bed) && (s == MState::ground || s == MState::away)) LinkHeld(m, false);  // not gone: used up
     LOG("[floor] mirror %llX (local %llX, %s): %s -> %s%s%s", static_cast<unsigned long long>(m.host_id),
         static_cast<unsigned long long>(m.local_id), m.origin == Origin::adopted ? "adopted" : "created",
         StateName(m.state), StateName(s), *why ? ": " : "", why);
     m.state = s;
-    m.in_slot = Debounce{s == MState::held, 0};
+    m.in_slot = Debounce{s == MState::held || s == MState::bed, 0};
 }
 
 // Guest step 8: a requested mirror found by its id within 3 s; otherwise "dropped" (quota or unknown name), asked
@@ -2195,7 +2577,7 @@ void Verify(void* mgr, Mirror& m, ULONGLONG now) {
 
 // Opens a claim for this mirror, with where its record lies now and its wear. Nothing if the newest open claim for
 // the piece is already this op (the session repeats open claims by itself).
-bool OpenClaimFor(Mirror& m, net::ClaimOp op, ULONGLONG now, std::uint32_t terminal = 0) {
+bool OpenClaimFor(Mirror& m, net::ClaimOp op, ULONGLONG now, std::uint32_t terminal = 0, const double* at = nullptr) {
     net::ClaimOp last;
     if (g_book.LastOpen(m.host_id, &last) && last == op) return false;
     net::FloorClaim c;
@@ -2222,6 +2604,7 @@ bool OpenClaimFor(Mirror& m, net::ClaimOp op, ULONGLONG now, std::uint32_t termi
     }
     Rec r;
     c.place = ReadRec(m.b, &r) ? PlaceOf(r) : m.entry.place;  // no record here: as the host last sent it
+    if (at) std::memcpy(c.place.pos, at, sizeof(c.place.pos));
     const std::uint32_t req = g_book.Open(c, now);
     LOG("[floor] %s req %u sent for %llX (local %llX) at %.2f %.2f %.2f", OpName(op), req,
         static_cast<unsigned long long>(m.host_id), static_cast<unsigned long long>(m.local_id), c.place.pos[0],
@@ -2285,6 +2668,7 @@ bool GiveUpRefused(void* mgr, std::uint64_t host_id) {
     if (it == g_mirrors.end() || it->second.state != MState::held || it->second.stored || it->second.carry.waiting) return false;
     const Mirror& m = it->second;
     void* b = m.local_id ? ById(mgr, m.local_id) : nullptr;
+    if (b && !Rd<void*>(b, kSlot) && m.caught) return it->second.give_up = true, false;  // once it has landed (GuestLocked)
     if (!b || !Rd<void*>(b, kSlot) || (Rd<std::uint32_t>(b, kFlags) & kConsumedOnDetach) == kConsumedOnDetach) return false;
     g_refused.push_back({m.local_id, m.entry.name, {m.last_pos[0], m.last_pos[1], m.last_pos[2]}, Rd<std::uint64_t>(b, kMission) != 0});
     g_guest_receipts.Forget(host_id, m.ticket);
@@ -2292,6 +2676,25 @@ bool GiveUpRefused(void* mgr, std::uint64_t host_id) {
     g_mirrors.erase(it);
     return true;
 }
+
+// A piece of the copied world on a truck here has the host's number: it is the copy of the host's, as it lies.
+bool AdoptOnBed(void* mgr, std::uint64_t id, const net::GroundEntry* e, ULONGLONG now) {
+    void* b = visit::Here() && g_copied.count(id) && !g_by_local.count(id) && !g_mirrors.count(id) ? ById(mgr, id) : nullptr;
+    Rec r;
+    std::uint32_t name = 0;
+    if (!b || !ReadRec(b, &r) || !ShareableOnBed(mgr, b, r, &name) || (e && e->name != name)) return false;
+    Mirror m;
+    m.host_id = m.local_id = id, m.b = b, m.origin = Origin::adopted, m.state = MState::bed, m.in_slot.state = true, m.still_since = now;
+    if (e) m.entry = *e;
+    else m.entry.host_id = id, m.entry.name = name, m.entry.link = r.At<std::uint64_t>(kMission), m.entry.place = PlaceOf(r);
+    std::memcpy(m.last_pos, m.entry.place.pos, sizeof(m.last_pos));
+    LOG("[floor] %llX on the truck %08X here is the host's%s", static_cast<unsigned long long>(id), BedId(Rd<void*>(r.At<void*>(kSlot), 8)),
+        e ? net::GroundOnBed(e->flags) ? ", on its truck too" : ", which is elsewhere now" : ", not in its list now");
+    g_by_local[id] = id;
+    g_mirrors[id] = m;
+    return true;
+}
+ULONGLONG g_bed_scan_ms = 0;
 
 void ApplySnapshot(void* mgr, ULONGLONG now) {
     const net::Ground& g = g_snap;
@@ -2324,6 +2727,11 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
                 : c.claim.op == net::ClaimOp::take ? " (the piece stays in your hands)"
                 : c.claim.op == net::ClaimOp::drop ? " (the host keeps its piece put away)"
                                                    : "");
+    }
+    for (const net::GroundEntry& e : g.entries) AdoptOnBed(mgr, e.host_id, &e, now);
+    if (now - g_bed_scan_ms >= 1000) {
+        g_bed_scan_ms = now;
+        for (const std::uint64_t id : BedRecords(mgr)) AdoptOnBed(mgr, id, nullptr, now);
     }
     for (auto& [id, m] : g_mirrors) m.in_snapshot = false;
     std::vector<const net::GroundEntry*> need;
@@ -2399,7 +2807,10 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
         }
         Mirror& m = it->second;
         m.entry = e, m.in_snapshot = true;
-        const bool held_by_guest = (e.flags & net::kGroundHeldByGuest) != 0;
+        const bool held_by_guest = (e.flags & net::kGroundHeldByGuest) != 0, on_bed = net::GroundOnBed(e.flags);
+        if (m.b && on_bed && m.state == MState::held && !m.carry.waiting && OnBed(Rd<void*>(m.b, kSlot)) && !g_book.LastOpen(e.host_id, nullptr))
+            SetState(m, MState::bed, "it is on the host's truck too");
+        else if (m.b && held_by_guest && m.state == MState::bed) SetState(m, MState::held, "the host has it as yours");
         if (held_by_guest || !m.b) continue;
         const WorldTransform t = TransformOf(e.place);
         const bool settled = !Rd<void*>(m.b, kSlot) && m.in_slot.streak == 0;  // not being picked up right now
@@ -2407,7 +2818,7 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             if (now < m.unstash_retry_ms) continue;
             if (Unstash(m.local_id, m.b, t, "back on the host's floor")) SetState(m, MState::ground, "back on the floor");
             else m.unstash_retry_ms = now + 5000;
-        } else if (m.state == MState::ground && settled && !(e.flags & net::kGroundGuestPlaced) &&
+        } else if (m.state == MState::ground && settled && !on_bed && !m.bed_aside && !(e.flags & net::kGroundGuestPlaced) &&
                    now - m.still_since >= 2000) {
             const double d = Dist(m.last_pos, e.place.pos);
             if (d > 1.0) {  // asleep and more than 1 m off: to the host's spot (never while it moves: physics)
@@ -2429,6 +2840,9 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             Spot s;
             s.name = e->name, s.mission = (e->flags & net::kGroundMission) != 0, s.order = s.mission ? e->link : 0;
             s.id = visit::Here() && g_copied.count(e->host_id) ? e->host_id : 0;
+            // On the host's truck: never another piece that lies beside it here.
+            if (net::GroundOnBed(e->flags))
+                if (void* own = s.id ? ById(mgr, s.id) : nullptr; !own || Rd<void*>(own, kSlot)) s.name = 0;
             std::memcpy(s.pos, e->place.pos, sizeof(s.pos));
             entries.push_back(s);
         }
@@ -2505,7 +2919,7 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             std::unordered_map<std::uint64_t, OwnSent> own = g_own_sent;
             own.insert(g_own_picked.begin(), g_own_picked.end());
             for (const auto& [own_id, sent] : own) {
-                if (g_by_local.count(own_id) || sent.name != need[i]->name || Dist(sent.pos, need[i]->place.pos) > 1.0)
+                if (g_by_local.count(own_id) || net::GroundOnBed(need[i]->flags) || sent.name != need[i]->name || Dist(sent.pos, need[i]->place.pos) > 1.0)
                     continue;
                 void* ob = ById(mgr, own_id);
                 Rec orr;
@@ -2538,6 +2952,14 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
             g_mirrors[m.host_id] = m;  // made after the unlock (Request takes the lock itself)
         }
     }
+    for (auto& [id, m] : g_mirrors) {
+        const bool reserved = m.in_snapshot && (m.entry.flags & net::kGroundHeldByGuest);
+        if (reserved) m.asked = false;
+        if (!AskAgain(m.state == MState::held, m.stored, m.carry.waiting || !m.b, reserved, g_book.LastOpen(id, nullptr), m.asked)) continue;
+        m.asked = true;
+        LOG("[floor] the host does not hold %llX for you, you carry it: asked again", static_cast<unsigned long long>(id));
+        OpenTake(m, now);
+    }
     // Mirrors whose piece left the host's floor (the host took, delivered or lost it): put away, kept (spec (7)).
     // Only well inside the snapshot's radius: beyond it the host does not report, so absence means nothing.
     for (auto it = g_mirrors.begin(); it != g_mirrors.end();) {
@@ -2553,6 +2975,11 @@ void ApplySnapshot(void* mgr, ULONGLONG now) {
         const double center[3] = {g.center[0], g.center[1], g.center[2]};
         if (m.state == MState::ground && m.b && !Rd<void*>(m.b, kSlot) && m.in_slot.streak == 0 &&
             Dist(m.last_pos, center) <= g.radius - kStashMargin) {
+            if (m.bed_aside) {
+                selfcheck::Auto("truck-unload", m.off_fell < 0.5, "%llX, which the host took off its truck, moved %.2f m at most before it was put away; shown again by the game %d time(s)",
+                                static_cast<unsigned long long>(m.host_id), m.off_fell, m.off_shown);
+                selfcheck::Ask("truck-unload", "%s took cargo off the truck: did it go without falling to the ground on your screen?", session::DisplayName(0).c_str());
+            }
             if (Rd<std::uint64_t>(m.b, kMission) != 0 &&
                 (Rd<std::uint32_t>(m.b, kFlags) & kConsumedOnDetach) != kConsumedOnDetach) {
                 // This world's own order cargo is never put away or deleted (2026-12-14 14:00:13, game over: the
@@ -2648,7 +3075,9 @@ void GuestOwnDrops(void* mgr, ULONGLONG now) {
         }
         net::FloorClaim c;
         c.op = net::ClaimOp::new_drop;
-        c.host_id = r.At<std::uint64_t>(kMission);
+        // Lost cargo made since you came (an animal you caught) has a number the host's save may have given to another piece: not told.
+        const auto link = r.At<std::uint64_t>(kMission);
+        c.host_id = posts::OwnLostParcel(link) && visit::Here() && !g_copied.count(d.id) ? 0 : link;
         c.guest_key = static_cast<std::uint32_t>(d.id);
         c.name = name;
         c.place = PlaceOf(r);
@@ -2674,6 +3103,7 @@ void ExtrasFollowHost(void* mgr) {
     for (auto& [id, x] : g_extra) {
         void* b = x.aside ? ById(mgr, id) : nullptr;
         if (!b || Rd<void*>(b, kSlot) || !orderpicks::HostHas(Rd<std::uint64_t>(b, kMission))) continue;
+        if (orders::IsShared(Rd<std::uint64_t>(b, kMission) & kLinkMask)) continue;  // sharedcargo's: beside the host it came near a terminal, and yours was handed in
         WorldTransform at{};
         if (!game::ReadMemory(static_cast<char*>(b) + kTransform, &at, sizeof(at))) continue;
         WorldTransform t = at;
@@ -2688,7 +3118,23 @@ void ExtrasFollowHost(void* mgr) {
     }
 }
 
+// What the host took off its truck (into its hands, or used up) is out of the slot here at once, but put away only with the next list, a second
+// later: until then it fell to the ground, the game showed it again and it took damage (the owner, 2026-12-29). Context L.
+void HoldOffBed(void* mgr) {
+    for (auto& [hid, m] : g_mirrors) {
+        if (!m.bed_aside || m.state != MState::ground || m.in_snapshot) continue;
+        void* const b = ById(mgr, m.local_id);
+        WorldTransform at{};
+        if (!b || b != m.b || Rd<void*>(b, kSlot) || !game::ReadMemory(static_cast<char*>(b) + kTransform, &at, sizeof(at))) continue;
+        const double off = Dist(at.pos, m.off_at.pos);
+        m.off_fell = std::max(m.off_fell, off);
+        if (off > 0.05) CallSetTransform(b, &m.off_at);
+        if (!RecordHidden(b)) ++m.off_shown, HideRecord(b, true);
+    }
+}
+
 void GuestExtras(void* mgr, ULONGLONG now) {
+    HoldOffBed(mgr);
     ExtrasFollowHost(mgr);
     if (now - g_extras_ms < 1000) return;
     g_extras_ms = now;
@@ -2731,7 +3177,7 @@ void GuestExtras(void* mgr, ULONGLONG now) {
             const bool lost = (r.At<std::uint32_t>(kFlags) & kConsumedOnDetach) == kConsumedOnDetach || posts::OwnLostParcel(order);
             // Your own order's stays, but for a story order's parcel the host has picked up: one for both (the owner, 2026-12-27).
             const bool host_has = order && !lost && !posts::PerSaveOrder(order) && orderpicks::HostHas(order);
-            if (order && !lost && !host_has) {
+            if (!host_has && !MayPutAside(order != 0, lost, visit::Here() && g_copied.count(id))) {
                 // Its floor tells it before its picks do: not shown for that moment.
                 if (const auto it = g_extra.find(id); it != g_extra.end() && it->second.aside && now - it->second.since >= kExtraWaitMs) ShowExtra(id, b, "the host no longer has the order's parcel");
                 continue;
@@ -2796,6 +3242,7 @@ void GuestMuleDrops(void* mgr, ULONGLONG now) {
 
 void GuestLocked(void* mgr, ULONGLONG now) {
     CacheStash(mgr);
+    WatchFirstCargo(mgr, now);
     RunFollowups(mgr, now);
     // 1b. The host's pieces you handed in (test 2026-12-13 18:33: the guest's own world reloaded on the way, so the
     // records' disappearance was taken for the load and the host never heard): GONE with the terminal, so the host's
@@ -2812,6 +3259,7 @@ void GuestLocked(void* mgr, ULONGLONG now) {
             const auto mit = g_mirrors.find(bl->second);
             if (mit == g_mirrors.end()) continue;
             Mirror& m = mit->second;
+            if (m.state == MState::bed) OpenTake(m, now);  // off the truck: yours first, or the host refuses it
             OpenClaimFor(m, net::ClaimOp::gone, now, terminal);
             SetState(m, MState::gone, "you handed it in: the host's game hands its piece in at the same terminal");
             g_by_local.erase(bl);
@@ -2833,12 +3281,21 @@ void GuestLocked(void* mgr, ULONGLONG now) {
                 OpenClaimFor(m, net::ClaimOp::deliver, now, terminal))
                 ++asked;
         }
+        // The host's order cargo that lies on a truck beside you: one ask for each truck, the host's game takes what is on it.
+        std::vector<const void*> trucks;
+        if constexpr (kDevTools)
+            for (auto& [hid, m] : g_mirrors) {
+                const auto* bed = m.state == MState::bed && m.in_snapshot && net::GroundOnBed(m.entry.flags) ? BedOf(m.bed) : nullptr;
+                if (!bed || asked >= 8 || Dist(bed->pos, g_me) > kTerminalBedM || std::find(trucks.begin(), trucks.end(), bed->node) != trucks.end() ||
+                    !AskHostToDeliver(m.entry.link, m.local_id, offered) || !OpenClaimFor(m, net::ClaimOp::deliver, now, terminal, bed->pos)) continue;
+                trucks.push_back(bed->node), ++asked;
+            }
     }
     // Hand-ins above have explicit evidence. Never infer them from the
     // temporary disappearance of a carried copy during a world transition.
     const bool scene = game::ReadGameState().cutscene;
     // 2. Each mirror still the record it was; 3. pick-ups seen over 2 polls.
-    std::vector<std::uint64_t> lost;
+    std::vector<std::uint64_t> lost, landed;
     for (auto& [hid, m] : g_mirrors) {
         if (m.state == MState::creating) {
             Verify(mgr, m, now);
@@ -2893,6 +3350,32 @@ void GuestLocked(void* mgr, ULONGLONG now) {
             std::memcpy(m.last_pos, t.pos, sizeof(m.last_pos));
             m.still_since = now;
         }
+        if (m.state == MState::bed) {
+            const bool gone = !OnBed(slot);
+            const vehicleprobe::Bed* const was = BedOf(m.bed);
+            if (!gone) m.bed = Rd<void*>(slot, 8);
+            const vehicleprobe::Bed* bed = BedOf(m.bed);
+            if (kDevTools && !gone && was && bed && was->node != bed->node) {  // to the host as any piece you take and load
+                SetState(m, MState::held, "you moved it to another vehicle");
+                m.load_retry = now + 1000;
+                OpenTake(m, now);
+                continue;
+            }
+            if (bed) std::memcpy(m.last_pos, bed->pos, sizeof(m.last_pos));
+            if (!m.in_slot.Update(!gone) || !gone) continue;
+            if (!slot && !YouUnloaded(bed != nullptr, bed && bed->theirs)) {
+                SetState(m, MState::ground, "off the truck without you: it goes on again");
+                continue;
+            }
+            SetState(m, MState::held, "you took it off the truck");
+            OpenTake(m, now);
+            if (!slot) {
+                SetState(m, MState::ground, "you put it down beside the truck");
+                OpenClaimFor(m, net::ClaimOp::drop, now);
+                m.settle.Arm(now);
+            }
+            continue;
+        }
         if (m.state == MState::away && CarrierOf(slot) != 9) {
             if (slot != g_stash_slot) {
                 LOG("[floor] mirror %llX left the stash by itself (slot %p)", static_cast<unsigned long long>(hid), slot);
@@ -2937,10 +3420,35 @@ void GuestLocked(void* mgr, ULONGLONG now) {
             lost.push_back(hid);
             continue;
         }
-        const bool carried = slot && slot != g_stash_slot;
+        const bool in_carrier = slot && slot != g_stash_slot;
+        const bool on_way = !slot && (m.state == MState::ground || m.state == MState::held);
+        if (on_way && Caught(mgr, b)) m.caught_ms = now;
+        const bool caught = on_way && m.caught_ms && now - m.caught_ms < kLandMs;
+        if (m.caught && in_carrier) {
+            if (m.give_up) {
+                landed.push_back(hid);
+                continue;
+            }
+            if (!g_book.HasOpen(hid, net::ClaimOp::take))
+                selfcheck::Auto("hook-one-owner", m.in_snapshot && (m.entry.flags & net::kGroundHeldByGuest), "your sticky gun brought %llX in: the host %s",
+                                static_cast<unsigned long long>(hid), m.in_snapshot && (m.entry.flags & net::kGroundHeldByGuest) ? "has it as yours" : "does not have it as yours"),
+                    m.caught = false, m.caught_ms = 0;
+        } else if (caught != m.caught) {
+            LOG("[floor] your sticky gun %s %llX", caught ? "has" : "let go", static_cast<unsigned long long>(hid));
+            m.caught = caught;
+            if (!caught) m.give_up = false;
+        }
+        // You put the host's piece on a truck: the host puts its own on its truck. Refused (it has none there): it stays yours, asked again.
+        if (m.state == MState::held && OnBed(slot) && now >= m.load_retry && !(m.in_snapshot && net::GroundOnBed(m.entry.flags)))
+            if (const auto* bed = BedOf(Rd<void*>(slot, 8)); bed && CopiedCargo(Rd<const void*>(b, kItem))) {
+                m.load_retry = now + 10000;
+                OpenClaimFor(m, net::ClaimOp::load, now, bed->bike, bed->pos);
+            }
+        // What your sticky gun pulls in is taken at the catch, not when it lands: nobody else gets it on its way.
+        const bool carried = in_carrier || caught;
         // The host's order may start here only after you picked its piece up (2026-12-23, the gauges).
         if (carried && m.state == MState::held) LinkHeld(m, true);
-        if (!carried && m.state == MState::ground) WearStep(m, b, now);
+        if (!carried && m.state == MState::ground && !m.bed_aside && !(m.in_snapshot && net::GroundOnBed(m.entry.flags))) WearStep(m, b, now);
         else m.wear_known = false;  // carried or away: agreed again when it lies on the floor
         // A piece this guest dropped, lying still for 1 s: its resting place to the host (SETTLE), once.
         if (!carried && m.state == MState::ground && m.in_slot.streak == 0 && m.settle.Due(m.still_since, now))
@@ -2958,6 +3466,11 @@ void GuestLocked(void* mgr, ULONGLONG now) {
             OpenClaimFor(m, net::ClaimOp::drop, now);
             m.settle.Arm(now);
         }
+    }
+    for (std::uint64_t hid : landed) {  // the host had refused it: another player has it
+        const bool out = GiveUpRefused(mgr, hid);
+        selfcheck::Auto("hook-one-owner", out, "your sticky gun brought %llX in, which another player has: yours %s", static_cast<unsigned long long>(hid), out ? "goes" : "stays, there are two");
+        if (!out) g_mirrors[hid].give_up = g_mirrors[hid].caught = false, g_mirrors[hid].caught_ms = 0;
     }
     for (std::uint64_t hid : lost) {
         g_by_local.erase(g_mirrors[hid].local_id);
@@ -3004,6 +3517,7 @@ void GuestCreates(void* mgr, ULONGLONG now) {
     for (auto& [hid, m] : g_mirrors) {
         if (made >= 4) break;
         if (m.state != MState::creating || m.local_id || now < m.retry_ms) continue;
+        if (net::GroundOnBed(m.entry.flags) && !BedNear(m.entry.place.pos, true, m.entry.flags & net::kGroundBike)) continue;  // that truck does not stand here (yet)
         if (!CallItemByName(m.entry.name)) {  // an unknown name is never requested (the processor would drop it)
             LOG("[floor] create for host %llX: name %08X is unknown in this game: not made",
                 static_cast<unsigned long long>(hid), m.entry.name);
@@ -3016,6 +3530,10 @@ void GuestCreates(void* mgr, ULONGLONG now) {
         // +0x30 rotation, +0xB4 / +0xBC / +0xC4 case, contents, amount as absolute values (>= 0).
         std::memcpy(req + 0x10, &m.entry.name, 4);
         std::memcpy(req + 0x18, m.entry.place.pos, 24);
+        if (net::GroundOnBed(m.entry.flags)) {  // above the truck, not inside it: it goes on it once it is there (GuestBeds)
+            const double z = m.entry.place.pos[2] + 2.5;
+            std::memcpy(req + 0x28, &z, 8);
+        }
         std::memcpy(req + 0x30, m.entry.place.rot, 36);
         // Below 0 the request takes the item's default (spec "game_calls"): passed through as the host's values.
         const float lives[3] = {m.entry.place.case_life, m.entry.place.contents_life, m.entry.place.amount};
@@ -3042,6 +3560,50 @@ void GuestCreates(void* mgr, ULONGLONG now) {
         LOG("[floor] created %llX for host %llX: name %08X at %.2f %.2f %.2f (try %d)", static_cast<unsigned long long>(out),
             static_cast<unsigned long long>(hid), m.entry.name, m.entry.place.pos[0], m.entry.place.pos[1],
             m.entry.place.pos[2], m.create_tries);
+    }
+}
+
+void KeepAt(Mirror& m, void* b) {
+    game::ReadMemory(static_cast<char*>(b) + kTransform, &m.off_at, sizeof(m.off_at));
+    m.off_fell = 0, m.off_shown = 0;
+}
+
+// Your copies follow the host's on and off its truck (NextBedStep). Without the manager lock, as every move in or out of a slot.
+void GuestBeds(ULONGLONG now) {
+    const double center[3] = {g_snap.center[0], g_snap.center[1], g_snap.center[2]};
+    for (auto& [hid, m] : g_mirrors) {
+        if ((m.state != MState::bed && m.state != MState::ground) || !m.b || now < m.bed_retry || m.in_slot.streak) continue;
+        void* b = ById(g_mgr, m.local_id);
+        void* const slot = b ? Rd<void*>(b, kSlot) : nullptr;
+        if (!b || b != m.b || (m.state == MState::bed ? !OnBed(slot) : slot != nullptr) || g_book.LastOpen(hid, nullptr)) continue;
+        const vehicleprobe::Bed* bed = slot ? BedOf(Rd<void*>(slot, 8)) : BedNear(m.entry.place.pos, true, m.entry.flags & net::kGroundBike);
+        const bool in_range = bed && g_have_partner && Dist(bed->pos, center) <= g_snap.radius - kListMarginM && Dist(bed->pos, g_partner.pos) <= kGuestRadius;
+        const BedStep step = NextBedStep(m.state == MState::bed, m.bed_aside, m.in_snapshot, m.entry.flags, in_range);
+        std::string what;
+        // The host moved it from its truck to its bike, or back: off this one first, then on that one as any other.
+        if (step == BedStep::none && m.state == MState::bed && m.in_snapshot && net::GroundOnBed(m.entry.flags) && bed && bed->bike != !!(m.entry.flags & net::kGroundBike)) {
+            m.bed_retry = now + 1000;
+            MovePiece(b, PieceMove::away, nullptr, nullptr, &what);
+            LOG("[floor] the host's %llX is on its %s now, not on this one: %s", static_cast<unsigned long long>(hid), bed->bike ? "truck" : "bike", what.c_str());
+            if (!Rd<void*>(b, kSlot)) KeepAt(m, b), m.bed_aside = true, m.still_since = now, SetState(m, MState::ground, "the host moved it to another vehicle");
+            continue;
+        }
+        if (step == BedStep::none || (step == BedStep::on && !bed)) continue;
+        m.bed_retry = now + 1000;
+        const WorldTransform t = TransformOf(m.entry.place);
+        const bool ok = step == BedStep::on ? OntoBed(b, *bed, &what)
+                                            : MovePiece(b, step == BedStep::down ? PieceMove::down : PieceMove::away, step == BedStep::down ? &t : nullptr, nullptr, &what);
+        LOG("[floor] the host's %llX (local %llX) %s, truck %08X: %s", static_cast<unsigned long long>(hid), static_cast<unsigned long long>(m.local_id),
+            step == BedStep::on ? "goes on the truck here too" : step == BedStep::down ? "lies on the host's floor" : "is on no truck and no floor of the host's: out of sight",
+            bed ? BedId(bed->node) : 0u, what.c_str());
+        if (step == BedStep::on ? ok : !Rd<void*>(b, kSlot)) {
+            m.bed_aside = step == BedStep::off || (step == BedStep::down && !ok);
+            if (step == BedStep::on) ShowOnBody(b), std::memcpy(m.last_pos, bed->pos, sizeof(m.last_pos));
+            if (step == BedStep::down) std::memcpy(m.last_pos, t.pos, sizeof(m.last_pos));
+            if (m.bed_aside) KeepAt(m, b);
+            m.still_since = now;
+            SetState(m, step == BedStep::on ? MState::bed : MState::ground, "as the host's");
+        }
     }
 }
 
@@ -3077,20 +3639,29 @@ void GuestDriftLog(ULONGLONG now) {
 // Disconnect (spec "Edge cases"): created mirrors on the ground or away are deleted (after the unlock), created ones
 // in this player's carriers stay (they are its cargo now); adopted ones are left, and an adopted one put away goes
 // back where it lay (it is this player's own piece).
+// Visiting, the line dropped: this world may go on when it is back, and the host's pieces then lie on its floor (HostRestore). So what
+// you carry of them leaves your hands here (GuestRefused), and what was out of sight stays so.
 void GuestRestoreLocked(void* mgr, ULONGLONG) {
     CacheStash(mgr);
+    const bool visiting = visit::Visiting();
     for (const auto& [id, host] : g_abandoned)  // late creates never seen
         if (void* b = ById(mgr, id); b && !Rd<void*>(b, kSlot)) g_to_delete.push_back(id);
     g_abandoned.clear();
-    for (const auto& [id, x] : g_extra)
-        if (void* b = x.aside ? ById(mgr, id) : nullptr; b && !Rd<void*>(b, kSlot)) ShowAside(b, x);
-    g_extra.clear();
-    for (const auto& [hid, m] : g_mirrors) {
+    if (!visiting) {
+        for (const auto& [id, x] : g_extra)
+            if (void* b = x.aside ? ById(mgr, id) : nullptr; b && !Rd<void*>(b, kSlot)) ShowAside(b, x);
+        g_extra.clear();
+    }
+    for (auto& [hid, m] : g_mirrors) {
         void* b = m.local_id ? ById(mgr, m.local_id) : nullptr;
         if (!b || m.carry.waiting) continue;
         void* slot = Rd<void*>(b, kSlot);
         const bool stashed = slot && slot == g_stash_slot;
-        if (m.origin == Origin::created) {
+        if (visiting && slot && !stashed) {
+            LinkHeld(m, false);
+            g_refused.push_back({m.local_id, m.entry.name, {m.last_pos[0], m.last_pos[1], m.last_pos[2]},
+                                 m.origin == Origin::adopted && Rd<std::uint64_t>(b, kMission) != 0});
+        } else if (m.origin == Origin::created) {
             if (!slot || stashed) g_to_delete.push_back(m.local_id);
             else LOG("[floor] disconnect: kept %llX (made for host %llX): in your carriers",
                      static_cast<unsigned long long>(m.local_id), static_cast<unsigned long long>(hid));
@@ -3098,6 +3669,7 @@ void GuestRestoreLocked(void* mgr, ULONGLONG) {
             Unstash(m.local_id, b, m.stash_saved, "your own piece, back where it lay");
         }
     }
+    g_mirrors.clear();  // done: Finish may still wait for GuestRefused
 }
 // Your own hand-in took what guests carry beside you too (handinprobe BuildDetour).
 void HostOwnHandIn() {
@@ -3128,7 +3700,7 @@ void GuestDelivered() {
     if (gone) feed::Post("Delivered %s's cargo (%zu)", session::DisplayName(0).c_str(), gone);
 }
 // As GuestDelivered, for the pieces the host refused.
-void GuestRefused(ULONGLONG now) {
+void GuestRefused(ULONGLONG now, const char* told = "Another player has that cargo already") {
     if (handinprobe::HandInBusy()) return;
     const auto gone = std::erase_if(g_refused, [&](const Refused& r) {
         void* b = ById(g_mgr, r.id);
@@ -3138,12 +3710,12 @@ void GuestRefused(ULONGLONG now) {
         if (!out && what.rfind("the manager lock is busy", 0) == 0) return false;  // next frame
         std::erase(g_carried_prev, r.id);  // not a drop of yours
         LOG("[floor] refused piece %llX: %s, %s", static_cast<unsigned long long>(r.id), what.c_str(),
-            !out ? "it stays" : r.order ? "out of sight: another player has the order's parcel" : "deleted next");
+            !out ? "it stays" : r.order ? "out of sight, its order keeps it" : "deleted next");
         if (out && r.order) HideRecord(b, true), g_extra[r.id] = Extra{{r.pos[0], r.pos[1], r.pos[2]}, r.name, now, true};
         else if (out) g_to_delete.push_back(r.id);
         return true;
     });
-    if (gone) feed::Post("Another player has that cargo already");
+    if (gone) feed::Post("%s", told);
 }
 // What the host's Sam carries is the host's; the copy of him in a guest's game must not have it too. EDSGameBaggageListItem_*
 // (cargo-table.md): attribute +0x48, 0 Locked (every parcel; the backpack and blood bags are 1, Personal); contents +0x4C,
@@ -3206,7 +3778,7 @@ void PublishOwners() {
                 storage[m.local_id] = confirmed ? StorageAccess::granted : StorageAccess::pending;
             }
             if (m.local_id && m.entry.link && !posts::PerSaveOrder(m.entry.link)) links[m.local_id] = m.entry.link;
-            if (m.local_id && m.entry.dest) lost[m.local_id] = {m.entry.link & kLinkMask, m.entry.dest};
+            if (m.local_id && posts::OwnLostParcel(m.entry.link)) lost[m.local_id] = {m.entry.link & kLinkMask, m.entry.dest};
             const int owner = net::GroundOwner(m.entry.flags);
             if (m.local_id && m.in_snapshot && owner >= 0 && m.state == MState::ground && !m.entry.dropper.empty())
                 table[m.local_id] = {Dropper{owner, 0, m.entry.dropper}, {m.entry.place.pos[0], m.entry.place.pos[1], m.entry.place.pos[2]}};
@@ -3317,10 +3889,11 @@ void TakeFlights(ULONGLONG now) {
 
 void ResetMaps() {
     for (GuestView& v : g_views) v = GuestView{};
-    g_held.clear(), g_followups.clear(), g_host_deletes.clear(), g_host_creates.clear(), g_host_handins.clear(), g_off_body.clear(), g_host_asks.clear();
+    g_held.clear(), g_hooked.clear(), g_followups.clear(), g_host_deletes.clear(), g_host_creates.clear(), g_host_handins.clear(), g_off_body.clear(), g_left_pieces.clear(), g_host_asks.clear();
     g_saved_pending.clear();
     g_mirrors.clear(), g_by_local.clear(), g_snap = net::Ground{}, g_snap_new = false;
     g_mission_not_made.clear();
+    g_bed_ids.clear(), g_bed_places.clear();
     g_own_drops.clear(), g_own_sent.clear(), g_carried_prev.clear(), g_carried_now.clear();
     g_made_for.clear(), g_on_mule.clear(), g_lost_to.clear();
     g_extra.clear(), g_was_in_slot.clear(), g_own_picked.clear();
@@ -3369,21 +3942,25 @@ bool Finish(void* mgr, bool ready, ULONGLONG now) {
         // outside the lock before ResetMaps clears the queue.
         DrainOffBody();
         if (!g_off_body.empty()) return false;
+        StoreLeft();
         if (!g_host_deletes.empty()) RunUnlocked(mgr, &HostDeletes, now);
-        LOG("[floor] last guest left: processed %zu held record(s), mission cargo retained", held);
+        LOG("[floor] last guest left: %zu held record(s) back on the floor", held);
     } else {
-        if (!g_mirrors.empty() || !g_extra.empty()) {
-            if (!RunLocked(mgr, &GuestRestoreLocked, now)) return false;
-            RunUnlocked(mgr, &GuestDeletes, now);
-        }
-        LOG("[floor] off (connection %u ended): %zu mirror(s) handled", g_conn, g_mirrors.size());
+        const std::size_t mirrors = g_mirrors.size();
+        if ((mirrors || !g_extra.empty()) && !RunLocked(mgr, &GuestRestoreLocked, now)) return false;
+        if (!g_refused.empty()) GuestRefused(now, "Not connected: the host's cargo you carried lies where you stood");
+        if (!g_refused.empty()) return false;  // a menu is open, or the lock is busy
+        RunUnlocked(mgr, &GuestDeletes, now);
+        LOG("[floor] off (connection %u ended): %zu mirror(s) handled", g_conn, mirrors);
     }
+    auto hidden = std::move(g_extra);  // a visit's: out of sight until the host's list is here again
     ResetMaps();
+    g_extra = std::move(hidden);
     g_active = false;
     return true;
 }
 
-// Host: ends the view of guest `slot` (it left or reconnected): mission cargo returns here, then the
+// Host: ends the view of guest `slot` (it left, reconnected or loads this world anew): what it held returns here, then the
 // view starts over. False: not yet (the world is not ready or the lock is busy): tried again next frame.
 bool EndView(void* mgr, bool ready, int slot, ULONGLONG now) {
     std::size_t held = 0;
@@ -3413,17 +3990,31 @@ void UpdateViews(void* mgr, bool ready, ULONGLONG now) {
         conn_before[s] = g_views[s].conn;
         conn_now[s] = session::FloorGuestConnection(s);
     }
-    const unsigned ending = ViewsToEnd(before, mask, conn_before, conn_now);
+    const unsigned ending = ViewsToEnd(before, mask, conn_before, conn_now) | (g_views_anew & before);
     for (int s = 1; s <= 3; ++s) {
         if ((ending & (1u << s)) && !EndView(mgr, ready, s, now)) continue;  // still ending: next frame
+        g_views_anew &= ~(1u << s);
         GuestView& v = g_views[s];
         if (!v.served && (mask & (1u << s))) {
             v = GuestView{};
             v.served = true;
             v.conn = conn_now[s];
+            std::vector<net::FloorClaim> old;  // from before: open ones are sent again
+            session::TakeFloorClaims(s, &old);
             g_guest_pose[s].have = false;  // the next pose with a character (about 30 a second) sets it again
             LOG("[floor] guest %d's floor view starts (connection %u)", s, conn_now[s]);
         }
+    }
+}
+
+// Context L: what LeaveCopies hid stays so until the floor's own polls look after it.
+void KeepArrivedHidden(void* mgr, ULONGLONG) {
+    for (const auto& [id, x] : g_extra) {
+        void* b = x.aside ? ById(mgr, id) : nullptr;
+        if (!b || Rd<void*>(b, kSlot) || RecordHidden(b)) continue;
+        const bool ok = HideRecord(b, true);
+        static int s_logs = 0;
+        if (s_logs++ < 40) LOG("[floor] %llX came into sight again after the arrival: %s", static_cast<unsigned long long>(id), ok ? "hidden" : "could NOT be hidden");
     }
 }
 
@@ -3460,6 +4051,8 @@ void Install(const std::wstring& ini) {
 
 bool GuestSavesSafe() { return SaveViewIn(); }
 
+void GuestLoadsWorld(int slot) { g_views_anew |= 1u << slot; }
+
 void OwnReceipts(bool own) {
     if (!g_receipts_enabled) return;
     if (!own) g_guest_receipts.Flush();
@@ -3468,6 +4061,7 @@ void OwnReceipts(bool own) {
 
 void Reset() {
     ResetMaps();
+    session::PublishFloorClaims({});
     g_active = false;
     g_stash_cached = false, g_stash_logged = false;
 }
@@ -3507,7 +4101,7 @@ void Tick(void* local_entity, unsigned long long now) {
     // is never read as pieces gone: all floor work stops, then waits kSettleMs for the world's pieces to stream in.
     const auto state = game::ReadGameState();
     if (state.hi & (1ull << 3)) {  // title screen: never carry a reservation into a different campaign
-        g_left.clear();
+        g_left.clear(), g_used_up.clear();
         if (g_active) {
             ResetMaps();
             g_active = false;
@@ -3517,9 +4111,18 @@ void Tick(void* local_entity, unsigned long long now) {
         return;
     }
     const bool loading = !local_entity || !mgr || state.loading || !Rd<void*>(mgr, kMgrReady);
+    // Another save at the host: nothing is reserved in it, and the guests load it too. Not after a death (the same world).
+    if ((g_active || !g_left.empty() || !g_used_up.empty()) && g_role == Role::host && session::MyPlayer() == 0 && session::World() != g_world) {
+        LOG("[floor] another world: %zu held piece(s) of the last one forgotten", g_held.size());
+        g_left.clear(), g_used_up.clear();
+        ResetMaps();
+        g_active = false;
+        g_need_settle = true;
+    }
     if (loading || mgr != g_mgr || local_entity != g_entity) {
         if (mgr != g_mgr || local_entity != g_entity || !g_need_settle) {
             g_off_body.clear();  // slot addresses are only valid in their original world
+            g_left_pieces.clear();
             if (g_active && g_role == Role::host && !g_held.empty()) {
                 if (!g_need_settle) LOG("[floor] load: reserving %zu held piece(s) without body pointers", g_held.size());
                 for (auto& [id, h] : g_held) SuspendHeld(h);
@@ -3532,6 +4135,7 @@ void Tick(void* local_entity, unsigned long long now) {
             }
             g_stash_cached = false, g_stash_logged = false;  // re-cached per load
             for (GuestView& v : g_views) v.ground.clear(), v.polls = 0;  // host: pointers may be stale: gathered again
+            for (auto& [id, h] : g_used_up) SuspendHeld(h), g_left[id] = h;  // the guest used it up: not back on the floor
             g_used_up.clear();
             g_owner.clear(), g_loose_ids.clear(), g_host_left.clear();  // the world's records are read again from the save
             PublishOwners();
@@ -3547,6 +4151,7 @@ void Tick(void* local_entity, unsigned long long now) {
         if (g_active) LOG("[floor] the world changed (a load): floor work waits %llu s, then every entry is checked again",
                           kSettleMs / 1000);
     }
+    if (!g_active && !g_extra.empty() && visit::Visiting()) RunLocked(mgr, &KeepArrivedHidden, now);
     if (now < g_settle_until) return;
     const bool in_menu = Rd<std::uint8_t>(ws, 0xC7250) != 0;  // the cargo menu's copy world: skip (spec "Edge cases")
     const bool ready = !in_menu;
@@ -3566,6 +4171,10 @@ void Tick(void* local_entity, unsigned long long now) {
         const auto status = session::GetStatus();
         const CoopRole role = status.role;
         if (role != CoopRole::host && role != CoopRole::guest) return;
+        if (role == CoopRole::guest) {
+            g_left.clear(), g_used_up.clear();  // from when this game was the host
+            if (visit::Apart()) return;         // not in the host's world yet
+        }
         // LeaveCopies runs before this: forgotten here, the order's parcel it hid was never shown again, not even when the host put
         // it down (2026-12-28 18:17:23: the guest saw the marker and the name, with nothing there).
         auto hidden = std::move(g_extra);
@@ -3574,6 +4183,7 @@ void Tick(void* local_entity, unsigned long long now) {
         if (!g_extra.empty()) LOG("[floor] %zu parcel(s) put out of sight on arrival: shown when the host's lies on the floor", g_extra.size());
         g_role = role == CoopRole::host ? Role::host : Role::guest;
         g_conn = conn;
+        g_world = session::World();
         g_active = true;
         g_stash_cached = false, g_stash_logged = false;
         g_have_partner = false;  // the next pose with a character (about 30 a second) sets it again
@@ -3626,6 +4236,7 @@ void Tick(void* local_entity, unsigned long long now) {
         RunLocked(mgr, g_role == Role::host ? &HostFlights : &GuestFlights, now);
     else g_flight_ms = 0;
     if (g_off) return;
+    g_beds = vehicleprobe::Beds();
     ++g_lock_tries;
     const bool ran = RunLocked(mgr, g_role == Role::host ? &HostLocked : &GuestLocked, now);
     if (!ran) ++g_lock_busy;
@@ -3650,6 +4261,7 @@ void Tick(void* local_entity, unsigned long long now) {
         PublishSaveView();
     } else {
         RunUnlocked(mgr, &GuestCreates, now);
+        if (!g_off) GuestBeds(now);
         if (!g_delivered.empty()) GuestDelivered();
         if (!g_refused.empty()) GuestRefused(now);
         if (!g_to_delete.empty()) RunUnlocked(mgr, &GuestDeletes, now);
@@ -3750,7 +4362,9 @@ bool LeaveCopies(void* player, unsigned long long now) {
         const bool order = Rd<std::uint64_t>(b, kMission) != 0;
         const auto name = Rd<std::uint32_t>(Rd<void*>(b, kItem), kItemName);
         std::string what;
+        if (void* e = EntityOf(b)) game::SetEntityHidden(e, true), HideTree(e, true, 0);  // before it is loose: it was seen to fall off (2026-12-28)
         const bool out = MovePiece(b, PieceMove::away, nullptr, nullptr, &what);
+        if (void* e = Rd<void*>(b, kSlot) ? EntityOf(b) : nullptr) game::SetEntityHidden(e, false), HideTree(e, false, 0);  // it stays on you
         if (!out && what.find("the manager lock is busy") != std::string::npos) {
             if (Rd<void*>(b, kSlot)) return false;  // next frame, with what is left
             HideRecord(b, true);                    // off the body already: it must not lie there
@@ -3804,6 +4418,7 @@ int HostPieceSlot(std::uint32_t key) {
 
 void TakeOffBody(int slot) {
     if (g_role != Role::host) return;
+    DrainOffBody();  // what it held is on its way to the floor
     for (auto& [id, h] : g_held) {
         void* b = h.owner == slot && h.on_slot ? ById(g_mgr, id) : nullptr;
         if (!b || Rd<void*>(b, kSlot) != h.on_slot) continue;
@@ -3819,8 +4434,69 @@ void TakeOffBody(int slot) {
     }
 }
 
+int LetGoOfLoose(const std::vector<void*>& children) {
+    void* mgr = nullptr;
+    game::ReadMemory(Get().baggage_manager, &mgr, 8);
+    int n = 0;
+    for (const std::size_t offset : {kLiveCount, std::size_t{0x80}}) {
+        const auto count = Rd<std::int32_t>(mgr, offset);
+        void* const* list = Rd<void* const*>(mgr, offset + 8);
+        for (std::int32_t i = 0; list && i < count && i < 0x8000; ++i) {
+            const void* b = Rd<const void*>(list, std::size_t(i) * 8);
+            void* e = b && !Rd<void*>(b, kSlot) && !(Rd<std::uint32_t>(b, kFlags) & 2) ? EntityOf(b) : nullptr;  // 2: a display copy, goes with it
+            if (!e || std::find(children.begin(), children.end(), e) == children.end() || !Rd<void*>(e, 0x80)) continue;
+            const bool ok = game::ClearEntityParent(e) && !Rd<void*>(e, 0x80);
+            n += ok;
+            LOG("[floor] loose piece %llX hung on a body that goes: %s", static_cast<unsigned long long>(Rd<std::uint64_t>(b, kId)),
+                ok ? "let go" : "FAILED to let it go");
+        }
+    }
+    return n;
+}
+
+void EmptyBed(void* node, const WorldTransform& at) {
+    void* mgr = nullptr;
+    game::ReadMemory(Get().baggage_manager, &mgr, 8);
+    if (!mgr || !node) return;
+    std::vector<std::uint64_t> ids;  // looked up again one by one: a piece in a stack may move when another goes
+    for (const std::size_t offset : {kLiveCount, std::size_t{0x80}}) {
+        const auto n = Rd<std::int32_t>(mgr, offset);
+        void* const* list = Rd<void* const*>(mgr, offset + 8);
+        for (std::int32_t i = 0; list && i < n && i < 0x8000; ++i) {
+            const void* b = Rd<const void*>(list, std::size_t(i) * 8);
+            void* const slot = b ? Rd<void*>(b, kSlot) : nullptr;
+            if (slot && PartOf(Rd<void*>(slot, 8), node)) ids.push_back(Rd<std::uint64_t>(b, kId));
+        }
+    }
+    int off = 0;
+    for (const std::uint64_t id : ids) {
+        void* b = ById(mgr, id);
+        void* const slot = b ? Rd<void*>(b, kSlot) : nullptr;
+        if (!slot || !PartOf(Rd<void*>(slot, 8), node)) {
+            off += b != nullptr;  // listed twice, or moved already
+            continue;
+        }
+        WorldTransform t = at;
+        double x = 0, y = 0;
+        SpreadOut(off, &x, &y);
+        t.pos[0] += x, t.pos[1] += y, t.pos[2] += 0.5;
+        std::string what;
+        bool ok = false;
+        for (int i = 0; i < 20 && !ok; ++i) {  // the manager lock may be held for a moment
+            if (i) Sleep(1);
+            ok = MovePiece(b, PieceMove::down, &t, nullptr, &what);
+        }
+        off += !Rd<void*>(b, kSlot);
+        LOG("[floor] %llX comes off truck %08X before that goes: %s", static_cast<unsigned long long>(id), BedId(node), what.c_str());
+        if (const auto it = g_by_local.find(id); it != g_by_local.end() && !Rd<void*>(b, kSlot))
+            if (const auto m = g_mirrors.find(it->second); m != g_mirrors.end() && m->second.state == MState::bed)
+                SetState(m->second, MState::ground, "its truck goes");  // the host's list puts it on the next one
+    }
+}
+
 bool HostTracks(std::uint64_t record_id) {
-    return g_role == Role::host && (g_held.count(record_id) || g_used_up.count(record_id));
+    return g_role == Role::host && (g_held.count(record_id) || g_used_up.count(record_id) ||
+                                    std::any_of(g_off_body.begin(), g_off_body.end(), [&](const OffBody& o) { return o.id == record_id && !o.then_delete; }));
 }
 
 StorageAccess StoredMirror(std::uint64_t local_id) {
@@ -3926,8 +4602,13 @@ std::vector<DroppedPiece> DroppedPieces() {
 LostOrder LostOrderOf(std::uint64_t record_id) {
     AcquireSRWLockShared(&g_owners_lock);
     const auto it = g_lost_pub.find(record_id);
-    const LostOrder r = it == g_lost_pub.end() ? LostOrder{} : it->second;
+    LostOrder r = it == g_lost_pub.end() ? LostOrder{} : it->second;
     ReleaseSRWLockShared(&g_owners_lock);
+    if (!r.handle) {
+        const auto link = posts::DisplayLink(record_id);
+        if (posts::OwnLostParcel(link)) r.handle = link & kLinkMask;
+    }
+    if (r.handle && !r.dest) r.dest = posts::Destination(r.handle);
     return r;
 }
 
@@ -3936,7 +4617,9 @@ std::uint64_t OrderLinkOf(std::uint64_t record_id) {
     const auto it = g_links_pub.find(record_id);
     const std::uint64_t link = it == g_links_pub.end() ? 0 : it->second;
     ReleaseSRWLockShared(&g_owners_lock);
-    return link;
+    if (link) return link;
+    const auto post = posts::DisplayLink(record_id);
+    return posts::PerSaveOrder(post) ? 0 : post;
 }
 
 }  // namespace ds2coop::floor

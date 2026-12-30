@@ -4,7 +4,7 @@
 // other games keep their own copies out of play while that player has them, put them down where that player did, and
 // hand them in where that player did. Each player sends its own whole list; the host relays. A list replaces the
 // sender's previous one.
-//   [0] 24  [1] zero  [2..5] seq u32  [6] count u8 (0..kOrderCargoMax)  [7] zero
+//   [0] 24  [1] zero  [2..5] seq u32  [6] count u8 (0..kOrderCargoMax)  [7] zero [8..11] host world u32
 //   per piece, 24 bytes: handle u64 (the order), index u16 (the piece: link bits 52..60), place u8, slot u8 (the
 //   slot type it is in, for place 1), then 12 bytes: place 2 the position f32 x3; place 3 the terminal id u32 and
 //   8 zero bytes; place 1 zero
@@ -17,7 +17,7 @@
 namespace ds2coop::net {
 
 inline constexpr std::uint8_t kMsgOrderCargo = 24;
-inline constexpr std::size_t kOrderCargoHeader = 8, kOrderCargoEntry = 24, kOrderCargoMax = 32;
+inline constexpr std::size_t kOrderCargoHeader = 12, kOrderCargoEntry = 24, kOrderCargoMax = 32;
 inline constexpr std::uint64_t kOrderCargoMinMs = 250, kOrderCargoRepeatMs = 2000;
 
 enum class CargoPlace : std::uint8_t {
@@ -36,9 +36,9 @@ struct OrderPiece {
     bool operator==(const OrderPiece& o) const;
 };
 struct OrderCargo {
-    std::uint32_t seq = 0;
+    std::uint32_t seq = 0, world = 0;
     std::vector<OrderPiece> pieces;  // at most kOrderCargoMax (more are not encoded)
-    bool SameAs(const OrderCargo& o) const { return pieces == o.pieces; }
+    bool SameAs(const OrderCargo& o) const { return world==o.world && pieces == o.pieces; }
 };
 
 std::vector<std::uint8_t> EncodeOrderCargo(const OrderCargo& c);

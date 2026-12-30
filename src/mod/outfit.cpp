@@ -573,6 +573,8 @@ bool ReadEquipLights(void* local, EquipLights* out) {
     out->exo = Read<std::uint8_t>(mc, 0x2DE8);
     out->exo_light = Read<float>(mc, 0x2BA0) > 0.0f;
     out->mask_light = Read<float>(mc, 0x2BA4) > 0.0f;
+    // Written only while the oxygen mask (hood type 1, +0x2D01) is worn: an old value otherwise.
+    out->mask_open = Read<std::uint8_t>(mc, 0x2D01) == 1 && Read<std::uint8_t>(mc, 0x2E5B) != 0;
     out->exo_wear = wear(Read<float>(mc, 0x2E70));
     out->mask_wear = wear(Read<float>(mc, 0x2E6C));
     return true;
@@ -776,6 +778,7 @@ void ApplySuitGlow(void* body, void* local, const BodyLights& lights, unsigned l
     std::memcpy(mc + 0x2BA4, &mask_gate, sizeof(float));
     std::memcpy(mc + 0x2E70, &exo_wear, sizeof(float));
     std::memcpy(mc + 0x2E6C, &mask_wear, sizeof(float));
+    mc[0x2E5B] = equip.mask_open ? 1 : 0;  // the hood's own update shows the shield from it (0xEC53E0)
     LeaveCriticalSection(lock);
     SetBackpackLight(body, battery.v);
 }

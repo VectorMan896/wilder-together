@@ -44,6 +44,7 @@ SaveFn g_save = nullptr;
 ExistsFn g_exists = nullptr;
 bool g_works = false;
 
+std::uint32_t g_saves = 0, g_reloads = 0;
 bool g_ours = false;       // the save being started is a copy for a guest
 std::atomic<bool> g_copying{false};
 bool g_keep = false;       // KeepInMemory
@@ -118,6 +119,7 @@ std::uint64_t __fastcall LoadDetour(char* sgs, std::uint32_t mask, std::uint8_t 
     if (!began) return r;
     g_copy.spoiled = true;
     if (slot != kMemory) g_loads.file = true, session::NewWorld("a save file is loaded");
+    else if (!ours) ++g_reloads;
     if (ours) g_loads.began = true, g_pour = std::exchange(g_wanted, nullptr), Pour();
     return r;
 }
@@ -130,7 +132,10 @@ std::uint64_t __fastcall SaveDetour(char* sgs, std::uint8_t type, std::int8_t sl
         slot = kMemory;
     }
     if (!g_ours) g_copy.spoiled = true;
-    return g_save(sgs, type, slot, one, zero, title, id, request, mode, more);
+    const auto before = Rd<std::uint32_t>(sgs, kCount);
+    const std::uint64_t r = g_save(sgs, type, slot, one, zero, title, id, request, mode, more);
+    if (!g_ours && Rd<std::uint32_t>(sgs, kCount) > before) ++g_saves;  // it may refuse without a word
+    return r;
 }
 
 // The game answers for the save in memory from a flag of its own.
@@ -201,6 +206,8 @@ void Tick() {
 }
 
 bool Works() { return g_works; }
+std::uint32_t Saves() { return g_saves; }
+std::uint32_t Reloads() { return g_reloads; }
 
 bool Busy() {
     const char* sgs = Sgs();

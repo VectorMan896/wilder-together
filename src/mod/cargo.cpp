@@ -1,4 +1,5 @@
 #include "mod/abilities.hpp"
+#include "mod/backpack.hpp"
 #include "mod/cargo.hpp"
 #include "mod/scanglow.hpp"
 
@@ -783,6 +784,8 @@ bool ReadCarried(void* player, net::Cargo* out) {
     if (!root) return false;
     std::vector<const char*> records;
     AddNode(root, 0, out, &records, true);
+    if (const void* node = DetachedBackpackNode(player))  // taken off: its cargo still shows in it, on the copies too (#53)
+        AddNode(static_cast<const char*>(node), 1, out, &records, true);
     LogHeld("yours", player, records, out->pieces);
     // Glowing: in the baggage manager's NearDestination list (+0xE0 count, +0xE8 records), rebuilt by the game when
     // the player enters or leaves a delivery area.

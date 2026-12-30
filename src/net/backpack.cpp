@@ -33,7 +33,7 @@ float GetF(const std::uint8_t* p) {
 
 std::vector<std::uint8_t> EncodeBackpack(const Backpack& b) {
     const std::size_t n = b.cells.size() < kBackpackCells ? b.cells.size() : kBackpackCells;
-    std::vector<std::uint8_t> out(kBackpackHeader + n * kBackpackCell, 0);
+    std::vector<std::uint8_t> out(kBackpackHeader + n * kBackpackCell + (b.place.off ? kBackpackPlace : 0), 0);
     out[0] = kMsgBackpack;
     Put32(&out[2], b.seq);
     out[6] = b.accessory[0], out[7] = b.accessory[1];
@@ -42,6 +42,7 @@ std::vector<std::uint8_t> EncodeBackpack(const Backpack& b) {
     PutF(&out[14], b.rain_durability);
     Put16(&out[18], b.wear);
     out[20] = static_cast<std::uint8_t>(n);
+    out[21] = b.place.off ? 1 : 0;
     for (std::size_t i = 0; i < n; ++i) {
         const BackpackCell& c = b.cells[i];
         std::uint8_t* p = &out[kBackpackHeader + i * kBackpackCell];
@@ -51,13 +52,18 @@ std::vector<std::uint8_t> EncodeBackpack(const Backpack& b) {
         Put16(p + 7, c.rotation);
         Put16(p + 9, c.flags);
     }
+    if (b.place.off) {  // x64 Windows: the machine order is already little-endian
+        std::uint8_t* p = &out[kBackpackHeader + n * kBackpackCell];
+        std::memcpy(p, b.place.pos, 24);
+        std::memcpy(p + 24, b.place.rot, 36);
+    }
     return out;
 }
 
 bool DecodeBackpack(std::span<const std::uint8_t> in, Backpack* out) {
-    if (in.size() < kBackpackHeader || in[0] != kMsgBackpack || in[1] || in[21]) return false;
+    if (in.size() < kBackpackHeader || in[0] != kMsgBackpack || in[1] || in[21] > 1) return false;
     const std::size_t n = in[20];
-    if (n > kBackpackCells || in.size() != kBackpackHeader + n * kBackpackCell) return false;
+    if (n > kBackpackCells || in.size() != kBackpackHeader + n * kBackpackCell + in[21] * kBackpackPlace) return false;
     Backpack b;
     b.seq = Get32(&in[2]);
     b.accessory[0] = in[6], b.accessory[1] = in[7];
@@ -83,6 +89,16 @@ bool DecodeBackpack(std::span<const std::uint8_t> in, Backpack* out) {
             if (o.id == c.id) return false;
         seen[c.index] = true;
         b.cells.push_back(c);
+    }
+    if (in[21]) {
+        const std::uint8_t* p = &in[kBackpackHeader + n * kBackpackCell];
+        b.place.off = true;
+        std::memcpy(b.place.pos, p, 24);
+        std::memcpy(b.place.rot, p + 24, 36);
+        for (double v : b.place.pos)  // the pose's limits
+            if (!std::isfinite(v) || std::fabs(v) > 1e7) return false;
+        for (float v : b.place.rot)
+            if (!std::isfinite(v) || std::fabs(v) > 2.0f) return false;
     }
     *out = std::move(b);
     return true;

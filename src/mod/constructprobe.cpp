@@ -1,4 +1,5 @@
 #include "mod/constructprobe.hpp"
+#include "mod/nativehaz.hpp"
 
 #include <windows.h>
 
@@ -16,15 +17,18 @@
 #include <atomic>
 
 #include "mod/bodies_logic.hpp"
+#include "mod/edition.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/likes.hpp"
 #include "mod/log.hpp"
 #include "mod/porters.hpp"
 #include "mod/posts.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 #include "mod/visit.hpp"
 #include "mod/worldsync.hpp"
+#include "net/ropehold.hpp"
 #include "net/structures.hpp"
 
 #include <cstring>
@@ -83,6 +87,7 @@ std::atomic<unsigned> g_map_registered{0};
 constexpr unsigned long long kCheckMs = 1000, kSettleMs = 5000;
 constexpr int kMissing = 5;  // checks in a row, near it, before a structure counts as removed
 constexpr double kNear = 200.0;
+constexpr unsigned long long kRopeRestMs = 10000;  // a rope let go: by then it lies here and its owner has sent how theirs does
 constexpr unsigned long long kRestMs = 8000;   // a new one not at rest by then goes out as it is, and again once it is
 thread_local bool t_making = false;
 std::mutex g_share_lock;
@@ -102,7 +107,8 @@ struct Shared {
     bool from_file = false;     // theirs: read from the file, not heard of from a player in this run
     bool absent = false;        // not seen in this world since the file or the title screen: it may be another save's
     bool fresh = false;         // theirs, placed just now: a ladder falls here too, a building prints in full
-    unsigned long long rest_ms = 0;  // theirs, a ladder that fell here: when to see whether it lies as its owner's does
+    unsigned long long rest_ms = 0;  // theirs, a ladder that fell here or a rope let go: when to see whether it lies as its owner's does
+    bool rope_again = false;    // theirs, a rope let go: it lay otherwise and was made again
     bool local_only = false;    // yours, as a guest: the host's world does not have it, so nothing about it is sent
     std::uint32_t list_id = 0;  // host: its id in the shared list, for good
     bool dropped = false;       // yours, as a guest: taken down for everyone while you were there: hidden at once
@@ -588,7 +594,8 @@ struct HandRope {
     std::uint32_t id;
     std::string owner;
     void* rope = nullptr;  // the DSFieldRope, once it started
-    bool logged = false;
+    bool logged = false, waits = false;
+    unsigned frames = 0, hits = 0;  // it followed, and in how many of these the game put its end elsewhere (LogRopeRay)
 };
 std::mutex g_hand_lock;
 std::vector<HandRope> g_hand_ropes;
@@ -622,24 +629,50 @@ bool SetRopeEnd(char* sim, const float* at) {
     }
 }
 
+// About where a player's hand is, from their body here. False: they have none here.
+bool HandOf(const std::string& name, float* hand) {
+    const int me = session::MyPlayer();
+    void* body = nullptr;
+    for (int p = 0; p < 4 && !body; ++p)
+        if (p != me && session::DisplayName(p) == name) body = game::BodyInSlot(bodies::SlotOfPlayer(p + 1, me + 1));
+    game::WorldTransform t{};
+    if (!body || !game::GetWorldTransform(body, &t)) return false;
+    for (int k = 0; k < 3; ++k) hand[k] = static_cast<float>(t.pos[k] + 0.25 * t.rot[3 + k] + 1.05 * t.rot[6 + k]);
+    hand[3] = hand[2];  // as the game writes it: z once more
+    return true;
+}
+
+// Such a rope is in the game's held mode with nobody at sim +0x80. 0x12C6520 then traces a line between two places it never set, and if
+// that hits something it puts the rope's end there (0x12C6891) and sets sim +0x66A, which it clears at each step. Counts how often.
+void LogRopeRay(HandRope& h, const char* sim) {
+    if (!kDevTools || !h.logged) return;
+    ++h.frames;
+    if (!Rd<std::uint8_t>(sim, 0x66A) || h.hits++) return;
+    float end[3] = {};
+    game::ReadMemory(sim + 0x5C0, end, sizeof(end));
+    LOG("[construct] rope %08X: the game put its end at %.1f %.1f %.1f instead of the hand (frame %u, +0x1B8 %08X, holder %p)", h.id, end[0], end[1], end[2],
+        h.frames, Rd<std::uint32_t>(sim, 0x1B8), Rd<void*>(sim, 0x80));
+}
+
 // Frame thread, each frame: the end of such a rope is at its owner's hand, as the game keeps it at yours (0x1164020). It ends when the
 // anchor is made again with the rope as it came to lie, or is gone.
 void HandRopeTick() {
     std::lock_guard<std::mutex> l(g_hand_lock);
-    const int me = session::MyPlayer();
     std::erase_if(g_hand_ropes, [&](HandRope& h) {
         if (!h.rope) return false;
         char* const sim = RopeSim(h.rope);
         // It may be gone since the last frame: all of it must still be this rope.
-        if (Rd<std::uint32_t>(h.rope, 0x70) != h.id || !sim || Rd<void*>(Rd<char*>(sim, 0x48), 0x350) != h.rope) return true;
-        void* body = nullptr;
-        for (int p = 0; p < 4 && !body; ++p)
-            if (p != me && session::DisplayName(p) == h.owner) body = game::BodyInSlot(bodies::SlotOfPlayer(p, me));
-        game::WorldTransform t{};
-        if (!body || !(Rd<std::uint8_t>(sim, 0x710) & 8) || !game::GetWorldTransform(body, &t)) return false;
+        if (Rd<std::uint32_t>(h.rope, 0x70) != h.id || !sim || Rd<void*>(Rd<char*>(sim, 0x48), 0x350) != h.rope) {
+            if (kDevTools && h.frames) LOG("[construct] rope %08X followed for %u frames, its end put elsewhere in %u", h.id, h.frames, h.hits);
+            return true;
+        }
+        if (RopeHeld(h.rope)) return false;  // you took hold of it: its end is at your hand
+        LogRopeRay(h, sim);
         float hand[4] = {};
-        for (int k = 0; k < 3; ++k) hand[k] = static_cast<float>(t.pos[k] + 0.25 * t.rot[3 + k] + 1.05 * t.rot[6 + k]);
-        hand[3] = hand[2];  // as the game writes it: z once more
+        const bool body = HandOf(h.owner, hand);
+        const bool runs = (Rd<std::uint8_t>(sim, 0x710) & 8) != 0;
+        if (!h.logged && !h.waits && (!body || !runs)) h.waits = true, LOG("[construct] rope %08X waits: %s's body %d, simulation %d", h.id, h.owner.c_str(), body, runs);
+        if (!body || !runs) return false;
         const double* at = nullptr;
         double anchor[3] = {};
         if (game::ReadMemory(static_cast<const char*>(h.rope) + 0xF0, anchor, sizeof(anchor))) at = anchor;
@@ -650,6 +683,143 @@ void HandRopeTick() {
         h.logged = true;
         return false;
     });
+}
+
+// A partner's rope that lay here and that its owner holds again (docs/re/anchor-rope.md, section 5). The game's own way for a held rope
+// needs a player at sim +0x80 and marks the rope as held here (0x12C6520 traces a line between places it never set without one). So the
+// rope stays a loose one, woken as the game wakes it (0x12C2CB0), and one of its joints is fixed at the owner's hand: the simulation
+// keeps a fixed joint where it is (0x12C1F90) and hangs the rest from it. Nothing of a player's is written.
+// The rope's joints: [[sim +0x140] +8], 0xD0 each, their count sim +0x198. A joint: +0 1 is fixed, +0x10 to +0x60 its place, now and
+// before, +0xC0 bits 0 and 1 its contact.
+struct LyingRope {
+    std::uint32_t id;
+    std::string owner;
+    void* rope;
+    int joint = 0;  // the one at the hand; 0: none
+    unsigned long long since = 0;
+    float from[3] = {};  // where the hand was then
+    float lift = 0;      // how far it was from the rope
+    bool checked = false;
+};
+std::vector<LyingRope> g_lying;  // under g_hand_lock
+std::vector<std::uint32_t> g_fell;  // frame thread only: ropes that hung from a hand here and were let go, until compared
+constexpr std::size_t kJointSize = 0xD0;
+
+struct RopeJoints {
+    char* data = nullptr;
+    float spacing = 0;
+    std::vector<net::RopeJoint> joints;
+};
+bool ReadJoints(const char* sim, RopeJoints* out) {
+    const int n = Rd<std::int32_t>(sim, 0x198);
+    out->data = Rd<char*>(Rd<char*>(sim, 0x140), 8);
+    out->spacing = Rd<float>(Rd<char*>(sim, 0x128), 0x4C);
+    if (!out->data || n < 3 || n > net::kRopeJoint || !(out->spacing > 0.01f && out->spacing < 1.f)) return false;
+    static std::vector<char> raw;  // frame thread only
+    raw.resize(n * kJointSize);
+    if (!game::ReadMemory(out->data, raw.data(), raw.size())) return false;
+    out->joints.resize(n);
+    for (int i = 0; i < n; ++i) {
+        std::int32_t fixed;
+        std::memcpy(&fixed, raw.data() + i * kJointSize, 4);
+        std::memcpy(out->joints[i].pos, raw.data() + i * kJointSize + 0x10, 12);
+        for (float v : out->joints[i].pos)
+            if (!std::isfinite(v)) return false;
+        out->joints[i].fixed = fixed == 1;
+    }
+    return true;
+}
+
+// Moves the fixed joint from `was` to `now` (0: none) at `hand`, and keeps the simulation awake, which sleeps after 10 s of rest.
+// `wake`: first all joints but the anchor's loose and the edges it bends round forgotten, as 0x12C2CB0 does.
+bool HoldJoint(char* sim, const RopeJoints& r, int was, int now, const float* hand, bool wake) {
+    __try {
+        if (wake) {
+            for (std::size_t i = 1; i < r.joints.size(); ++i) *reinterpret_cast<std::int32_t*>(r.data + i * kJointSize) = 0;
+            *reinterpret_cast<std::int32_t*>(sim + 0x580) = 0;
+            std::uint32_t& how = *reinterpret_cast<std::uint32_t*>(sim + 0x1A4);
+            how = (how & ~0x10u) | 4;  // as when a player takes hold of it (0x1164522)
+        }
+        if (was && was != now) *reinterpret_cast<std::int32_t*>(r.data + was * kJointSize) = 0;
+        if (now) {
+            char* const j = r.data + now * kJointSize;
+            for (const int at : {0x10, 0x20, 0x40, 0x50, 0x60}) std::memcpy(j + at, hand, 16);  // as 0x12C33E4 does
+            j[0xC0] &= ~3;
+            *reinterpret_cast<std::int32_t*>(j) = 1;
+        }
+        *reinterpret_cast<std::int32_t*>(sim + 0x1A0) = 0;  // frames and seconds at rest
+        *reinterpret_cast<float*>(sim + 0x654) = 0;
+        *reinterpret_cast<std::uint32_t*>(sim + 0x1B8) |= 1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Frame thread: its simulation, if this is still that rope.
+char* SimOf(const LyingRope& r) {
+    char* const sim = RopeSim(r.rope);
+    return Rd<std::uint32_t>(r.rope, 0x70) == r.id && sim && Rd<void*>(Rd<char*>(sim, 0x48), 0x350) == r.rope ? sim : nullptr;
+}
+
+// Also when you have just taken hold of it, or its simulation stopped: a joint still fixed at their hand would hold your rope there.
+void LetGo(LyingRope& r) {
+    RopeJoints now;
+    if (char* const sim = r.joint ? SimOf(r) : nullptr; sim && ReadJoints(sim, &now) && r.joint < static_cast<int>(now.joints.size()))
+        HoldJoint(sim, now, r.joint, 0, nullptr, false);
+    r.joint = 0;
+}
+
+// Frame thread, each frame.
+void LyingRopeTick(unsigned long long now) {
+    if constexpr (!kDevTools) return;
+    std::lock_guard<std::mutex> l(g_hand_lock);
+    for (LyingRope& r : g_lying) {
+        char* const sim = SimOf(r);
+        float hand[4] = {};
+        RopeJoints rope;
+        // +0x1B8 bit 1: the game's own held mode, in your hand or that of a just placed one (HandRopeTick).
+        if (!sim || !(Rd<std::uint8_t>(sim, 0x710) & 8) || RopeHeld(r.rope) || (Rd<std::uint32_t>(sim, 0x1B8) & 2) || !HandOf(r.owner, hand) || !ReadJoints(sim, &rope) || net::Apart(rope.joints[0].pos, hand) > Rd<float>(r.rope, 0x898)) {
+            LetGo(r);
+            continue;
+        }
+        const bool wake = r.joint < 1 || r.joint >= static_cast<int>(rope.joints.size());
+        const int next = wake ? net::NearestJoint(rope.joints, hand) : net::HeldJoint(rope.joints, r.joint, hand, rope.spacing);
+        // We put one joint at the hand; the game must have brought the others along. Nothing shows it if the hand was at the rope already.
+        if (!wake && !r.checked && r.lift > 0.5f && next == r.joint && now - r.since > 1000 && net::Apart(r.from, hand) > 1.f) {
+            const float gap = net::WidestGap(rope.joints, r.joint);
+            r.checked = true;
+            selfcheck::Auto("rope-regrab", gap < 0.3f, "rope %08X held again by %s, %.2f m off the rope, then %.1f m on: widest gap up to the hand %.2f m (joint %d of %zu)",
+                            r.id, r.owner.c_str(), r.lift, net::Apart(r.from, hand), gap, r.joint, rope.joints.size());
+        }
+        if (!HoldJoint(sim, rope, wake ? 0 : r.joint, next, hand, wake)) continue;
+        if (wake) {
+            r.since = now, r.lift = net::Apart(rope.joints[next].pos, hand);
+            std::memcpy(r.from, hand, sizeof(r.from));
+            LOG("[construct] rope %08X is in %s's hand again: joint %d of %zu, %.2f m from it, +0x1B8 %08X", r.id, r.owner.c_str(), next, rope.joints.size(), r.lift,
+                Rd<std::uint32_t>(sim, 0x1B8));
+        }
+        r.joint = next;
+    }
+}
+
+// Every second: the partners' ropes that stand here and are held again. One not among them any more was let go.
+void HoldLying(const std::vector<LyingRope>& held, unsigned long long now) {
+    std::lock_guard<std::mutex> l(g_hand_lock);
+    const auto in = [](const std::vector<LyingRope>& list, const LyingRope& r) {
+        return std::any_of(list.begin(), list.end(), [&](const LyingRope& o) { return o.id == r.id && o.rope == r.rope; });
+    };
+    std::erase_if(g_lying, [&](LyingRope& r) {
+        if (in(held, r)) return false;
+        LetGo(r);
+        LOG("[construct] rope %08X is let go here", r.id);
+        if (r.since) g_fell.push_back(r.id);
+        if (r.since && now - r.since > 3000)
+            selfcheck::Ask("rope-regrab", "Did %s's climbing rope hang from their hand again after they picked it up?", r.owner.c_str());
+        return true;
+    });
+    for (const LyingRope& r : held)
+        if (!in(g_lying, r)) g_lying.push_back(r);
 }
 
 void* MakeNet(const net::Structure& s, bool fresh) {
@@ -855,7 +1025,7 @@ bool HoldsCargo(std::uint8_t kind, std::uint32_t id, bool unshared_only) {
 // ---- What is paid into the game's own postboxes and safehouses (#105, docs/re/structures.md "Paid into the game's own
 // stations"). The host has the total of each; a guest tells it what it paid, and every game puts in what it lacks. A guest's
 // save leaves out what it got that way, and the level that came of it. Road and monorail sections (#45) go the same way, but stay
-// whole in a guest's save: the game keeps a built road in three places, and they must agree. ----
+// whole in a guest's save: the game keeps a built road in three places, and they must agree. Mines go as roads do, with their fuel beside it (docs/re/mines.md). ----
 struct Station {
     std::uint8_t kind = 0;
     void* point = nullptr;       // its component; another one: a world was loaded
@@ -868,6 +1038,13 @@ struct Station {
     bool counted = false;
     int level = 0, base = 0;     // base: net::SavedLevel
     std::uint32_t list_id = 0;
+    // A mine's fuel, counted as the materials are.
+    net::MineFuel fuel_total{}, fuel_had{}, fuel_owed{}, fuel_seen{};
+    bool fuel_counted = false;
+    unsigned long long fuel_ms = 0;  // since when it is fuel_seen
+    // Its checks: since when the others' materials cover a higher level; since when their fuel is in.
+    unsigned long long due_ms = 0, others_ms = 0;
+    int host_level = 0;
 };
 std::mutex g_station_lock;  // the save's thread takes it too: nothing that waits for the game's locks is called under it
 std::map<std::uint32_t, Station> g_stations;  // by construction id
@@ -913,12 +1090,75 @@ void __fastcall FillDetour(void* c, std::uint8_t* record, void* out) {
 // The title screen: the world is gone, and what the others paid with it. The host's totals stay: a guest may join from there.
 void StationsAtTitle() {
     std::lock_guard<std::mutex> l(g_station_lock);
-    for (auto& [id, x] : g_stations) x.counted = false, x.brought = {}, x.point = nullptr;
+    for (auto& [id, x] : g_stations) x.counted = x.fuel_counted = false, x.brought = {}, x.point = nullptr;
 }
 // No session: what is paid now is nobody else's.
 void StationsAlone() {
     std::lock_guard<std::mutex> l(g_station_lock);
-    for (auto& [id, x] : g_stations) x.counted = false, x.total = x.owed = {};
+    for (auto& [id, x] : g_stations) x.counted = x.fuel_counted = false, x.total = x.owed = {}, x.fuel_total = x.fuel_owed = {};
+}
+
+// A mine's state (DSConstructionMiningState, docs/re/mines.md), one of several the structure has: +0x10 the six amounts ever put in to
+// be mined, +0x28 the worth of them used up, +0x2C bit 0: the output is made at its next update.
+char* MineState(const void* c) {
+    for (std::int32_t i = 0, n = std::clamp(Rd<std::int32_t>(c, 0x1A0), 0, 16); i < n; ++i)
+        if (char* p = Rd<char*>(Rd<void*>(c, 0x1A8), i * 8); p && std::strstr(game::ClassName(p), "MiningState")) return p;
+    return nullptr;
+}
+bool ReadFuel(const char* state, net::MineFuel* out) {
+    if (!state || (Rd<std::uint8_t>(state, 0x2C) & 1) || !game::ReadMemory(state + 0x10, out->paid.data(), sizeof(out->paid))) return false;
+    out->used = Rd<std::int32_t>(state, 0x28);
+    return out->used >= 0 && out->used <= 10'000'000 && std::all_of(out->paid.begin(), out->paid.end(), [](std::int32_t v) { return v >= 0 && v <= 10'000'000; });
+}
+// The used-up worth first: so there is never more to be mined than there is. The game makes output only with the bit set. An add of the
+// game's at the same instant can lose ours, never its own: the next look finds it missing and puts it in again.
+bool PutFuel(char* state, const net::MineFuel& add) {
+    __try {
+        if (state[0x2C] & 1) return false;
+        InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(state + 0x28), add.used);
+        for (int i = 0; i < 6; ++i) InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(state + 0x10 + i * 4), add.paid[i]);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// What is left of a mine's fuel is less than one load of output: it stays in the mine, and without this each game has it. The output
+// itself is made in the game of the player who mined, once. Caller holds g_station_lock.
+void ShareFuel(const void* c, std::uint32_t id, Station& x, bool host, unsigned long long now) {
+    char* state = MineState(c);
+    net::MineFuel here;
+    if (!ReadFuel(state, &here)) return;
+    if (!(here == x.fuel_seen)) {
+        if (x.others_ms) {  // no fuel came, but some was used up: it mined what the others had already mined
+            if (here.paid == x.fuel_seen.paid)
+                selfcheck::Auto("mine-once", false, "mine %X used up %d more without new fuel", id, here.used - x.fuel_seen.used);
+            x.others_ms = 0;
+        }
+        x.fuel_seen = here, x.fuel_ms = now;
+    }
+    if (x.others_ms && now - x.others_ms > 30000) {
+        x.others_ms = 0;
+        selfcheck::Auto("mine-once", true, "mine %X has the others' fuel and made nothing of it here in 30 s, used up %d", id, here.used);
+    }
+    // Put in, then mined some seconds later: told only when both are done, else the others could mine it too.
+    if (x.fuel_counted && now - x.fuel_ms < 10000) return;
+    if (x.fuel_counted) net::AddFuel(&x.fuel_total, x.fuel_owed), x.fuel_owed = {};
+    net::MineFuel gained;
+    const net::MineFuel put = net::CountFuel(here, &x.fuel_total, &x.fuel_had, &x.fuel_counted, &gained);
+    const auto text = [&](const char* what, const net::MineFuel& f) {
+        LOG("[mine] %X: %s %d %d %d %d %d %d, used up %d; in all %d %d %d %d %d %d, used up %d", id, what, f.paid[0], f.paid[1], f.paid[2], f.paid[3],
+            f.paid[4], f.paid[5], f.used, x.fuel_total.paid[0], x.fuel_total.paid[1], x.fuel_total.paid[2], x.fuel_total.paid[3],
+            x.fuel_total.paid[4], x.fuel_total.paid[5], x.fuel_total.used);
+    };
+    if (net::Any(gained)) {
+        text(host ? "you mined, the others are told: fuel" : "you mined, the host is told: fuel", gained);
+        if (!host) worldsync::Ask(net::AskOp::change, {net::StationEvent({x.kind, 2, id, gained.paid, 0, true, gained.used})});
+    }
+    if (!net::Any(put) || !PutFuel(state, put)) return;
+    net::AddFuel(&x.fuel_had, put);
+    x.fuel_seen = x.fuel_had, x.others_ms = now;
+    text("the others mined, put in here: fuel", put);
 }
 
 // Frame thread, every second in the world.
@@ -934,8 +1174,9 @@ void ShareStations(const std::vector<void*>& points) {
         net::LevelCosts costs{};
         if (!ReadMaterials(c, &here) || !game::ReadMemory(static_cast<const char*>(c) + kPointMaterials, mine.data(), sizeof(mine)) ||
             !ReadCosts(c, &costs)) continue;
-        const bool road = net::MapRoad(kind);
-        const char* name = kind == net::kPostBox ? "postbox" : kind == net::kRoad ? "road section" : kind == net::kMonorail ? "monorail section" : "safehouse";
+        const bool road = net::MapRoad(kind), mine_site = net::Mine(kind);
+        const unsigned long long now = GetTickCount64();
+        const char* name = mine_site ? "mine" : kind == net::kPostBox ? "postbox" : kind == net::kRoad ? "road section" : kind == net::kMonorail ? "monorail section" : "safehouse";
         std::lock_guard<std::mutex> l(g_station_lock);
         Station& x = g_stations[id];
         if (x.point != c || net::Any(net::Less(x.mine, mine))) {  // amounts only go up: a world was loaded, or a road wore out
@@ -944,7 +1185,8 @@ void ShareStations(const std::vector<void*>& points) {
                 x.list_id = 0;  // the host: a new entry, so the guests' totals start again too
             }
             x.point = c, x.brought = {}, x.counted = false, x.base = level, x.level = 0;
-            if (host) x.total = {};
+            if (host) x.total = {}, x.fuel_total = {};
+            x.fuel_counted = false, x.due_ms = x.others_ms = 0;
         }
         x.kind = kind, x.costs = costs;
         if (net::Covered(here, costs) < level) x.base = level;
@@ -955,9 +1197,18 @@ void ShareStations(const std::vector<void*>& points) {
                 next[5]);
             x.level = level;
         }
-        if (!in) {
-            x.counted = false, x.had = here, x.mine = mine;
+        if (!in || (mine_site && !host && !visit::Here())) {  // a mine never in a guest's own world: its save would keep it
+            x.counted = x.fuel_counted = false, x.had = here, x.mine = mine;
             continue;
+        }
+        if (mine_site) ShareFuel(c, id, x, host, now);
+        if (x.due_ms) {  // the game itself raises the level: the same as the host's?
+            const bool same = !net::LevelDue(here, costs, level) && (host || level == x.host_level);
+            if (!same && !Rd<void*>(c, 0x38)) x.due_ms = now;  // it does not stand here now (no entity): it need not look
+            if (same || now - x.due_ms > 120000) {
+                x.due_ms = 0;
+                selfcheck::Auto("mine-paid", same, "mine %X is level %d after the others' materials, the host's is %d", id, level, host ? level : x.host_level);
+            }
         }
         if (x.counted) net::AddMaterials(&x.total, x.owed), x.owed = {};
         net::Materials gained{};
@@ -972,15 +1223,17 @@ void ShareStations(const std::vector<void*>& points) {
                 gained[5], host ? "the others are told" : "the host is told");
             if (!host) worldsync::Ask(net::AskOp::change, {net::StationEvent({kind, 2, id, gained})});
         }
-        if (host && (!road || net::Any(x.total))) {  // there are many road sections: only those with something in them
+        if (host && (!road || net::Any(x.total) || (x.fuel_counted && net::Any(x.fuel_total)))) {  // there are many road sections: only those with something in them
             if (!x.list_id) x.list_id = worldsync::NewId();
-            items.push_back({x.list_id, 0, {net::StationEvent({kind, 0, id, x.total})}});
+            items.push_back({x.list_id, 0, {net::StationEvent({kind, 0, id, x.total, static_cast<std::uint8_t>(mine_site ? std::min(level, 5) : 0)})}});
+            if (x.fuel_counted) items.back().events.push_back(net::StationEvent({kind, 0, id, x.fuel_total.paid, 0, true, x.fuel_total.used}));
         }
         // The game forgets a level that was due while the station had no cargo: asked for again.
         if (!net::Any(put) && !net::LevelDue(here, costs, level)) continue;
         if (!PutMaterials(c, put)) continue;
         net::AddMaterials(&x.had, put), net::AddMaterials(&x.mine, put);
         if (!host) net::AddMaterials(&x.brought, put);
+        if (mine_site && net::Any(put) && !x.due_ms && net::LevelDue(x.had, costs, level)) x.due_ms = now;
         if (net::Any(put))
             LOG("[construct] the game's %s %X: the others' %d %d %d %d %d %d put in here", name, id, put[0], put[1], put[2], put[3], put[4], put[5]);
     }
@@ -1109,17 +1362,26 @@ void ApplyStation(int player, const net::WorldEvent& e) {
     }
     const bool host = Hosting();
     if (host != (s.flag == 2) || (!host && player != 0)) return;
+    if (s.kind == net::kMineShelf) return posts::HostShelf(s.id, s.flag ? 0 : s.amounts[0], s.flag ? 0 : s.amounts[1]);
     std::lock_guard<std::mutex> l(g_station_lock);
     if (host) {
         const auto it = g_stations.find(s.id);
         const bool known = it != g_stations.end() && it->second.kind == s.kind;
+        if (s.fuel) {
+            if (known) net::AddFuel(&it->second.fuel_owed, {s.amounts, s.used});
+            LOG("[mine] %X: player %d mined, used up %d%s", s.id, player, s.used, known ? "" : ", which is not known here: not counted");
+            return;
+        }
         if (known) net::AddMaterials(&it->second.owed, s.amounts);
         LOG("[construct] player %d paid %d %d %d %d %d %d into the game's station %X%s", player, s.amounts[0], s.amounts[1], s.amounts[2],
             s.amounts[3], s.amounts[4], s.amounts[5], s.id, known ? "" : ", which is not known here: not counted");
     } else if (s.flag == 1) {
-        if (const auto it = g_stations.find(s.id); it != g_stations.end()) it->second.total = {}, it->second.counted = false;
+        if (const auto it = g_stations.find(s.id); it != g_stations.end()) it->second.total = {}, it->second.fuel_total = {}, it->second.counted = it->second.fuel_counted = false;
+    } else if (s.fuel) {
+        net::RaiseFuel(&g_stations[s.id].fuel_total, {s.amounts, s.used});
     } else {
         net::RaiseMaterials(&g_stations[s.id].total, s.amounts);
+        g_stations[s.id].host_level = s.level;
     }
 }
 
@@ -1191,12 +1453,21 @@ void Apply(int player, const net::WorldEvent& e, bool add) {
         }
         if (host) mine->dropped = removed && worldsync::HostWorld();
         if (host) mine->local_only = removed;  // yours, back from the host's list, or not in the host's world
+        if (host && !removed) mine->s.held = t.s.held;  // CheckYours tells it again if the host has it otherwise
         if (host && !removed) net::RaiseMaterials(&mine->s.materials, t.s.materials), mine->s.likes = std::max(mine->s.likes, t.s.likes);
         return wear(*mine);
     }
     const auto it = std::find_if(g_theirs.begin(), g_theirs.end(), same);
     if (it != g_theirs.end() && stays(*it)) return;
     if (it != g_theirs.end()) wear(*it);
+    // Only its owner says whether they hold the rope: another guest's repair carries what that guest last heard.
+    if (it != g_theirs.end() && !host && it->owner != session::DisplayName(player)) t.s.held = it->s.held;
+    if (!removed && it != g_theirs.end() && it->s.held != t.s.held) {
+        it->s.held = t.s.held;
+        g_check_ms = 0;  // done at once
+        if (kDevTools) it->rest_ms = t.s.held ? 0 : GetTickCount64() + kRopeRestMs, it->rope_again = false;
+        LOG("[construct] player %d's anchor %08X: its owner %s", player, t.s.id, t.s.held ? "holds the rope again" : "let go of the rope");
+    }
     if (host && !removed && it != g_theirs.end()) net::RaiseMaterials(&it->s.materials, t.s.materials), it->s.likes = std::max(it->s.likes, t.s.likes);
     if (!removed && it != g_theirs.end() && it->from_file) {  // its player's world has it: so does this one
         it->from_file = it->absent = false;
@@ -1205,6 +1476,7 @@ void Apply(int player, const net::WorldEvent& e, bool add) {
     if (!removed && it != g_theirs.end() && it->rest_ms && net::NeedsRemake(it->s, t.s)) {
         it->s = t.s;  // it fell here by itself: looked at once it has had the time
         it->rest_ms = GetTickCount64() + 4000;
+        it->rope_again = false;  // new points: one made again from the old ones may be made again from these
         if (Hosting()) WriteFileLocked();
         return;
     }
@@ -1261,7 +1533,8 @@ void ShareWear(Shared& x, const Live* live) {
         x.wear_in = false;
         if (x.s.wear > 0) game::WriteMemory(static_cast<char*>(live->point) + kPointWear, &x.s.wear, sizeof(float));
         LOG("[construct] %s %08X: wear %.0f here, %.0f from the others", net::StructureName(x.s.kind), live->s.id, live->s.wear, x.s.wear);
-    } else if (net::WearChanged(x.s.wear, live->s.wear, Hosting())) {
+    } else if (net::WearChanged(x.s.wear, live->s.wear, Hosting()) ||
+               (Hosting() && live->s.wear < x.s.wear && nativehaz::FloodLoss(live->point))) {
         const bool known = x.s.wear > 0;
         x.s.wear = live->s.wear;
         if (known && x.told && !x.local_only && !x.absent) SendLocked(x);
@@ -1340,12 +1613,23 @@ void CheckYours(const std::vector<Live>& world, const double* me, unsigned long 
         for (Shared& m : g_mine) {
             if ((m.s.kind != net::kLadder && m.s.kind != net::kRope) || m.local_only || m.absent) continue;
             if (!m.told && !m.since) m.since = now;
-            if (Near(m.s, me) && (!m.told || m.s.kind == net::kRope || !net::Settled(m.s))) look.push_back(m);
+            if (m.s.held || (Near(m.s, me) && (!m.told || m.s.kind == net::kRope || !net::Settled(m.s)))) look.push_back(m);
         }
     }
     for (Shared& x : look) {
         net::Structure live = x.s;
         const bool read = ReadStanding(FindLive(world, x), &live), late = !x.told && now - x.since > kRestMs;
+        live.held = read && x.told && live.kind == net::kRope && RopeHeld(FindLive(world, x)->point);
+        // A rope that lay and is in your hand again, or not any more (also when it stands here no longer: you are far away): told at once.
+        if (kDevTools && live.held != x.s.held && net::Settled(x.s)) {
+            std::lock_guard<std::mutex> l(g_share_lock);
+            const auto it = std::find_if(g_mine.begin(), g_mine.end(), [&](const Shared& m) { return net::SameStructure(m.s, x.s); });
+            if (it != g_mine.end()) {
+                it->s.held = live.held;
+                SendLocked(*it);
+                LOG("[construct] your anchor %08X: you %s", x.local, live.held ? "hold its rope again: told" : read ? "let go of its rope: told" : "are away from its rope: told");
+            }
+        }
         if (!read && !late) continue;
         // Not while you hold the rope: the others would take theirs away and make it again at each stop you make (2026-12-28 18:45:45).
         if (live.kind == net::kRope && read && x.told && RopeHeld(FindLive(world, x)->point)) continue;
@@ -1433,10 +1717,35 @@ void HideYours(const std::vector<Live>& world, const double* me) {
         LOG("[construct] your own world's structures: %d hidden, %d shown again; %zu hidden in the host's world", hid, shown, g_hidden.size());
 }
 
+// Frame thread: a partner's rope that was let go here lies as its owner's does, or it is made again from their points, once.
+void CompareRest(const net::Structure& theirs, void* point, unsigned long long now) {
+    net::Structure here = theirs;
+    here.points.clear(), here.rest.reset();
+    RefreshRope(point);
+    ReadPoint(point, &here);
+    const float apart = net::RopeApart(here, theirs);
+    const bool same = apart >= 0 && apart < 1.f;
+    std::lock_guard<std::mutex> l(g_share_lock);
+    const auto it = std::find_if(g_theirs.begin(), g_theirs.end(), [&](const Shared& t) { return net::SameStructure(t.s, theirs); });
+    if (it == g_theirs.end() || it->s.held) return;
+    const bool fell = std::erase(g_fell, it->local) != 0;
+    LOG("[construct] rope %08X after it was let go: at most %.1f m from its owner's%s", it->local, apart, same || it->rope_again ? "" : ": made again");
+    if (!same && !it->rope_again) {
+        it->remake = it->rope_again = true, it->asked = 0;
+        it->rest_ms = now + kRopeRestMs;
+        return;
+    }
+    if (!fell && !it->rope_again) return;  // it never moved here
+    selfcheck::Auto("rope-rest", same, "rope %08X, let go by %s, lies at most %.1f m from its owner's%s", it->local, it->owner.c_str(), apart,
+                    it->rope_again ? ", made again once" : ", without being made again");
+}
+
 // Frame thread, in the world: makes what is missing of theirs, takes away what was removed, tells the others what
 // went here. Yours count by your game; another's is dropped for everyone only by its owner or the host.
 void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long long now) {
     std::vector<std::pair<net::Structure, bool>> make;  // and whether it was placed just now
+    std::vector<LyingRope> held;
+    std::vector<std::pair<net::Structure, void*>> rests;  // ropes let go a while ago, and theirs here
     std::vector<std::uint32_t> remove;
     std::vector<TakenDown> taken;
     {
@@ -1492,6 +1801,16 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
                 return false;
             }
             if (t.taken) return false;  // the host's list says when it is gone
+            if (t.s.held && Hosting()) {  // a guest that left while holding it cannot say so
+                bool here = false;
+                for (int p = 1; p < 4; ++p) here |= session::PlayerConnected(p) && session::DisplayName(p) == t.owner;
+                if (!here) t.s.held = false, t.rest_ms = kDevTools ? now + kRopeRestMs : t.rest_ms;
+            }
+            if (kDevTools && t.s.held && !t.remake && live && live->net_owned && live->standing) held.push_back({live->s.id, t.owner, live->point});
+            if (t.s.kind == net::kRope && t.rest_ms && now > t.rest_ms && !t.remake && live && live->net_owned && live->standing) {
+                if (RopeHeld(live->point)) t.rest_ms = now + 4000;  // you hang on it: once you let go
+                else t.rest_ms = 0, rests.push_back({t.s, live->point});
+            }
             if (live && live->net_owned && live->standing &&
                 porters::SetOwner(reinterpret_cast<int*>(static_cast<char*>(live->point) + kPointOwner), t.owner))
                 LOG("[construct] %s %08X carries its owner's name: \"%s\"", net::StructureName(t.s.kind), live->s.id, t.owner.c_str());
@@ -1501,7 +1820,7 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
                 if (!live->standing) return false;  // looked at once it stands
                 t.remake = net::Outdated(live->s, t.s), t.asked = 0;
             }
-            if (t.rest_ms && now > t.rest_ms && net::Settled(t.s) && live && live->standing) {
+            if (t.s.kind == net::kLadder && t.rest_ms && now > t.rest_ms && net::Settled(t.s) && live && live->standing) {
                 t.rest_ms = 0;
                 t.remake = net::Outdated(live->s, t.s), t.asked = 0;
                 LOG("[construct] ladder %08X fell %s; here at %.2f %.2f %.2f, theirs %.2f %.2f %.2f", live->s.id,
@@ -1541,6 +1860,8 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
             return live->standing;  // one that still waits to be made is taken away once it stands
         });
     }
+    if (kDevTools) HoldLying(held, now);
+    for (const auto& [s, point] : rests) CompareRest(s, point, now);
     for (std::uint32_t id : remove) LOG("[construct] taking away %08X: %s", id, CallRemove(id) ? "asked" : "FAILED");
     for (const auto& [s, fresh] : make) {
         void* obj = MakeNet(s, fresh);
@@ -1608,6 +1929,11 @@ void ShareTick(void* local_entity, unsigned long long now) {
         // structure counts as absent until it is seen in this world, and the first check tells the others.
         const bool title = g_title && !Guest();
         g_title = false;
+        // The same for yours when a save was loaded from the pause menu: one without any structure of yours brings no burst either, and a guest
+        // got a watchtower the host had built after that save (2026-12-30 02:40:01).
+        static std::uint32_t s_world = 0;
+        const bool other_save = !Guest() && session::World() != s_world;
+        s_world = session::World();
         for (std::vector<Shared>* list : {&g_mine, &g_theirs})
             for (Shared& x : *list) {
                 x.counted = x.likes_counted = false, x.level_seen = -1;
@@ -1615,13 +1941,14 @@ void ShareTick(void* local_entity, unsigned long long now) {
             }
         for (Shared& x : g_mine) {
             x.made = x.seen = false, x.missing = 0, x.wear_in = Guest() && !x.local_only;
-            x.absent |= title;
+            x.absent |= title || other_save;
         }
         for (Shared& x : g_theirs) {
             x.made = x.seen = false, x.missing = 0, x.local = 0, x.wear_in = Guest();
             x.from_file |= title;
             x.absent = !Guest() && x.from_file;
         }
+        if (other_save && !title && !g_mine.empty()) LOG("[construct] another save: %zu structure(s) of yours count once they are seen in it", g_mine.size());
         if (title) LOG("[construct] a world from the title screen: %zu of yours and %zu of others' count once they are seen in it",
                        g_mine.size(), g_theirs.size());
     }
@@ -1779,6 +2106,7 @@ void Tick(void* local_entity, unsigned long long now) {
     ShareTick(local_entity, now);
     WatchTick(now);
     HandRopeTick();
+    LyingRopeTick(now);
     RopeTick(now);
     PrintTick(local_entity, now);
     const auto& a = game::Get();

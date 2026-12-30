@@ -18,7 +18,7 @@ void NoteLikes(const std::uint64_t (&likes)[5]);
 // This game stands in, loads or leaves another player's world: nothing of it belongs in this player's own files. Any thread.
 bool Visiting();
 // A guest whose world is not the host's yet, or is on its way in or out: nothing of the host's is put into the world that stands here.
-// False for one who plays in their own world because the host's could not be loaded. Any thread.
+// Also true while connected after a failed visit. Any thread.
 bool Apart();
 
 // You stand in the host's world, and it is the one the host plays. Any thread.

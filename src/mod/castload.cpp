@@ -1,4 +1,7 @@
 #include <atomic>
+#include <memory>
+#include <thread>
+#include "mod/cast_roots.hpp"
 #include "mod/castload.hpp"
 
 #include <windows.h>
@@ -20,6 +23,7 @@
 #include "mod/enemies.hpp"
 
 #include "mod/featureprobe.hpp"
+#include "mod/places.hpp"
 #include "mod/game.hpp"
 #include "mod/nametag.hpp"
 #include "mod/nativecast.hpp"
@@ -27,6 +31,7 @@
 #include "mod/probe.hpp"
 #include "mod/puppet.hpp"
 #include "mod/scanglow.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 #include "mod/log.hpp"
 #include "mod/mirror.hpp"
@@ -58,6 +63,8 @@ struct Item {
     bool kept = false;        // our ref holds the game's entry this session (copied during the cutscene)
     // Timing-based candidates saved as "\troots=K,K". Neither dependency nor index membership is guaranteed.
     std::vector<std::string> roots;
+    bool checking = false, checked = false;
+    std::vector<std::string> verified;
     std::vector<void*> root_refs;  // our refs for them, while loading
     void* found = nullptr;         // its resource, found in its file (CastFiles); that file's ref keeps it loaded
     bool wear_next = false;        // Wear was asked: worn once it is loaded
@@ -277,26 +284,102 @@ void* Loaded(const void* ref) {
     return entry && (flags >> 59 & 1) ? Rd<void*>(entry, 0x20) : nullptr;
 }
 
-// Raw graph membership is only a coarse filter for candidate files.
-const std::string& Graph() {
-    static std::string g;
-    static bool read = false;
-    if (!read) {
-        read = true;
-        wchar_t exe[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring w(exe);
-        w = w.substr(0, w.find_last_of(L"\\/") + 1) + L"LocalCacheWinGame\\package\\streaming_graph.core";
-        std::ifstream f(w, std::ios::binary);
-        g.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        LOG("[cast] streaming graph read: %zu bytes", g.size());
+// Graph membership is only a candidate filter. Keep() still acquires the live
+// reference immediately. Only the optional file hints can arrive later.
+struct RootBatch {
+    std::shared_ptr<RootIndex> index;
+    std::vector<RootQuery> queries;
+    std::atomic<bool> done{false};
+    bool failed = false;
+    ULONGLONG readMs = 0, searchMs = 0;
+};
+
+std::vector<RootQuery> g_pending_roots;
+std::shared_ptr<RootBatch> g_roots;
+
+// No logging, mod locks or game reads from the worker. At most one batch
+// accesses the graph and its cache. Release/acquire publishes all results.
+void SearchRoots(std::shared_ptr<RootBatch> batch) noexcept {
+    try {
+        auto& index = *batch->index;
+        if (index.graph.empty()) {
+            const auto start = GetTickCount64();
+            wchar_t exe[MAX_PATH] = {};
+            const auto count = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            if (!count || count >= MAX_PATH) {
+                batch->failed = true;
+                batch->done.store(true, std::memory_order_release);
+                return;
+            }
+            std::wstring w(exe, count);
+            w = w.substr(0, w.find_last_of(L"\\/") + 1) + L"LocalCacheWinGame\\package\\streaming_graph.core";
+            std::ifstream file(w, std::ios::binary);
+            batch->failed = !ReadGraph(file, index.graph);
+            batch->readMs = GetTickCount64() - start;
+        }
+        const auto start = GetTickCount64();
+        if (!batch->failed)
+            for (auto& q : batch->queries) index.Search(q);
+        batch->searchMs = GetTickCount64() - start;
+    } catch (...) {
+        batch->failed = true;
     }
-    return g;
+    batch->done.store(true, std::memory_order_release);
 }
 
-bool IsRoot(const std::uint8_t (&k)[16]) {
-    const std::string& g = Graph();
-    return !g.empty() && g.find(std::string(reinterpret_cast<const char*>(k), 16)) != std::string::npos;
+// Caller holds g_lock. A new item might have moved when g_items grew.
+void PollRoots() {
+    static std::shared_ptr<RootIndex> index;
+    if (g_roots) {
+        if (!g_roots->done.load(std::memory_order_acquire)) return;
+        auto results = std::move(g_roots);
+        LOG("[cast] graph worker: %zu characters, %zu bytes, read %llu ms, search %llu ms%s",
+            results->queries.size(), results->index->graph.size(), results->readMs, results->searchMs,
+            results->failed ? ", failed (previous hints kept)" : "");
+        selfcheck::Auto("cast-graph-worker", !results->failed, "%zu bytes read and searched in the background", results->index->graph.size());
+        if (!results->failed && results->readMs) selfcheck::Ask("cast-graph-worker", "Characters were just looked up in the background. Did the game run on without a hitch?");
+        bool changed = false;
+        if (results->failed) index.reset();
+        for (const auto& q : results->queries) {
+            auto item = std::find_if(g_items.begin(), g_items.end(), [&](const Item& it) {
+                return !std::memcmp(it.key, q.character.bytes, 16);
+            });
+            if (item == g_items.end()) continue;
+            if (q.verification) {
+                item->checking = false;
+                if (item->checked) continue;  // newer live observation won
+                item->checked = true;
+            }
+            if (results->failed || q.matches.empty()) continue;
+            std::vector<std::string> roots;
+            std::string list;
+            for (const auto& match : q.matches) {
+                roots.push_back(Hex(match.bytes));
+                list += " " + roots.back();
+            }
+            item->verified = roots;
+            item->checked = true;
+            if (q.verification) continue;
+            LOG("[cast] roots of %s: %zu of the %zu key(s) asked for in the last 4 s:%s",
+                Hex(item->key).c_str(), roots.size(), q.candidates.size(), list.c_str());
+            if (roots != item->roots) item->roots = std::move(roots), changed = true;
+        }
+        if (changed) SaveFile();
+    }
+    if (g_pending_roots.empty()) return;
+    try {
+        if (!index) index = std::make_shared<RootIndex>();
+        g_roots = std::make_shared<RootBatch>();
+        g_roots->index = index;
+        g_roots->queries.swap(g_pending_roots);
+        std::thread(SearchRoots, g_roots).detach();
+    } catch (...) {
+        g_roots.reset();
+        for (auto& item : g_items)
+            if (item.checking) item.checking = false, item.checked = true;
+        g_pending_roots.clear();
+        LOG("[cast] graph worker unavailable, previous hints kept");
+    }
 }
 
 // The loader thread's file index (read only). The loader (0x26E5A80) looks each queued request's key up with
@@ -595,21 +678,18 @@ void Keep(Item& it, void* entity) {
     LOG("[cast] path of %s: %s%s%s", Hex(it.key).c_str(), path.empty() ? "none found near the entry" : path.c_str(),
         path.empty() ? "" : " at ", where.c_str());
     if (!path.empty() && path != it.path) it.path = path, SaveFile();
-    // Its roots: the graph roots first asked for in the 4 s before now (the cutscene's files).
-    {
-        static unsigned char keys[1024][16];
-        const int n = game::RecentStreamKeys(GetTickCount64() - 4000, keys, 1024);
-        std::vector<std::string> roots;
-        for (int i = 0; i < n && roots.size() < 8; ++i) {
-            std::uint8_t k[16];
-            std::memcpy(k, keys[i], 16);
-            if (IsRoot(k)) roots.push_back(Hex(k));
-        }
-        std::string list;
-        for (const std::string& r : roots) list += " " + r;
-        LOG("[cast] roots of %s: %zu of the %d key(s) asked for in the last 4 s:%s", Hex(it.key).c_str(), roots.size(), n,
-            list.c_str());
-        if (!roots.empty() && roots != it.roots) it.roots = roots, SaveFile();
+    // Capture now, before the 4 s stream history rolls over. Only the most
+    // recent window for a character is needed if Keep is retried.
+    static unsigned char keys[1024][16];
+    const int n = game::RecentStreamKeys(GetTickCount64() - 4000, keys, 1024);
+    if (n > 0) {
+        auto itq = std::find_if(g_pending_roots.begin(), g_pending_roots.end(), [&](const RootQuery& q) {
+            return !q.verification && !std::memcmp(q.character.bytes, it.key, 16);
+        });
+        auto& q = itq == g_pending_roots.end() ? g_pending_roots.emplace_back() : *itq;
+        std::memcpy(q.character.bytes, it.key, 16);
+        q.candidates.resize(n);
+        for (int i = 0; i < n; ++i) std::memcpy(q.candidates[i].bytes, keys[i], 16);
     }
     LOG("[cast] keeping %s: %s, node %p, entry %p, flags %016llX, loaded %s", Hex(it.key).c_str(),
         it.kept ? "copied and requested" : "FAULTED", node, Rd<void*>(node, 0),
@@ -1589,6 +1669,7 @@ void Tick(void* local_entity) {
                 fxprobe::NoteEntity(e);
                 scanglow::NoteEntity(e);
                 featureprobe::NoteEntity(e);
+                places::NoteEntity(e);
                 NoteHologram(e);
                 game::WorldTransform t{};
                 const bool have = game::GetWorldTransform(e, &t);
@@ -1612,6 +1693,7 @@ void Tick(void* local_entity) {
     bool remove, take_off;
     {
         std::lock_guard<std::mutex> l(g_lock);
+        PollRoots();
         request = g_request, remove = g_remove, wear = g_wear, take_off = g_take_off;
         g_request = -1, g_remove = false, g_wear = -1, g_take_off = false;
         if (g_save_gear && g_worn) WriteGear(Hex(g_worn_key), game::GetGearTuning());
@@ -1720,6 +1802,28 @@ void Tick(void* local_entity) {
             it.state = "needs its cutscene this run";
             g_note = "Full body unavailable. Replay its cutscene solo before Load.";
             LOG("[cast] load %s: no retained body, skipped file requests", Hex(it.key).c_str());
+        } else if (!ResourceOf(it) && !it.roots.empty() && mgr && own_entry && !it.checked) {
+            // Saved hints need graph verification too. Re-run gameplay and
+            // live loader checks when the deferred request resumes.
+            if (!it.checking) {
+                RootQuery q;
+                std::memcpy(q.character.bytes, it.key, 16);
+                q.verification = true;
+                for (const auto& name : it.roots) {
+                    RootKey k{};
+                    if (FromHex(name, k.bytes)) q.candidates.push_back(k);
+                }
+                g_pending_roots.push_back(std::move(q));
+                it.checking = true;
+            }
+            g_request = request;
+            g_note = "Checking character files...";
+        } else if (!ResourceOf(it) && !it.roots.empty() && mgr && own_entry && it.verified.empty() && it.root_refs.empty()) {
+            // A missing graph, failed job or entirely invalid list cannot
+            // authorize even the preliminary bind. A later Load may retry.
+            it.checked = false;
+            it.state = "failed: no verified streaming file";
+            g_note = "Load refused. No verified streaming file.";
         } else if (!ResourceOf(it) && !it.roots.empty() && mgr && own_entry) {
             const ObjectPath path{Rd<const void*>(own_entry, 0), 0xFFFFFFFFu};
             LOG("[cast] load %s: own key %s", Hex(it.key).c_str(), IndexState(it.key).c_str());
@@ -1741,7 +1845,8 @@ void Tick(void* local_entity) {
                            "loaded already its object will not fill (restart the game to retry)", Hex(it.key).c_str(), asked);
             for (const std::string& r : it.root_refs.empty() ? it.roots : std::vector<std::string>{}) {
                 std::uint8_t k[16];
-                if (!FromHex(r, k) || !std::memcmp(k, it.key, 16) || !IsRoot(k)) {
+                if (!FromHex(r, k) || !std::memcmp(k, it.key, 16) ||
+                    std::find(it.verified.begin(), it.verified.end(), Hex(k)) == it.verified.end()) {
                     LOG("[cast] load %s: root %s invalid, same as object or absent from graph: skipped", Hex(it.key).c_str(), r.c_str());
                     continue;
                 }

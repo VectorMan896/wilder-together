@@ -1,6 +1,7 @@
 // Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2
 // Copyright (C) 2026 TrollTaylor and contributors, GPL-3.0. Used here, changed for this mod: checks of the map icon rules (tests/map_tests.cpp). Details: THIRD-PARTY-NOTICES.txt.
 // Unit tests: crypto, join codes, the pose message, the link over loopback, settings and the pattern scanner. No game needed.
+#include "mod/cargo-presets.hpp"
 #include <MinHook.h>
 #include <windows.h>
 #include <process.h>
@@ -9,7 +10,18 @@
 
 #include <algorithm>
 #include <array>
+#include "net/creatures.hpp"
+#include "net/hookline.hpp"
+#include "mod/hookline_rules.hpp"
+#include "mod/truckgun_rules.hpp"
+#include "mod/truckowner.hpp"
+#include "net/hits.hpp"
+#include "net/decoys.hpp"
+#include "net/watchers.hpp"
+#include "net/specials.hpp"
 #include "net/mules.hpp"
+#include "mod/rescue-window.hpp"
+#include "net/rescue.hpp"
 #include "net/party.hpp"
 #include <cmath>
 #include <cstdio>
@@ -25,23 +37,40 @@
 #include <unordered_map>
 #include <vector>
 
+#include "mod/backpack_rules.hpp"
+#include "mod/melee_rules.hpp"
+#include "mod/wind_rules.hpp"
 #include "mod/bodies_logic.hpp"
+#include "mod/solo_area.hpp"
 #include "mod/cargotable.hpp"
 #include "mod/clock.hpp"
+#include "mod/facility_stock.hpp"
 #include "mod/config.hpp"
 #include "mod/worldshare_logic.hpp"
 #include "mod/visit_rules.hpp"
 #include "mod/ability_rules.hpp"
 #include "mod/perks.hpp"
+#include "mod/vehicle-liveries.hpp"
 #include "mod/dirt.hpp"
 #include "mod/post_guard.hpp"
 #include "mod/mule_hit.hpp"
 #include "mod/hand_windows.hpp"
 #include "mod/ladder_preview.hpp"
 #include "mod/enemy_rules.hpp"
+#include "mod/mech_rules.hpp"
+#include "mod/creature_rules.hpp"
+#include "mod/decoy_rules.hpp"
+#include "mod/footprint_rules.hpp"
+#include "mod/watcher_rules.hpp"
+#include "mod/special_rules.hpp"
 #include "mod/sceneplay_rules.hpp"
 #include "mod/order_notices.hpp"
+#include "mod/labelprobe.hpp"
 #include "mod/post_claims.hpp"
+#include "mod/selfcheck.hpp"
+#include "mod/travel_rules.hpp"
+#include "mod/place_rules.hpp"
+#include "mod/animal_rules.hpp"
 #include "mod/save_backup.hpp"
 #include <fstream>
 #include "mod/floor_logic.hpp"
@@ -63,13 +92,19 @@
 #include "mod/qpid_scope.hpp"
 #include "net/boss.hpp"
 #include "net/throws.hpp"
+#include "mod/vehicle-combat.hpp"
 #include "net/shots.hpp"
 #include "net/posts.hpp"
 #include "net/events.hpp"
+#include "mod/hazard_rules.hpp"
+#include "mod/nativehaz.hpp"
+#include "mod/slidemotion.hpp"
 #include "net/path.hpp"
+#include "mod/vehicle-variants.hpp"
 #include "mod/truckdisplay.hpp"
 #include "mod/passenger.hpp"
 #include "mod/truckseats.hpp"
+#include "net/ropehold.hpp"
 #include "net/structures.hpp"
 #include "net/worldlist.hpp"
 #include "net/bulk.hpp"
@@ -93,10 +128,15 @@
 #include "net/pickups.hpp"
 #include "net/savedpicks.hpp"
 #include "mod/castindex.hpp"
+#include "mod/cast_roots.hpp"
+#include <sstream>
 #include "mod/nativecast.hpp"
 #include "mod/follower_step.hpp"
 #include "mod/inspector_logic.hpp"
+#include "mod/menucheck.hpp"
 #include "mod/orderlog.hpp"
+#include "mod/orders.hpp"
+#include "mod/sharedcargo.hpp"
 #include "mod/party.hpp"
 #include "mod/nametag.hpp"
 #include "mod/scanglow.hpp"
@@ -106,8 +146,10 @@
 #include "mod/shotcue.hpp"
 #include "net/orders.hpp"
 #include "net/scenesteps.hpp"
+#include "net/stock.hpp"
 #include "net/score.hpp"
 #include "net/likes.hpp"
+#include "mod/party-jukebox.hpp"
 #include "net/music.hpp"
 #include "net/pulses.hpp"
 #include "net/interp.hpp"
@@ -197,6 +239,51 @@ void TestPose() {
         CHECK(net::DecodePose(b, &q) && !(q.flags & net::Pose::kElsewhere));
         CHECK(net::OtherMap(100, 200) && !net::OtherMap(100, 100) && !net::OtherMap(100, net::kAreaUnknown) && !net::OtherMap(net::kAreaUnknown, 200));
     }
+    {
+        for (int bit : {55, 69, 70, 84}) {
+            CHECK(solo::FromState(bit < 64 ? 1ull << bit : 0, bit >= 64 ? 1ull << (bit - 64) : 0) == solo::Mode::training);
+        }
+        CHECK(solo::FromState(1ull << 16, 0) == solo::Mode::shared);
+        for (std::uint64_t menu : {1ull << 9, 1ull << 49, 1ull << 9 | 1ull << 49, 1ull << 9 | 1ull << 16 | 1ull << 49})  // the cargo and cuff menus
+            CHECK(solo::FromState(menu, 0) == solo::Mode::shared);
+        CHECK(solo::FromState(1ull << 50, 0) == solo::Mode::encounter);
+        CHECK(solo::FromState(0, 0) == solo::Mode::shared);
+        net::Pose private_pose = p;
+        private_pose.area = solo::kPrivate;
+        std::uint8_t wire[net::kPoseSize];
+        net::EncodePose(private_pose, wire);
+        CHECK(net::DecodePose(wire, &q) && q.area == solo::kPrivate);
+        CHECK(solo::Apart(q.area, q.area) && solo::Apart(100, q.area) && solo::Apart(q.area, net::kAreaUnknown));
+        CHECK(!solo::Apart(100, 100) && !solo::Apart(net::kAreaUnknown, 200) && solo::Apart(100, 200));
+        CHECK(solo::Apart(solo::kEncounter, solo::kEncounter) && solo::OwnPlace(solo::kEncounter));
+        CHECK(solo::Rematch(500, 13) && !solo::Rematch(500, 6) && !solo::Rematch(200, 13));  // the reason stays after the way back
+        for (std::uint16_t area : {net::kAreaMexico, net::kAreaAustralia, net::kAreaUnknown, solo::kPrivate, std::uint16_t{800}}) CHECK(!solo::OwnPlace(area));
+    }
+    {  // another player goes to a fight of their own and comes back
+        using Now = solo::Absence::Now;
+        solo::Absence a;
+        net::Pose o;
+        unsigned long long t = 1000;
+        const auto stays = [&](std::uint8_t flags, std::uint16_t area, int ms) {
+            o.flags = flags, o.area = area;
+            Now last = Now::nothing;
+            for (const auto end = t + ms; t < end; t += 16)
+                if (const Now n = a.See(o, t); n != Now::nothing) last = n;
+            return last;
+        };
+        using P = net::Pose;
+        CHECK(stays(P::kHasEntity, 200, 5000) == Now::nothing);
+        CHECK(stays(P::kElsewhere, 100, 5000) == Now::nothing);              // the other continent
+        CHECK(stays(P::kElsewhere, solo::kPrivate, 5000) == Now::nothing);   // training
+        CHECK(stays(P::kHasEntity, 400, 5000) == Now::nothing);              // you are there too
+        CHECK(stays(P::kElsewhere, 400, 1000) == Now::nothing && stays(P::kHasEntity, 200, 5000) == Now::nothing);
+        CHECK(stays(0, 400, 9000) == Now::nothing && stays(P::kElsewhere, 400, 3000) == Now::left && a.Away());
+        CHECK(stays(0, net::kAreaUnknown, 30000) == Now::nothing && stays(P::kElsewhere, 400, 9000) == Now::nothing);  // they try again
+        CHECK(stays(0, 200, 9000) == Now::nothing && stays(P::kHasEntity | P::kInCutscene, 200, 9000) == Now::nothing);
+        CHECK(stays(P::kHasEntity, 200, 3000) == Now::back && !a.Away());
+        CHECK(stays(P::kElsewhere, 700, 3000) == Now::left && stays(P::kElsewhere, 100, 3000) == Now::back);  // back on the other continent
+    }
+
     {  // where they sit on a vehicle; without the flag nothing of it goes
         net::Pose a = p;
         const float turned[9] = {0, -1, 0, 1, 0, 0, 0, 0, 1};
@@ -355,7 +442,13 @@ void TestGear() {
         net::Gear e2 = e;
         e2.mask_light = true;
         CHECK(!e2.SameAs(e));
-        buf[49] |= 4;  // beyond the two lights
+        e2 = e, e2.mask_open = true;  // the oxygen mask's shield
+        CHECK(!e2.SameAs(e));
+        net::EncodeGear(e2, buf);
+        CHECK(buf[49] == 5 && net::DecodeGear(buf, &back) && back.SameAs(e2) && back.mask_open && !back.mask_light);
+        net::EncodeGear(e, buf);
+        CHECK(net::DecodeGear(buf, &back) && !back.mask_open);
+        buf[49] |= 8;  // beyond the two lights and the shield
         CHECK(!net::DecodeGear(buf, &back));
         CHECK(!net::DecodeGear(std::span<const std::uint8_t>(buf, net::kGearSize48), &back));  // equipment in a 48-byte one
         net::EncodeGear(g, buf);
@@ -489,6 +582,22 @@ void TestGear() {
     buf[1] |= net::Gear::kHasLook;
     CHECK(!net::DecodeGear(std::span<const std::uint8_t>(buf, net::kGearSizeOld), &back));
     CHECK(!net::DecodeGear(std::span<const std::uint8_t>(buf, 45), &back));
+}
+
+void BranchCheckscargopresets() {
+    using namespace ds2coop::presets;
+    Piece a{17,3,1,0,1,2,4,"A tool"}, b=a;
+    b.slot=2;
+    CHECK(Plan({a,b},{b})==std::vector<int>({-1,0}));
+    CHECK(Plan({a,a},{b,b})==std::vector<int>({0,1}));
+    b.amount=2;
+    CHECK(Plan({a},{b})[0]==-1);
+    Book book;
+    std::stringstream stream;
+    Write(stream,{{"Long haul",{a,a}}});
+    CHECK(Read(stream,book) && book.at("Long haul").size()==2);
+    std::istringstream broken("bad row");
+    CHECK(!Read(broken,book) && book.size()==1);
 }
 
 void TestCargo() {
@@ -694,6 +803,17 @@ void TestLikes() {
 }
 
 // Two to four games, each with a pretend music player, joined by the messages themselves.
+void BranchCheckspartyjukebox() {
+    using namespace ds2coop::jukebox;
+    CHECK(Fresh(6099,100) && !Fresh(6100,100) && !Fresh(1,2));
+    Queue q;
+    CHECK(q.Add(7) && q.Add(3) && q.Add(3) && !q.Add(-1));
+    CHECK(q.Next([](int id){ return id==3; })==3 && q.ids.size()==1);
+    CHECK(q.Next([](int){ return false; })==0 && q.ids.empty());
+    for (int i=0;i<64;++i) q.Add(7);
+    CHECK(!q.Add(7));
+}
+
 void TestMusic() {
     net::Music m;
     m.state = net::MusicState::playing, m.seconds = 61, m.seq = 9, m.turn = 3, m.start = 5, m.number = 57, m.title = "A <song>";
@@ -849,12 +969,13 @@ void TestScore() {
     net::Score carrier;  // the hand-in of 2026-12-24: 189 150 60 for who carried it, 100 150 60 for the others
     carrier.event = 5, carrier.handle = 0x0000010100000014ull, carrier.uuid[3] = 7, carrier.likes = {189, 150, 60, 0, 0};
     carrier.facility = 102, carrier.points = 12.5f, carrier.delivered = 3, carrier.grade = 4, carrier.damage = 2, carrier.numbers[0] = 9, carrier.world = 0xA1B2C3D4;
+    carrier.values[0]={'1','0','0','%'};
     carrier.rows.push_back({189, 0, 1, 1, 0, {1}}), carrier.ranks = {{0, 3}, {1, 2}};
     const auto wire = net::EncodeScore(carrier);
     net::Score got;
     CHECK(net::DecodeScore(wire, &got) && got.event == 5 && got.handle == carrier.handle && got.uuid == carrier.uuid);
     CHECK(got.likes == carrier.likes && got.facility == 102 && got.points == 12.5f && got.delivered == 3 && got.grade == 4 &&
-          got.damage == 2 && got.numbers == carrier.numbers && got.rows.size() == 1 && got.rows[0].likes == 189 && got.rows[0].rule[0] == 1 && got.ranks == carrier.ranks);
+          got.damage == 2 && got.numbers == carrier.numbers && got.rows.size() == 1 && got.rows[0].likes == 189 && got.rows[0].rule[0] == 1 && got.values == carrier.values && got.ranks == carrier.ranks);
     CHECK(net::Relayed(net::kMsgScore) && got.world == carrier.world);
 
     net::Score host = carrier;
@@ -912,7 +1033,7 @@ void TestScore() {
         return !net::DecodeScore(bad, &got);
     };
     CHECK(refused(0, 34) && refused(1, 2) && refused(1, 28) && refused(2, 16) && refused(3, 101) && refused(63, 7) && refused(81, 5) && refused(35, 1) && refused(59, 0xFF) &&
-          refused(net::kScoreHeader + 3, 0x80) && refused(net::kScoreHeader + 4, 16));
+          refused(100, 0xff) && refused(180, 49) && refused(net::kScoreHeader + 3, 0x80) && refused(net::kScoreHeader + 4, 16));
     auto shorter = wire;
     shorter.pop_back();
     CHECK(!net::DecodeScore(shorter, &got) && !net::DecodeScore({}, &got));
@@ -983,6 +1104,10 @@ void TestScore() {
     }
 }
 void TestOrders() {
+    CHECK(ds2coop::orders::LinkedDelivery(0x1010000001Eull));
+    CHECK(!ds2coop::orders::LinkedDelivery(0x10100000028ull));
+    CHECK(ds2coop::orders::OwnCopies(0x10100000028ull) && ds2coop::orders::OwnCopies(0x1010000001Eull) && !ds2coop::orders::OwnCopies(0x10100000032ull));
+    CHECK(ds2coop::orders::Restorable(0x10100000028ull, 0x14));
     net::OrderNotice n;
     n.what = 2, n.state = 0x28, n.event = 0xCAFEF00D, n.handle = 0x0000000300000123ull, n.world = 0xA1B2C3D4;
     for (int i = 0; i < 16; ++i) n.uuid[i] = static_cast<std::uint8_t>(i * 7);
@@ -1149,6 +1274,7 @@ void TestFloor() {
         g.entries.push_back(e);
     }
     g.entries[3].flags |= net::kGroundStored;
+    g.entries[4].flags = net::kGroundStored | net::kGroundMission;  // on a truck's bed
     g.results.push_back({77, net::ClaimResult::refused, 0x100000003ull});
     g.results.push_back({0, net::ClaimResult::delivered, 0x100000004ull});
     auto chunks = net::EncodeGround(g);
@@ -1161,6 +1287,8 @@ void TestFloor() {
     CHECK(as.Add(chunks[4]) && as.Add(chunks[3]) && as.Add(chunks[0]) && !as.Take(&back));  // in any order; not whole yet
     CHECK(as.Add(chunks[0]) && as.Add(chunks[1]) && as.Add(chunks[2]) && as.Take(&back));  // a repeat is harmless
     CHECK(back.entries[3].flags & net::kGroundStored);
+    CHECK(!net::GroundOnBed(net::kGroundBike) && net::GroundOnBed(net::kGroundBike | net::kGroundStored));
+    CHECK(net::GroundOnBed(back.entries[4].flags) && !net::GroundOnBed(back.entries[3].flags) && !net::GroundOnBed(back.entries[2].flags));
     CHECK(back.entries[9].place.has_block && back.entries[9].place.block[0x1D] == 0x1E &&
           back.entries[9].place.v90 == 0x01020304u && back.entries[9].place.v94[2] == 7 && !back.entries[8].place.has_block);
     CHECK(back.entries[9].link == (0x000001010000001Eull | 9ull << 52) && back.entries[8].link == 0);
@@ -1189,9 +1317,6 @@ void TestFloor() {
     CHECK(!as.Add(bad));
     bad = chunks[1];
     bad[24] = 1;  // results outside chunk 0
-    CHECK(!as.Add(bad));
-    bad = chunks[1];
-    bad[net::kGroundHeader + 12] = 0x80;  // storage without a reservation
     CHECK(!as.Add(bad));
     bad = chunks[1];
     bad[net::kGroundHeader + 12] = 0x40;  // an owner's player without the owner bit
@@ -1236,7 +1361,9 @@ void TestFloor() {
     CHECK(net::DecodeFloorClaims(bad, &cback) && cback.claims[0].op == net::ClaimOp::store);
     bad[net::kClaimHeader] = 8;
     CHECK(net::DecodeFloorClaims(bad, &cback) && cback.claims[0].op == net::ClaimOp::deliver);
-    bad[net::kClaimHeader] = 9;  // no such op
+    bad[net::kClaimHeader] = 9;
+    CHECK(net::DecodeFloorClaims(bad, &cback) && cback.claims[0].op == net::ClaimOp::load);
+    bad[net::kClaimHeader] = 10;  // no such op
     CHECK(!net::DecodeFloorClaims(bad, &cback));
     bad = cb;
     bad[net::kClaimHeader] = 6;  // wear
@@ -1604,6 +1731,14 @@ void TestAbilities() {
     CHECK(sound.front[2] == 1 && sound.top[1] == 1);
 }
 
+void BranchChecksvehicleliveries() {
+    using namespace ds2coop::livery;
+    Sample a{},b{},c{};
+    b[5]=9; b[65]=1; b[66]=2; c[66]=3; b.back()=2;
+    CHECK(Candidates(a,b,c)==std::vector<size_t>({65,b.size()-1}));
+    CHECK(Candidates(a,a,a).empty());
+}
+
 void TestDirt() {
     net::Dirt local, remote;
     local.level[1][3] = 255;
@@ -1648,6 +1783,56 @@ void TestDirt() {
     CHECK(close_by.SameAs(d));
     close_by.level[3][0] = 203;
     CHECK(!close_by.SameAs(d));
+
+    // The levels: a grain of sand (0.01), light mud (0.2) and a wound (0.75) arrive, of a maximum of 15.
+    constexpr float kMax = 15;
+    CHECK(net::DirtLevel(0, kMax) == 0 && net::DirtLevel(-1, kMax) == 0 && net::DirtLevel(std::nanf(""), kMax) == 0 && net::DirtLevel(99, kMax) == 255);
+    CHECK(net::DirtPower(0, kMax) == 0 && net::DirtPower(255, kMax) == kMax);
+    for (const float p : {0.01f, 0.02f, 0.04f, 0.07f, 0.14f, 0.2f, 0.75f, 3.f, 15.f}) {
+        const auto level = net::DirtLevel(p, kMax);
+        CHECK(level > 0 && std::fabs(net::DirtPower(level, kMax) - p) <= 0.004f + 0.02f * p);
+        const float add = net::DirtMissing(level, 0, kMax);
+        CHECK(add > 0 && net::DirtMissing(level, add, kMax) == 0);  // one brush and it is right
+        CHECK(p == kMax || net::DirtMissing(level, p + 1, kMax) < 0);  // a record never passes the maximum
+    }
+    for (int level = 0; level < 256; ++level) {  // never to and fro: the game's smallest brush is 0.004
+        float have = 0;
+        int brushes = 0;
+        for (float x; (x = net::DirtMissing(static_cast<std::uint8_t>(level), have, kMax)) != 0 && brushes < 5; ++brushes)
+            have = std::max(0.f, have + (x > 0 ? std::max(x, 0.004f) : std::min(x, -0.004f)));
+        CHECK(brushes <= 1);
+    }
+}
+
+void TestHits() {
+    net::Hit h, q;
+    h.id = 0xBEEF, h.flags = 0x22, h.by[3] = 7, h.on[15] = 9, h.context = 0x12345678;
+    h.at[0] = 0.25f, h.at[2] = 1.4f, h.way[1] = -300, h.strength = 1;
+    const auto b = net::EncodeHit(h);
+    CHECK(net::kMsgHit == 54 && b.size() == net::kHitSize && b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgHit));
+    CHECK(net::DecodeHit(b, &q) && q.id == h.id && q.flags == h.flags && q.by == h.by && q.on == h.on && q.context == h.context && q.at[2] == 1.4f &&
+          q.rot[4] == 1 && q.way[1] == -300 && q.strength == 1);
+    for (std::size_t n = 0; n < b.size(); ++n) CHECK(!net::DecodeHit(std::span(b).first(n), &q));
+    const auto bad = [&](auto change) {
+        net::Hit x = h;
+        change(x);
+        return !net::DecodeHit(net::EncodeHit(x), &q);
+    };
+    CHECK(bad([](auto& x) { x.flags = 0x80; }));
+    CHECK(bad([](auto& x) { x.by = {}; }) && bad([](auto& x) { x.on = {}; }));
+    CHECK(bad([](auto& x) { x.at[1] = 5; }) && bad([](auto& x) { x.at[1] = std::nanf(""); }));
+    CHECK(bad([](auto& x) { x.rot[0] = 2; }) && bad([](auto& x) { x.rot[8] = std::nanf(""); }));
+    CHECK(bad([](auto& x) { x.way[0] = 1e6f; }) && bad([](auto& x) { x.strength = -1; }));
+
+    // Pinned to a joint that is turned a quarter: the way comes out in the world.
+    const float same[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, turned[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1}, way[3] = {2, 3, 4};
+    float out[3];
+    net::Turn(same, same, way, out);
+    CHECK(out[0] == 2 && out[1] == 3 && out[2] == 4);
+    net::Turn(same, turned, way, out);
+    CHECK(out[0] == -3 && out[1] == 2 && out[2] == 4);
+    net::Turn(turned, turned, way, out);
+    CHECK(out[0] == 2 && out[1] == 3 && out[2] == 4);
 }
 
 void TestBackpack() {
@@ -1700,6 +1885,144 @@ void TestBackpack() {
     other = b;
     other.cells[1].rotation = 1;
     CHECK(!other.SameAs(b));
+
+    // Taken off (public #53): the place rides along, a state that each message carries.
+    net::Backpack off = b;
+    off.place.off = true;
+    off.place.pos[0] = -1471.56, off.place.pos[1] = 1655.0, off.place.pos[2] = 108.6;
+    off.place.rot[0] = off.place.rot[4] = off.place.rot[8] = 1.0f;
+    CHECK(!off.SameAs(b) && !b.SameAs(off));
+    buf = net::EncodeBackpack(off);
+    CHECK(buf.size() == net::kBackpackHeader + 3 * net::kBackpackCell + net::kBackpackPlace && buf.size() <= net::kMaxRelayed);
+    CHECK(net::DecodeBackpack(buf, &back) && back.SameAs(off) && back.place.pos[1] == 1655.0 && back.place.rot[8] == 1.0f);
+    CHECK(net::DecodeBackpack(net::EncodeBackpack(b), &back) && !back.place.off);  // on again: nothing of the place is left
+    other = off;
+    other.place.pos[2] += 0.01;  // floating by a centimetre: not sent again
+    CHECK(other.SameAs(off));
+    other.place.pos[2] += 0.02;
+    CHECK(!other.SameAs(off));
+    other = off, other.place.rot[1] = 0.1f;
+    CHECK(!other.SameAs(off));
+    const std::size_t p0 = net::kBackpackHeader + 3 * net::kBackpackCell;
+    bad = buf, bad.pop_back();
+    CHECK(!net::DecodeBackpack(bad, &back));
+    bad = buf, bad[21] = 0;  // a place that is not announced
+    CHECK(!net::DecodeBackpack(bad, &back));
+    bad = buf, bad[21] = 2;
+    CHECK(!net::DecodeBackpack(bad, &back));
+    bad = buf, bad[p0 + 6] = 0xF8, bad[p0 + 7] = 0x7F;  // x NaN
+    CHECK(!net::DecodeBackpack(bad, &back));
+    bad = buf, bad[p0 + 24 + 3] = 0x7F;  // a rotation beyond a unit vector
+    CHECK(!net::DecodeBackpack(bad, &back));
+}
+
+// Strong wind and the oxygen mask (public #28): when the checks speak.
+void TestWindAndMask() {
+    namespace w = ds2coop::wind;
+    CHECK(w::Leans(4.0f, 0.3f) && !w::Leans(4.0f, 0.0f) && !w::Leans(8.0f, 0.9f) && !w::Leans(0.0f, 0.9f));
+
+    w::Gust g;
+    using Say = w::Gust::Say;
+    CHECK(g.Step(true, false, 1000) == Say::nothing);
+    CHECK(g.Step(true, true, 1500) == Say::nothing);   // the graph took it
+    CHECK(g.Step(true, false, 3000) == Say::verdict && g.Seen());
+    CHECK(g.Step(true, false, 9000) == Say::nothing);  // one verdict per stretch of wind
+    CHECK(g.Step(false, true, 9100) == Say::nothing);
+    CHECK(g.Step(true, false, 9200) == Say::nothing);  // a new one starts unseen
+    CHECK(g.Step(false, false, 10000) == Say::nothing);  // over before it could be judged: says nothing
+    CHECK(g.Step(true, false, 20000) == Say::nothing);
+    CHECK(g.Step(true, false, 22000) == Say::verdict && !g.Seen());
+
+    CHECK(w::MaskLook(false, true) == 0 && w::MaskLook(true, false) == 1 && w::MaskLook(true, true) == 2);
+    w::MaskChange m;
+    CHECK(!m.Step(0, 100000));                             // no mask at the start
+    CHECK(!m.Step(1, 101000) && !m.Step(1, 104000));       // still going on
+    CHECK(m.Step(1, 105000) && !m.Step(1, 200000));        // once
+    CHECK(!m.Step(2, 200100) && !m.Step(1, 202000) && !m.Step(1, 210000));  // a sip: too short to judge
+    CHECK(!m.Step(0, 220000) && m.Step(0, 224000));        // taken off
+}
+
+// Melee moves (public #29): what starts one, its name, and that a one-frame start reaches the body with its values.
+void TestMelee() {
+    namespace m = ds2coop::melee;
+    CHECK(std::string(m::KindName(1)) == "combo" && std::string(m::KindName(0)) == "cargo punch");
+    CHECK(std::string(m::KindName(2)) == "kick" && std::string(m::KindName(12)) == "lariat");
+    CHECK(std::string(m::KindName(13)) == "?" && std::string(m::KindName(-1)) == "?");
+    static_assert(std::size(m::kTags) <= 32);  // MeleeWatch keeps one bit each
+
+    CHECK(m::HasTag(1) && m::HasTag(2) && m::HasTag(4) && !m::HasTag(0) && !m::HasTag(12));
+
+    m::Starts s;
+    CHECK(!s.Step(false, true));  // a pick-up's pulse: no melee move
+    CHECK(s.Step(true, true));    // the first hit
+    CHECK(!s.Step(true, true));   // the pulse seen for two frames is one move
+    CHECK(!s.Step(true, false));
+    CHECK(s.Step(true, true));    // the next hit of the combo, the state still held
+    CHECK(!s.Step(false, false));
+    CHECK(s.Step(true, false));   // the pulse was not seen: the held state alone starts it
+    CHECK(!s.Step(true, false));
+
+    // The sender: a kick whose pulses rose and fell between two sends goes as pulses, the held state as a value.
+    std::vector<std::uint8_t> types(400, 0);
+    types[m::kKind] = types[m::kVariant] = 2;
+    std::vector<std::array<float, 4>> now(400);
+    const std::uint8_t one = 1;
+    std::memcpy(now[m::kIsTackle].data(), &one, 1);
+    now[m::kKind][0] = 2;
+    net::PulseSet rises{};
+    net::PulseSetAdd(rises, m::kIsTackle);
+    net::PulseSetAdd(rises, m::kRewind);
+    std::vector<std::uint16_t> out;
+    unsigned as_value = 0;
+    net::PulsesFromRises(rises, types.data(), now.data(), now.size(), &out, &as_value);
+    CHECK(out.size() == 1 && out[0] == m::kRewind && as_value == 1);
+}
+
+void TestBackpackPlace() {
+    using namespace backpack;
+    int truck = 0;
+    CHECK(StandsAlone(true, nullptr));
+    CHECK(!StandsAlone(false, nullptr));  // being made or loaded: no parent yet, not taken off
+    CHECK(!StandsAlone(true, &truck));    // on a vehicle's rack
+
+    net::Backpack look;
+    look.place.off = true;
+    CHECK(PutDown(look, true, false));    // also the first message of a player who joins late: it is a state
+    CHECK(!PutDown(look, false, false));  // nobody connected, or a test copy of yourself
+    CHECK(!PutDown(look, true, true));    // the private room
+    look.place = {};                      // put on again; loaded a save; on another continent
+    CHECK(!PutDown(look, true, false));
+
+    // The whole way: down, there, pushed, the game changes its mover (it slept and woke), back on.
+    CHECK(Next(true, false, false, false) == Step::put_down);
+    CHECK(Next(true, true, true, true) == Step::none);
+    CHECK(Next(true, true, true, false) == Step::move);
+    CHECK(Next(true, false, true, false) == Step::put_down);
+    CHECK(Next(false, true, true, false) == Step::put_back);
+    CHECK(Next(false, false, true, false) == Step::put_back);
+    CHECK(Next(false, false, false, false) == Step::none);
+    CHECK(Next(false, true, false, false) == Step::none);     // the game fixed one it puts to sleep: not ours to undo
+    CHECK(Next(true, true, false, true) == Step::put_down);   // a new body or a new backpack entity (another character): from the start
+
+    // Floating: 4 places a second are shown as one smooth move, never a step.
+    Glide g;
+    net::BackpackPlace p;
+    p.off = true, p.rot[0] = p.rot[4] = p.rot[8] = 1;
+    CHECK(g.At(p, 1000).pos[2] == 0);
+    double last = 0, most = 0;
+    for (unsigned long long t = 1010; t <= 3000; t += 10) {
+        p.pos[2] = 0.05 * ((t - 1000) / 250);
+        const float a = 0.05f * ((t - 1000) / 250);
+        p.rot[0] = p.rot[4] = std::cos(a), p.rot[1] = std::sin(a), p.rot[3] = -std::sin(a);
+        const auto& s = g.At(p, t);
+        most = std::max(most, std::abs(s.pos[2] - last)), last = s.pos[2];
+        CHECK(std::abs(std::hypot(s.rot[0], s.rot[1], s.rot[2]) - 1) < 1e-5 && std::abs(s.rot[0] * s.rot[3] + s.rot[1] * s.rot[4] + s.rot[2] * s.rot[5]) < 1e-5 &&
+              std::abs(s.rot[8] - 1) < 1e-5);
+    }
+    CHECK(most < 0.0025);
+    CHECK(g.At(p, 9000).SameAs(p));
+    p.pos[0] = 40;  // put down somewhere else: there at once
+    CHECK(g.At(p, 9010).pos[0] == 40);
 }
 
 void TestInterp() {
@@ -2222,6 +2545,91 @@ void TestLinkThree() {
     }
 }
 
+// Four players (public issue 3): three guests that join at the same moment, a fifth player told "full", 2 s of everyone's pose
+// packets and largest messages relayed as the session does it, a skip vote of all four, and one leaving while the others stay.
+void TestLinkFour() {
+    using namespace net;
+    Link host, guests[3], fifth;
+    LinkConfig hc;
+    hc.role = Role::host, hc.port = 0, hc.loopback_only = true;
+    hc.max_guests = kMaxGuests;  // max_players=4
+    std::string err;
+    CHECK(host.Start(hc, &err));
+    LinkConfig gc;
+    gc.role = Role::guest, gc.host_address = "127.0.0.1", gc.port = host.local_port();
+    for (Link& g : guests) CHECK(g.Start(gc, &err));
+    const auto all = {&host, &guests[0], &guests[1], &guests[2]};
+    CHECK(PumpAll(all, [&] {
+        return host.connected_count() == 3 && std::all_of(std::begin(guests), std::end(guests), [](Link& g) { return g.state() == State::connected; });
+    }));
+    Link* player[kMaxPlayers] = {&host};
+    for (Link& g : guests)
+        if (g.my_slot() >= 1 && g.my_slot() <= kMaxGuests) player[g.my_slot()] = &g;
+    CHECK(player[1] && player[2] && player[3]);  // three different slots
+    if (!player[1] || !player[2] || !player[3]) return;
+    CHECK(fifth.Start(gc, &err));
+    CHECK(PumpAll({&host, &guests[0], &guests[1], &guests[2], &fifth}, [&] { return fifth.state() == State::failed; }));
+    CHECK(fifth.fail_reason().find("3 guests at most") != std::string::npos && host.connected_count() == 3);
+
+    // [to][from]: what each player got of each other one. A pose packet is as large as a relayed one may be; the origin must be right.
+    unsigned poses[kMaxPlayers][kMaxPlayers] = {}, wrong = 0, sent = 0;
+    std::array<Party, 4> seen[kMaxPlayers], own;
+    for (int p = 0; p < kMaxPlayers; ++p) own[p].cinematic = true, own[p].scene[0] = 5, own[p].vote = 100 + p;
+    VoteRound round;
+    std::uint32_t seq = 0;
+    std::uint64_t next = 0;
+    bool authorized[kMaxPlayers] = {};
+    const auto take = [&](std::uint64_t now) {
+        for (int to = 0; to < kMaxPlayers; ++to)
+            for (auto& e : player[to]->TakeEvents()) {
+                if (e.kind != LinkEvent::Kind::data) continue;
+                if (to == 0 && Relayed(e.data[0]))
+                    for (int g = 1; g <= kMaxGuests; ++g) {
+                        auto copy = e.data;
+                        StampOrigin(&copy, e.origin);
+                        if (g != e.origin) wrong += !host.SendRelay(g, e.origin, copy);
+                    }
+                Pose pose;
+                std::span<const std::uint8_t> rest;
+                if (e.data[0] == kMsgParty) wrong += !DecodeParty(e.data, e.origin, seen[to][e.origin]);
+                else if (!DecodePose(e.data, &pose, &rest) || e.data.size() != kMaxRelayed || pose.pos[0] != e.origin) ++wrong;
+                else if (to != 0 && pose.player != e.origin) ++wrong;
+                else ++poses[to][e.origin];
+            }
+        if (now < next || sent >= 60) return;
+        next = now + 33, ++sent;
+        for (int p = 0; p < kMaxPlayers; ++p) {
+            Pose pose;
+            pose.flags = Pose::kHasEntity, pose.seq = ++seq, pose.pos[0] = p, pose.player = static_cast<std::uint8_t>(p ? 3 : 0);
+            std::vector<std::uint8_t> m(kMaxRelayed);
+            EncodePose(pose, m.data(), kMsgPoseAnim);
+            wrong += !player[p]->Send(m);
+            seen[p][p] = own[p];
+            if (p == 0) own[0].commit = round.Update(seen[0], 15, 15, now);
+            own[p].seq = seq;
+            wrong += !player[p]->Send(EncodeParty(own[p]));
+            authorized[p] |= Authorized(own[p], p ? seen[p][0].commit : own[0].commit, p);
+        }
+    };
+    const auto count = [&] {
+        unsigned least = ~0u;
+        for (int to = 0; to < kMaxPlayers; ++to)
+            for (int from = 0; from < kMaxPlayers; ++from)
+                if (to != from) least = std::min(least, poses[to][from]);
+        return least;
+    };
+    CHECK(PumpAll(all, [&] { return take(GetTickCount64()), sent >= 60 && count() == 60; }, 6000));
+    CHECK(count() == 60 && wrong == 0);  // every packet of everyone, at every other player
+    CHECK(authorized[0] && authorized[1] && authorized[2] && authorized[3]);
+
+    player[2]->Stop();  // the middle one leaves
+    CHECK(PumpAll(all, [&] { return host.connected_count() == 2; }));
+    CHECK(host.peer_connected(1) && !host.peer_connected(2) && host.peer_connected(3));
+    CHECK(player[1]->state() == State::connected && player[3]->state() == State::connected);
+    CHECK(player[2]->Start(gc, &err));
+    CHECK(PumpAll(all, [&] { return host.connected_count() == 3; }) && player[2]->my_slot() == 2);
+}
+
 // Version mismatch: the host answers a HELLO of another protocol version with VERSION and says so; a guest that gets
 // VERSION says so too (both used to drop such packets without a word).
 void TestLinkVersion() {
@@ -2596,6 +3004,18 @@ void TestWeather() {
     CHECK(!net::DecodeWeather(bad, &c));
 }
 
+void BranchChecksvehiclecombat() {
+    using namespace ds2coop::ridefire;
+    int ride=0, other=0;
+    CHECK(Classify(true,&ride,&ride,nullptr,true,19)==Source::ignore);
+    CHECK(Classify(false,nullptr,nullptr,nullptr,true,2)==Source::ignore);
+    CHECK(Classify(false,&ride,&other,nullptr,true,2)==Source::rider);
+    CHECK(Classify(false,&ride,&other,&ride,false,2)==Source::vehicle);
+    CHECK(Classify(false,&ride,&other,reinterpret_cast<char*>(&ride)+0x20,false,0x76)==Source::vehicle);  // as a bullet's record has it
+    CHECK(Classify(false,&ride,&other,nullptr,false,2)==Source::unknown);
+    CHECK(Classify(false,nullptr,nullptr,nullptr,true,19)==Source::sticky);
+}
+
 void TestShots() {
     std::vector<net::Shot> v(3);
     for (int k = 0; k < 3; ++k) {
@@ -2657,10 +3077,19 @@ void TestPath() {
 void TestTruckSeats() {
     {  // A copy's engine: still at a stop, the wheels' own speed when it moves, backwards with the throttle back.
         using ds2coop::vehicleprobe::EngineOf;
-        const auto still = EngineOf(0, 0.6f, 3), on = EngineOf(20, 0.6f, 3), back = EngineOf(-5, 0.6f, 3);
+        // The driver lent to a truck you hear from outside, asked as the game asks its own.
+        ds2coop::vehicleprobe::LentDriving lent;
+        const auto at = [&](std::size_t off) { float f; return std::memcpy(&f, reinterpret_cast<const char*>(&lent) + off, 4), f; };
+        const auto backwards = [&] { return reinterpret_cast<bool (*)(void*)>(lent.table[3])(&lent); };
+        lent.throttle = 0.7f;
+        CHECK(*reinterpret_cast<void* const* const*>(&lent) == lent.table && at(0x8) == 0.7f && at(0x10) == 0 && at(0x14) == 1 && at(0x38) == 0);
+        CHECK(!backwards() && reinterpret_cast<float (*)(void*)>(lent.table[4])(&lent) == 0);
+        lent.throttle = -0.4f;
+        CHECK(backwards());
+        const auto still = EngineOf(0, 0.6f), slow = EngineOf(4, 0.6f), on = EngineOf(20, 0.6f), back = EngineOf(-5, 0.6f);
         CHECK(still.speed == 0 && still.throttle == 0 && still.rpm == 0);
-        CHECK(std::abs(on.speed - 12) < 1e-3 && on.throttle > 0.7f && on.throttle <= 1 && std::abs(on.rpm - 573) < 1);
-        CHECK(back.speed < 0 && back.throttle < 0 && back.rpm > 0);
+        CHECK(std::abs(on.speed - 12) < 1e-3 && on.throttle > 0.7f && on.throttle <= 1 && on.rpm == 5400 && slow.rpm > 2000 && slow.rpm < 3000);
+        CHECK(back.speed < 0 && back.throttle < 0 && back.rpm > 3000 && back.rpm < 5000);
     }
     {  // The passenger's seat: a metre to the truck's right, in a helper that is turned and twice as large.
         const float truck[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1}, helper[9] = {0, 0, 2, 0, 2, 0, -2, 0, 0};
@@ -2728,10 +3157,19 @@ void TestTruckSeats() {
 }
 
 // A driven truck's wheels and lights in 24 bytes, and between two updates.
+void BranchChecksvehiclevariants() {
+    using namespace ds2coop::variants;
+    CHECK(Resolve("95EC3FF363C54F2FAED85134F0E324D4",false)==Source::resident);
+    CHECK(Resolve("754F6FBA03094C1F940BCCF5B2B3C2FD",false)==Source::file);
+    CHECK(Resolve(std::string(32,'A'),false)==Source::unavailable);
+    CHECK(Resolve(std::string(32,'A'),true)==Source::held);
+    CHECK(Resolve(std::string(32,'0'),true)==Source::unavailable);
+}
+
 void TestTruck() {
     net::Truck t;
     t.steer = -0.4f, t.input = 0.66f, t.has_steer = t.has_input = t.detailed = t.lamps = t.headlights = true;
-    t.battery = 2, t.speed = 40;
+    t.battery = 2, t.speed = 40, t.raise = 0.2f, t.stance = 2, t.boost = true;
     for (int k = 0; k < 4; ++k) t.angle[k] = -3.0f + 2 * k, t.travel[k] = 0.1f * k - 0.08f;
     net::VehicleBytes b{};
     const double ms = 1234.5;
@@ -2740,18 +3178,42 @@ void TestTruck() {
     double got_ms = 0;
     std::memcpy(&got_ms, b.data(), 8);
     CHECK(got_ms == ms);
-    CHECK(b[12] == 1 && b[17] != 1);  // the build before takes the steer and leaves the rest
+    CHECK((b[12] & 1) && b[17] != 1);
     const net::Truck u = net::DecodeTruck(b);
     CHECK(u.detailed && u.lamps && u.headlights && u.battery == 2 && u.speed == 40 && u.steer == t.steer);
-    CHECK(std::fabs(u.input - t.input) < 0.005f);
+    CHECK(u.boost && std::fabs(u.input - t.input) < 0.009f && std::fabs(u.raise - 0.2f) < 0.001f && u.stance == 2);
     for (int k = 0; k < 4; ++k)
         CHECK(std::fabs(std::remainder(u.angle[k] - t.angle[k], 6.2831853f)) < 0.03f && std::fabs(u.travel[k] - t.travel[k]) < 0.005f);
+    for (const float turned : {-1.f, 0.f, 1.f})
+        for (const bool boost : {false, true}) {
+            net::Truck w = t;
+            w.input = turned, w.boost = boost;
+            net::EncodeTruck(b, w);
+            const net::Truck r = net::DecodeTruck(b);
+            CHECK(r.detailed && r.input == turned && r.boost == boost);
+        }
     b[17] = 1;  // a build before: steer and input only
     const float input = 0.5f;
     std::memcpy(b.data() + 13, &input, 4);
     const net::Truck old = net::DecodeTruck(b);
     CHECK(old.has_steer && old.has_input && !old.detailed && old.input == 0.5f);
     CHECK(!net::DecodeTruck({}).has_steer);
+    {  // The kind of vehicle, beside what is told of a truck
+        net::VehicleBytes b{};
+        CHECK(net::DecodeKind(b) == net::VehicleKind::unknown);  // an older build's bike
+        net::EncodeKind(b, net::VehicleKind::bike);
+        CHECK(net::DecodeKind(b) == net::VehicleKind::bike && !net::DecodeTruck(b).has_steer && !net::DecodeTruck(b).has_input);
+        net::EncodeTruck(b, {}), net::EncodeKind(b, net::VehicleKind::truck);  // its wheels are not known yet
+        CHECK(net::DecodeKind(b) == net::VehicleKind::truck && !net::DecodeTruck(b).detailed);
+        net::Truck t;
+        t.steer = 0.2f, t.has_steer = true, t.input = 0.5f, t.has_input = true;
+        net::EncodeTruck(b, t);
+        const auto was = b;
+        net::EncodeKind(b, net::VehicleKind::truck);
+        CHECK(b == was && net::DecodeKind(b) == net::VehicleKind::truck);
+        b = {}, b[13] = 3;
+        CHECK(net::DecodeKind(b) == net::VehicleKind::unknown);
+    }
     // Half a turn and more between two updates goes the way the speed says; a locked wheel stays.
     net::Truck x = t, y = t;
     x.speed = y.speed = 100;  // 3.3 rad in 33 ms
@@ -2762,6 +3224,322 @@ void TestTruck() {
     const auto q = vehicleprobe::WheelRotation(0, 3.1415927f);  // half a turn about -x
     CHECK(std::fabs(q.x + 1) < 1e-4f && std::fabs(q.w) < 1e-4f);
     CHECK(vehicleprobe::FreshSample(10, -1) && !vehicleprobe::FreshSample(10, 10) && vehicleprobe::FreshSample(10, 90000));
+}
+
+void TestAnimals() {
+    using namespace animals;
+    const Animal a{0x1234ABCD, 1, -1, {10, 20, 30}};
+    std::vector<net::WorldEvent> got;
+    CHECK(net::DecodeEvents(net::EncodeEvents(std::vector{ToEvent(a, Step::caught, Cargo::order)}), &got) && got.size() == 1);
+    Animal b;
+    Step step{};
+    Cargo cargo{};
+    CHECK(FromEvent(got[0], &b, &step, &cargo) && b.id == a.id && b.type == 1 && b.colour == -1 && b.pos[2] == 30);
+    CHECK(step == Step::caught && cargo == Cargo::order);
+    got[0].guid[5] = 3;
+    CHECK(!FromEvent(got[0], &b, &step, &cargo));
+    CHECK(!FromEvent(ToEvent({}, Step::seen, Cargo::ordinary), &b, &step, &cargo));  // no number
+    CHECK(CargoOf(0x0010400710000AFAull) == Cargo::ordinary && CargoOf(0) == Cargo::unknown && CargoOf(0x0010400300000AFAull) == Cargo::order);
+    CHECK(Decide(a, Cargo::ordinary, 1, 0) == Do::remove && Decide(a, Cargo::ordinary, 1, kInHands) == Do::wait);
+    CHECK(Decide(a, Cargo::ordinary, 2, 0) == Do::leave && Decide(a, Cargo::ordinary, 1, kOrder) == Do::leave);
+    CHECK(Decide(a, Cargo::order, 1, 0) == Do::leave && Decide(a, Cargo::unknown, 1, 0) == Do::leave);
+    Compare c;
+    c.Note(1, true), c.Note(2, false);
+    CHECK(!c.Same());
+    c.Note(3, true);
+    CHECK(c.Same() && !*c.Same());
+    c.Note(2, true), c.Note(3, false);  // it was only not loaded yet; one seen here stays seen
+    CHECK(*c.Same() && c.same() == 3 && c.other() == 0);
+}
+
+void TestTruckGuns() {
+    using namespace truckguns;
+    net::TruckGuns m, q;
+    m.fitted = 0x65, m.seq = 7;  // a machine gun left, a hook right
+    m.list = {{0, 5, 2, true, {30.f, -4.f, 2.f}}, {1, 6, 1, false, {}}};
+    const auto b = net::EncodeTruckGuns(m);
+    CHECK(net::kMsgTruckGuns == 53 && b.size() == net::kTruckGunsHeader + 2 * net::kTruckGunEntry && b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgTruckGuns));
+    CHECK(net::DecodeTruckGuns(b, &q) && q.seq == 7 && q.fitted == 0x65 && q.list.size() == 2 && q.list[0].aims && q.list[0].at[1] == -4.f && !q.list[1].aims);
+    CHECK(net::DecodeTruckGuns(net::EncodeTruckGuns({}), &q) && q.list.empty() && !q.fitted);
+    for (std::size_t n = 0; n < b.size(); ++n) CHECK(!net::DecodeTruckGuns(std::span(b).first(n), &q));
+    const auto bad = [&](auto change) {
+        net::TruckGuns x = m;
+        change(x);
+        return !net::DecodeTruckGuns(net::EncodeTruckGuns(x), &q);
+    };
+    CHECK(bad([](auto& x) { x.list[0].kind = 6; }));       // not the one that is fitted
+    CHECK(bad([](auto& x) { x.fitted = 0x67; }));          // no such weapon
+    CHECK(bad([](auto& x) { x.fitted = 0, x.list = {{0, 0, 1, false, {}}}; }));
+    CHECK(bad([](auto& x) { x.list[0].state = 5; }));
+    CHECK(bad([](auto& x) { x.list[1] = x.list[0]; }));    // one side twice
+    CHECK(bad([](auto& x) { x.list[0].at[0] = std::nanf(""); }));
+    CHECK(bad([](auto& x) { x.list[0].at[0] = 1e6f; }));
+    CHECK(bad([](auto& x) { x.list[1].at[2] = 1; }));      // a place, but it aims at nothing
+    auto two = b;
+    two[net::kTruckGunsHeader + 3] = 2;
+    CHECK(!net::DecodeTruckGuns(two, &q));
+
+    // What the weapon here is to do.
+    CHECK(Told(m, 0, 0, 5) && Told(m, kFreshMs, 1, 6) && !Told(m, kFreshMs + 1, 0, 5));
+    CHECK(!Told(m, 0, 0, 6) && !Told(m, 0, 1, 5));  // a truck of your own world with other weapons
+    net::TruckGuns four;
+    four.fitted = 4, four.list = {{0, 4, 1, false, {}}};
+    CHECK(!Told(four, 0, 0, 4));  // it fires by itself
+    m.list[0].state = 0;
+    CHECK(!Told(m, 0, 0, 5));
+    CHECK(Mounted(0x76) && Mounted(0x77) && !Mounted(0x78) && !Mounted(19) && SideOf(0x76) == 0 && SideOf(0x77) == 1);
+    CHECK(WithWeapons(0x3FFFFF00u, 0x65) == 0x3FFFFF65u && WithWeapons(0x12345678u, 0) == 0x12345600u);
+
+    // A place from the truck: turned a quarter, and there and back.
+    const double pos[3] = {1000, -2000, 50}, at[3] = {1003, -1990, 52};
+    const float rot[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1};
+    float rel[3];
+    double back[3];
+    ToTruck(pos, rot, at, rel);
+    CHECK(rel[0] == 10.f && rel[1] == -3.f && rel[2] == 2.f);
+    FromTruck(pos, rot, rel, back);
+    CHECK(back[0] == 1003 && back[1] == -1990 && back[2] == 52);
+}
+
+void TestHooks() {
+    net::Hooks m, q;
+    m.seq = 5;
+    m.list = {{0, 57, {1000.5, -2000.25, 50}, {0, 1, 0, -1, 0, 0, 0, 0, 1}}, {2, 120, {-3, 4, 5}}};
+    const auto b = net::EncodeHooks(m);
+    CHECK(net::kMsgHooks == 56 && b.size() == net::kHooksHeader + 2 * net::kHookEntry && b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgHooks));
+    CHECK(net::DecodeHooks(b, &q) && q.seq == 5 && q.list.size() == 2 && q.list[0].gun == 57 && q.list[0].pos[1] == -2000.25 && q.list[0].rot[3] == -1 &&
+          q.list[1].from == 2 && q.list[1].pos[2] == 5);
+    CHECK(net::DecodeHooks(net::EncodeHooks({}), &q) && q.list.empty());
+    for (std::size_t n = 0; n < b.size(); ++n) CHECK(!net::DecodeHooks(std::span(b).first(n), &q));
+    const auto bad = [&](auto change) {
+        net::Hooks x = m;
+        change(x);
+        return !net::DecodeHooks(net::EncodeHooks(x), &q);
+    };
+    CHECK(bad([](auto& x) { x.list[0].from = 3; }));
+    CHECK(bad([](auto& x) { x.list[0].from = 2; }));  // one gun twice
+    CHECK(bad([](auto& x) { x.list[0].gun = 0; }));
+    CHECK(bad([](auto& x) { x.list[0].pos[0] = std::nan(""); }));
+    CHECK(bad([](auto& x) { x.list[0].pos[0] = 1e9; }));
+    CHECK(bad([](auto& x) { x.list[0].rot[0] = 9; }));
+    CHECK(bad([](auto& x) { x.list[0].rot[4] = std::nanf(""); }));
+    auto dirty = b;
+    dirty[net::kHooksHeader + 1] = 1;
+    CHECK(!net::DecodeHooks(dirty, &q));
+
+    using namespace hookline;
+    // On its way to the newest place, there when the next one is due, and never beyond it.
+    const double from[3] = {0, 0, 0}, to[3] = {10, 0, -4};
+    double at[3];
+    Between(from, to, 0, at);
+    CHECK(at[0] == 0);
+    Between(from, to, kEveryMs / 2, at);
+    CHECK(at[0] == 5 && at[2] == -2);
+    Between(from, to, 10 * kEveryMs, at);
+    CHECK(at[0] == 10 && at[2] == -4);
+
+    // The line: from the hook to the gun, no two points farther apart than the game has them, what is not needed at the gun.
+    float line[kPoints][3];
+    const double hook[3] = {10, 0, 0};
+    Line(hook, from, line);
+    CHECK(line[0][0] == 10 && line[1][0] == 8 && line[5][0] == 0 && line[kPoints - 1][0] == 0);
+    const double far_hook[3] = {0, 57, 0};
+    Line(far_hook, from, line);
+    CHECK(line[0][1] == 57 && line[1][1] == 54 && std::fabs(line[kPoints - 1][1]) < 1e-4f);
+    Line(from, from, line);
+    CHECK(line[0][0] == 0 && line[kPoints - 1][2] == 0);
+
+    CHECK(AsLong(10, 10.5) && AsLong(20, 24) && !AsLong(0, 0.5) && !AsLong(4, 12) && !AsLong(12, 4));
+}
+
+void TestCreatures() {
+    net::Creatures m;
+    m.seq = 9;
+    for (int i = 0; i < 9; ++i) {
+        net::Creature c;
+        c.id = static_cast<std::uint16_t>(i + 1), c.kind = 2, c.state = 7, c.size = 0.75f, c.helper[5] = 3, c.pos[1] = 0.25f, c.at[2] = 1.5f;
+        m.list.push_back(c);
+    }
+    auto b = net::EncodeCreatures(m);
+    net::Creatures q;
+    CHECK(b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgCreatures) && net::DecodeCreatures(b, &q) && q.seq == 9);
+    CHECK(q.list.size() == net::kCreaturesMax && q.list[7].id == 8 && q.list[1].kind == 2 && q.list[1].state == 7 && q.list[1].size == 0.75f);
+    CHECK(q.list[1].helper[5] == 3 && q.list[1].pos[1] == 0.25f && q.list[1].rot[4] == 1 && q.list[1].at[2] == 1.5f);
+    b.pop_back();
+    CHECK(!net::DecodeCreatures(b, &q));
+    const auto refused = [&](auto change) {
+        net::Creatures x;
+        x.list = {m.list[0], m.list[1]};
+        change(x.list[1]);
+        return !net::DecodeCreatures(net::EncodeCreatures(x), &q);
+    };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!refused([](net::Creature&) {}));
+    CHECK(refused([](net::Creature& c) { c.id = 1; }) && refused([](net::Creature& c) { c.id = 0; }));
+    CHECK(refused([](net::Creature& c) { c.kind = 3; }) && refused([](net::Creature& c) { c.kind = 0; }));
+    CHECK(refused([](net::Creature& c) { c.state = 2; }) && refused([](net::Creature& c) { c.state = 9; }));  // on its way, shaken off
+    CHECK(refused([&](net::Creature& c) { c.size = nan; }) && refused([](net::Creature& c) { c.size = 50; }));
+    CHECK(refused([&](net::Creature& c) { c.pos[0] = nan; }) && refused([](net::Creature& c) { c.pos[0] = 10; }));
+    CHECK(refused([](net::Creature& c) { c.rot[8] = 0; }) && refused([&](net::Creature& c) { c.at[1] = nan; }));
+    CHECK(net::DecodeCreatures(net::EncodeCreatures({}), &q) && q.list.empty());
+
+    using namespace creatures;
+    {
+        // Whom a swarm goes for: the nearest, you when there is no one else or it is the same.
+        const double swarm[3] = {0, 0, 0}, you[3] = {10, 0, 0};
+        const Target others[] = {{1, {0, 9, 0}}, {3, {0, -8, 0}}}, far_one[] = {{2, {0, 10, 0}}};
+        CHECK(Nearest(swarm, you, others, 2) == 3 && Nearest(swarm, you, others, 1) == 1 && Nearest(swarm, you, others, 0) == 0);
+        CHECK(Nearest(swarm, you, far_one, 1) == 0);
+        // It ran at the body, at you, or nowhere; one that is there already says nothing.
+        const double body[3] = {0, 20, 0}, me[3] = {0, -20, 0}, step[3] = {0, 3.5, 0}, back[3] = {0, -3.5, 0}, there[3] = {0, 18, 0};
+        Chase to_body, to_you, stays, circles;
+        to_body.Step(swarm, step, body, me, 4, 1);
+        to_you.Step(swarm, back, body, me, 4, 1);
+        CHECK(to_body.Verdict() == true && !to_you.Verdict());
+        to_you.Step(back, back, body, me, 4, 9);
+        CHECK(to_you.Verdict() == false);
+        stays.Step(swarm, swarm, body, me, 4, 10);
+        CHECK(stays.Verdict() == false);
+        circles.Step(there, there, body, me, 4, 60);
+        CHECK(!circles.Verdict());
+    }
+    const Swarm a{0x1122334455667788ull, 0xABCD, 30, 100, true, {10, 20, 30}};
+    std::vector<net::WorldEvent> got;
+    CHECK(net::DecodeEvents(net::EncodeEvents(std::vector{ToEvent(a)}), &got) && got.size() == 1);
+    Swarm s;
+    CHECK(FromEvent(got[0], &s) && s.id == a.id && s.kind == a.kind && s.number == 30 && s.area == 100 && s.single && s.pos[2] == 30);
+    CHECK(!FromEvent(ToEvent({}), &s));  // no number
+    got[0].flag = 2;
+    CHECK(!FromEvent(got[0], &s));
+    Swarm here = a;
+    here.pos[0] += 500;  // it ran after its own world's player
+    CHECK(Match(a, here) == Found::by_number);
+    here.id = 5;
+    CHECK(Match(a, here) == Found::no);
+    here.pos[0] = 30;
+    CHECK(Match(a, here) == Found::by_place);
+    here.kind = 1;
+    CHECK(Match(a, here) == Found::no);
+    Compare c;
+    c.Note(1, Found::no), c.Note(1, Found::no);
+    CHECK(!c.Same());  // may still be loading
+    c.Note(2, Found::by_number);
+    CHECK(*c.Same());
+    c.Note(1, Found::no);
+    CHECK(!*c.Same() && c.missing() == 1);
+    c.Note(1, Found::by_place), c.Note(1, Found::no);  // seen here once: the same
+    CHECK(*c.Same() && c.count(Found::by_place) == 1 && c.count(Found::by_number) == 1);
+}
+
+void TestSlides() {
+    using namespace ds2coop::slides;
+    Event a{};
+    a.kind=ds2coop::net::EventKind::world;
+    a.flag=flag;
+    a.guid[0]=5;
+    a.state[3]=1;
+    a.rot[0]=4;
+    CHECK(!Valid(a,0));
+    a.state[2]=3;
+    CHECK(Valid(a,0) && !Valid(a,1));
+    a.state[1]=1;
+    auto b=a;
+    b.rot[0]=10;
+    float v[4]{};
+    CHECK(Correction(a,b,v) && v[0]==6);
+    b.pos[1]=7;
+    CHECK(!Correction(a,b,v));
+    b.pos[1]=0;
+    b.guid[0]=1;
+    CHECK(!Correction(a,b,v));
+    b=a;
+    b.rot[0]=-4;
+    CHECK(!Correction(a,b,v));
+    b.rot[0]=NAN;
+    CHECK(!Valid(b,0));
+    b=a;
+    b.state[12]=2;
+    CHECK(!Valid(b,0));
+    b.state[12]=1;
+    CHECK(Valid(b,0) && !CanRelease(a,b));
+    a.rot[0]=0;
+    CHECK(CanRelease(a,b) && !Correction(a,b,v));
+    b.pos[0]=3;
+    CHECK(!CanRelease(a,b));
+    b.rot[0]=12;
+    CHECK(!Valid(b,0));
+}
+
+void TestNativeHazards() {
+    using namespace ds2coop::nativehaz;
+    Sample host{{1},water,2,2,5,30,30,0,23}, out;
+    auto e=Encode(host);
+    CHECK(Decode(0,2,e,out) && out.Same(host) && out.seq==23 && out.On());
+    CHECK(!Decode(1,2,e,out) && !Decode(0,1,e,out));
+    CHECK(Newer(1,0xffffffffu) && !Newer(23,23) && !Newer(22,23));
+    e.state[3]=1;
+    CHECK(!Decode(0,2,e,out));
+    auto guest=host;
+    guest.first=4;
+    guest.phase=1;
+    Align(guest,host);
+    CHECK(guest.first==30 && guest.phase==1);
+    guest.target=6;
+    guest.first=1;
+    Align(guest,host);
+    CHECK(guest.first==1);
+    guest.first=31;
+    CHECK(!Decode(0,2,Encode(guest),out));
+    host={{2},fire,1,3,0,0,12,14,25};
+    guest=host;
+    guest.first=1;
+    guest.second=13.9f;
+    Align(guest,host);
+    CHECK(guest.first==12 && guest.second==13.9f);
+    CHECK(Decode(0,1,Encode(host),out) && out.Same(host));
+    host.target=1;
+    host.phase=5;
+    CHECK(Decode(0,1,Encode(host),out) && out.On() && out.phase==5);
+    guest=host;
+    guest.second=2;
+    Align(guest,host);
+    CHECK(guest.second==host.second);
+    host.phase=6;
+    CHECK(!Decode(0,1,Encode(host),out));
+    host.phase=1;
+    CHECK(!Decode(0,1,Encode(host),out));
+    host.target=0;
+    host.second=NAN;
+    CHECK(!Decode(0,1,Encode(host),out));
+    host.second=4;
+    host.id={};
+    CHECK(!Decode(0,1,Encode(host),out));
+}
+
+void TestHazardSignals() {
+    using namespace ds2coop::hazards;
+    Point pos{100,200,300},out{};
+    for (const auto& r:rules) {
+        if (!r.kind) continue;
+        CHECK(r.group()<16 && Event(Signature(r.sound))==&r);
+        auto e=Pack(r.kind,1,pos);
+        CHECK(Decode(e,1,out)==&r && out==pos);
+        CHECK(!Decode(e,2,out));
+        e.state[4]=1;
+        CHECK(!Decode(e,1,out));
+        e.state[4]=0;
+        e.pos[2]=std::numeric_limits<double>::infinity();
+        CHECK(!Decode(e,1,out));
+        Gate gate;
+        CHECK(gate.Allow(r,pos,1) && !gate.Allow(r,pos,2));
+        CHECK(gate.Allow(r,pos,r.hold+1));
+    }
+    FloodWatch flood;
+    CHECK(!flood.Real(5,1000) && !flood.Real(6,1000) && flood.Real(1,1000));  // a river, no warning before
+    CHECK(flood.Real(4,2000) && flood.Real(5,3000) && flood.Real(6,602000));
+    CHECK(!flood.Real(5,602001));
+    CHECK(!Decode(Pack(255,0,pos),0,out));
+    CHECK(!Decode(Pack(0,0,pos),0,out));
 }
 
 void TestEvents() {
@@ -2775,7 +3553,7 @@ void TestEvents() {
     CHECK(net::DecodeEvents(buf, &out) && out.size() == 2 && out[0].id == 7 && out[0].flag == 1 && out[0].guid[15] == 0xCD);
     CHECK(out[1].kind == net::EventKind::vehicle && out[1].pos[0] == 171.25 && out[1].rot[8] == 1.f);
     auto bad = buf;
-    bad[4 + 2] = 10;  // unknown kind
+    bad[4 + 2] = 12;  // unknown kind
     CHECK(!net::DecodeEvents(bad, &out));
     bad = buf;
     bad[1] = 1;
@@ -2796,7 +3574,15 @@ void TestEvents() {
     CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::gun_case && out[1].flag == 2 && out[1].guid[0] == 3);
     ev[1].kind = net::EventKind::power, ev[1].flag = 5;
     CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::power && out[1].flag == 5);
-    bad = net::EncodeEvents(ev), bad[4 + 2] = 10;
+    ev[1].kind = net::EventKind::travel, ev[1].flag = 1;
+    CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::travel && out[1].flag == 1);
+    ev[1].kind = net::EventKind::animal;
+    CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::animal);
+    ev[1].kind = net::EventKind::place;
+    CHECK(net::DecodeEvents(net::EncodeEvents(ev), &out) && out[1].kind == net::EventKind::place);
+    bad = net::EncodeEvents(ev), bad[4 + 2] = 14;
+    CHECK(!net::DecodeEvents(bad, &out));
+    bad = net::EncodeEvents(ev), bad[4 + 2] = 12;
     CHECK(!net::DecodeEvents(bad, &out));
     std::vector<net::WorldEvent> many(20);
     CHECK(net::EncodeEvents(many).size() == 4 + net::kEventsMax * net::kEventSize);
@@ -2881,8 +3667,23 @@ void TestWorldTable() {
     CHECK(in.Add(msgs[0], &whole) && !whole && in.Add(later[1], &whole) && !whole && in.Add(msgs[2], &whole) && !whole);
     const auto none = net::EncodeTable(net::Table::facilities, 5, 1, {});
     CHECK(none.size() == 1 && in.Add(none[0], &whole) && whole && whole->rows.empty() && whole->kind == net::Table::facilities);
+    // A lost parcel is per-save. Only complete, unambiguous host metadata is usable.
+    const std::uint64_t lost = (7ull << 32) | 0x10000001u;
+    std::vector<net::TableRow> parcels;
+    for (unsigned i = 0; i <= net::kTableRows; ++i) parcels.push_back({lost + i, 103, 0});
+    auto pages = net::EncodeTable(net::Table::lost, 9, 2, parcels);
+    CHECK(pages.size() == 2 && in.Add(pages[1], &whole) && !whole);
+    CHECK(in.Add(pages[0], &whole) && whole && whole->world == 9 && whole->rows == parcels);
+    parcels.back() = parcels.front();
+    pages = net::EncodeTable(net::Table::lost, 9, 3, parcels);
+    CHECK(in.Add(pages[0], &whole) && !whole && !in.Add(pages[1], &whole) && !whole);
+    for (const net::TableRow row : std::vector<net::TableRow>{{lost, 0, 0}, {lost, -1, 0}, {lost, 103, 1},
+             {lost | (1ull << 52), 103, 0}, {lost - 0x10000000, 103, 0}, {1, 103, 0}}) {
+        CHECK(!in.Add(net::EncodeTable(net::Table::lost, 9, 4, {&row, 1})[0], &whole) && !whole);
+    }
+
     auto bad = msgs[0];
-    bad[1] = 5;
+    bad[1] = 6;
     CHECK(!in.Add(bad, &whole));
     bad = msgs[0], bad.pop_back();
     CHECK(!in.Add(bad, &whole));
@@ -3158,6 +3959,35 @@ void TestVisit() {
         }
         CHECK(g.v.state == State::off && !g.v.held && g.step(100000) == Action::none);
     }
+    {   // Even the final no-start releases the save hold. An offline copy is never loaded.
+        Game g;
+        for (int i = 0; i < kTries; ++i) {
+            CHECK(g.step() == Action::ask);
+            g.s.block = true, g.s.copy = 7, g.step(), g.s.block = false, g.s.unpacked = 1, g.step(), g.s.unpacked = 0;
+            g.s.linked = false;
+            CHECK(g.step() == Action::none && !g.v.held);
+            g.s.linked = true;
+            CHECK(g.step() == Action::load && g.v.held);
+            CHECK(g.step(kBeginMs) == Action::release && !g.v.held);
+        }
+        CHECK(g.v.left && g.step() == Action::none);
+        g.s.want = false, g.step(), g.s.want = true;
+        CHECK(g.step() == Action::ask);
+    }
+    {   // The host changed saves during the load. Never announce arrival in the old world.
+        Game g;
+        g.v.state = State::loading, g.v.held = true, g.s.copy = 7, g.s.began = true;
+        g.s.host = 8;
+        CHECK(g.step(kQuietMs) == Action::ask && g.v.held && g.v.loaded == 7);
+        Game retry = g;
+        retry.s.began = false, retry.s.block = true, retry.s.copy = 8, retry.step();
+        retry.s.block = false, retry.s.unpacked = 1, retry.step();
+        CHECK(retry.step() == Action::load);
+        CHECK(retry.step(kBeginMs) == Action::none && retry.v.held && retry.v.state == State::leaving);
+        g.v.state = State::loading, g.s.want = false;
+        CHECK(g.step(kQuietMs) == Action::none && g.v.state == State::leaving && g.v.held);
+    }
+
     {   // the load never begins, or goes on without the host's world
         Game g;
         const auto until_load = [&] {
@@ -3310,6 +4140,58 @@ void TestWorldList() {
     }
 }
 
+// A copy's rope that its owner holds again: which joint is at the hand, and how far two ropes lie apart.
+void TestHeldRope() {
+    const float spacing = 0.094f;
+    std::vector<net::RopeJoint> rope(320);  // lies straight along x from the anchor at 0
+    for (int i = 0; i < 320; ++i) rope[i].pos[0] = i * spacing;
+    rope[0].fixed = true;
+    const float hand[3] = {10.f, 0.f, 1.f};
+    int at = net::NearestJoint(rope, hand);
+    CHECK(std::abs(at - 106) <= 1);
+    const auto follow = [&](std::vector<net::RopeJoint> r, int from, const float* to) {
+        for (int i = 0; i < 200; ++i) {
+            const int next = net::HeldJoint(r, from, to, spacing);
+            CHECK(std::abs(next - from) <= 4 && next >= 1 && next <= 319);
+            from = next;
+        }
+        return from;
+    };
+    at = follow(rope, at, hand);
+    CHECK(at * spacing >= net::Apart(rope[0].pos, hand) && at * spacing < net::Apart(rope[0].pos, hand) * 1.05f);
+    const float near_it[3] = {1.f, 0.f, 0.f}, on_it[3] = {}, far_off[3] = {500.f, 0.f, 0.f};
+    CHECK(follow(rope, at, near_it) < 14 && follow(rope, at, on_it) == 1 && follow(rope, at, far_off) == 319);  // back up; at the anchor; out of reach
+    // Over an edge at joint 100 (9.4 m out), then 5 m down: the length goes round the edge. The joint in the hand does not count as an edge.
+    rope[100].fixed = true;
+    const float down[3] = {9.4f, 0.f, -5.f};
+    at = follow(rope, 100, down);
+    CHECK(at >= 100 + 53 && at <= 100 + 57);
+    rope[at].fixed = true;
+    CHECK(net::HeldJoint(rope, at, down, spacing) == at);
+    CHECK(follow(rope, at, near_it) < 14);  // above the edge again
+
+    // Lifted by one joint alone, the rest still on the ground: the gap is the lift, also after the joint went on along the rope.
+    std::vector<net::RopeJoint> lies(320);
+    for (int i = 0; i < 320; ++i) lies[i].pos[0] = i * spacing;
+    CHECK(net::WidestGap(lies, 319) < 0.1f);
+    for (int i = 50; i < 60; ++i) lies[i].pos[2] = 1.f;
+    CHECK(net::WidestGap(lies, 59) > 1.f && net::WidestGap(lies, 49) < 0.1f);
+
+    net::Structure a;
+    a.kind = net::kRope;
+    a.points = {{{2.f, 0, 0}, 20}, {{4.f, 0, 0}, 40}};
+    a.rest = net::RopeRest{{{4.f, 3.f, 0}, 0}, {}};
+    net::Structure b = a;
+    b.points = {{{1.f, 0, 0}, 10}, {{2.f, 0, 0}, 20}, {{3.f, 0, 0}, 30}, {{4.f, 0, 0}, 40}};  // other points, the same line
+    CHECK(net::RopeMoved(a.points, b.points, 0.5f) && net::RopeApart(a, b) < 0.001f && net::RopeApart(b, a) < 0.001f);
+    b.rest->end.pos[1] = 1.f;  // its end lies elsewhere along the same line
+    CHECK(std::fabs(net::RopeApart(a, b) - 2.f) < 0.001f);
+    b = a, b.points[0].pos[2] = 1.5f;
+    CHECK(net::RopeApart(a, b) > 1.4f);
+    b.points.clear(), b.rest.reset();
+    CHECK(net::RopeApart(a, b) < 0 && net::RopeApart(b, a) < 0);
+}
+
 void TestStructures() {
     const auto ladder_type = ".?AVDSLadderImaginaryMeshComponent@@";
     CHECK(game::DeferLadderPreview(true, nullptr, ladder_type));
@@ -3404,6 +4286,15 @@ void TestStructures() {
         // One whose end is not known (an older build's) is made again once it is; not the other way round.
         net::Structure without = r;
         without.rest.reset();
+        // Its owner holds the rope again: on the wire, not in the file, and no reason to make it again.
+        net::Structure held = r;
+        held.held = true;
+        for (const net::WorldEvent& one : net::ToEvents(held)) in = inbox.Add(one, &removed, &wrong);
+        CHECK(in && !wrong && in->held && same(*in) && !net::NeedsRemake(r, *in));
+        for (const net::WorldEvent& one : net::ToEvents(r)) in = inbox.Add(one, &removed, &wrong);
+        CHECK(in && !in->held);
+        CHECK(net::StructureLine(held, "x") == net::StructureLine(r, "x") && net::ParseStructureLine(net::StructureLine(held, "x"), &back, &owner) && !back.held);
+        CHECK(net::ParseStructureLine(net::StructureLine(r, "Two Words"), &back, &owner));
         CHECK(net::NeedsRemake(without, r) && !net::NeedsRemake(r, without) && !net::NeedsRemake(r, r));
         back.rest->end.pos[1] -= 1.f;
         CHECK(net::NeedsRemake(r, back));
@@ -3439,6 +4330,251 @@ void TestStructures() {
         net::Structure fell = lies;
         fell.rot[0] += 0.8f;
         CHECK(net::Outdated(ladder, fell) && !net::Outdated(fell, fell) && !net::Outdated(fell, ladder));
+    }
+}
+
+void TestTruckOwner() {
+    using net::WheelState;
+    constexpr auto nobody = net::kWheelNobody;
+    using Four = std::array<std::uint8_t, 4>;
+    // The number is the same after a load, which may give it another place in the game's table.
+    CHECK(net::WheelId(0x0E00020000001234ull) == net::WheelId(0x0E00040000001234ull) && net::WheelId(0x0E00020000001234ull) != net::WheelId(0x0D00020000001234ull));
+    CHECK(net::WheelId(~0ull) == 0 && net::WheelId(0) == 0);
+    constexpr std::uint64_t a = 0x0E00000000001234ull, b = 0x0E00000000001235ull;
+    {  // both in the same moment: whoever the host hears first
+        truckowner::Wheels w;
+        w.Say(1, WheelState::drives, a, 1000), w.Say(0, WheelState::drives, a, 1000);
+        CHECK((w.Drivers(1000) == Four{1, 1, nobody, nobody}));
+        w.Say(0, WheelState::gave_way, a, 1100), w.Say(1, WheelState::drives, a, 1100);
+        CHECK((w.Drivers(1100) == Four{1, 1, nobody, nobody}));
+        w.Say(1, WheelState::none, 0, 1200);  // the driver gets out: nobody drives until the passenger says so
+        CHECK((w.Drivers(1200) == Four{nobody, nobody, nobody, nobody}));
+        w.Say(0, WheelState::drives, a, 1300);
+        CHECK((w.Drivers(1300) == Four{0, nobody, nobody, nobody}));
+        w.Say(1, WheelState::drives, a, 1400);  // and back in: too late now
+        CHECK((w.Drivers(1400) == Four{0, 0, nobody, nobody}));
+    }
+    {  // three, and two trucks
+        truckowner::Wheels w;
+        w.Say(2, WheelState::drives, b, 1), w.Say(3, WheelState::drives, a, 1), w.Say(1, WheelState::drives, a, 1), w.Say(0, WheelState::drives, a, 1);
+        CHECK((w.Drivers(1) == Four{3, 3, 2, 3}));
+        w.Leave(3);  // the driver left the session: the next one who said so
+        CHECK((w.Drivers(1) == Four{1, 1, 2, nobody}));
+        w.Say(0, WheelState::drives, a, 4000), w.Say(2, WheelState::drives, b, 4000);
+        CHECK((w.Drivers(4000) == Four{0, nobody, 2, nobody}));  // 1 fell silent (a load, a lost link)
+        w.Say(2, WheelState::drives, a, 4000);  // out of the one and into the other
+        CHECK((w.Drivers(4000) == Four{0, nobody, 0, nobody}));
+        w.Say(2, WheelState::drives, 0, 4000);  // one the host does not have: nothing is decided
+        CHECK((w.Drivers(4000) == Four{0, nobody, nobody, nobody}));
+        w.Say(9, WheelState::drives, a, 4000);
+    }
+    net::WheelSay s;
+    s.state = WheelState::drives, s.world = 7, s.seq = 3, s.id = a, s.kind[4] = 9, s.stood[0] = 100, s.stood[2] = -5;
+    net::WheelSay back;
+    auto m = net::EncodeWheelSay(s);
+    CHECK(m.size() == net::kWheelSaySize && net::DecodeWheelSay(m, &back) && back.id == a && back.world == 7 && back.seq == 3 && back.kind == s.kind &&
+          back.stood[0] == 100 && back.stood[2] == -5 && back.state == WheelState::drives);
+    CHECK(!net::Relayed(net::kMsgWheel));
+    net::WheelWord word, word_back;
+    CHECK(!net::DecodeWheelWord(m, &word_back));
+    m[2] = 0;  // in none, but it names a truck
+    CHECK(!net::DecodeWheelSay(m, &back));
+    m[2] = 3;
+    CHECK(!net::DecodeWheelSay(m, &back));
+    net::WheelSay out;
+    out.world = 7;
+    CHECK(net::DecodeWheelSay(net::EncodeWheelSay(out), &back) && back.state == WheelState::none);
+    s.stood[1] = std::nan("");
+    CHECK(!net::DecodeWheelSay(net::EncodeWheelSay(s), &back));
+    word.world = 7, word.seq = 5, word.driver = {1, 1, nobody, nobody};
+    m = net::EncodeWheelWord(word);
+    CHECK(m.size() == net::kWheelWordSize && net::DecodeWheelWord(m, &word_back) && word_back.driver == word.driver && word_back.seq == 5);
+    m[13] = 4;
+    CHECK(!net::DecodeWheelWord(m, &word_back));
+    // One that is only shown for another player has no number; one of its own world has one.
+    s.stood[1] = 0, s.of = 1;
+    CHECK(!net::DecodeWheelSay(net::EncodeWheelSay(s), &back));
+    s.id = 0;
+    CHECK(net::DecodeWheelSay(net::EncodeWheelSay(s), &back) && back.of == 1 && !back.id);
+    s.of = 5;
+    CHECK(!net::DecodeWheelSay(net::EncodeWheelSay(s), &back));
+    s.of = 0;
+    CHECK(!net::DecodeWheelSay(net::EncodeWheelSay(s), &back));
+    s.state = WheelState::none, s.of = 1;
+    CHECK(!net::DecodeWheelSay(net::EncodeWheelSay(s), &back));
+    {  // One name for each vehicle. The world was copied when the next one of kind 0x0E was number 0x1234.
+        const auto say = [](std::uint64_t id, int of, WheelState state = WheelState::drives) {
+            net::WheelSay out;
+            out.state = state, out.id = id, out.of = static_cast<std::uint8_t>(of);
+            return out;
+        };
+        constexpr std::uint64_t old = 0x0E00000000001233ull;
+        truckowner::Names n;
+        CHECK(n.Of(1, say(old, 0), 1) != old);  // no copy known: never taken for the host's
+        n.Copied(1, {5, 0x1234, 5, 5}), n.Copied(2, {5, 0x1235, 5, 5});
+        CHECK(n.Of(0, say(old, 0), 1) == old && n.Of(1, say(old, 0), 1) == old);
+        // The first one made after the copy has the same number in both games: two vehicles.
+        const auto hosts = n.Of(0, say(a, 0), 2), guests = n.Of(1, say(a, 0), 2);
+        CHECK(hosts == a && guests && guests != a);
+        CHECK(n.Of(2, say(a, 0), 2) == a);  // who joined after it was made has the host's
+        CHECK(n.Of(3, say(0x1100000000000001ull, 0), 2) != 0x1100000000000001ull);  // no vehicle's kind
+        // The guest's one as the others are shown it, and the host's as the guest is.
+        CHECK(n.Of(2, say(0, 2), 2000) == guests && n.Of(0, say(0, 2), 2000) == guests);
+        n.Of(0, say(a, 0), 3000);
+        CHECK(n.Of(1, say(0, 1), 5000) == a);
+        // The host takes another one while guest 1 sits in that one.
+        n.Of(0, say(0, 0, WheelState::none), 6000), n.Of(0, say(old, 0), 7000);
+        CHECK(n.Of(1, say(0, 1), 7100) == a && n.Of(2, say(0, 2), 7100) == guests);
+        n.Of(1, say(0, 0, WheelState::none), 7200);
+        CHECK(n.Of(1, say(0, 1), 7300) == a);  // heard at once after the change: still the one before
+        n.Of(1, say(0, 0, WheelState::none), 8100);
+        CHECK(n.Of(1, say(0, 1), 8100) == old);
+        // Not known yet: looked for a moment, not later, when that player may have another one.
+        n.Leave(2), n.Of(1, say(0, 0, WheelState::none), 8200);
+        CHECK(!n.Of(1, say(0, 3), 8300));
+        n.Of(2, say(old, 0), 8400);
+        CHECK(n.Of(1, say(0, 3), 8500) == old);
+        n.Leave(2), n.Of(1, say(0, 0, WheelState::none), 8600);
+        CHECK(!n.Of(1, say(0, 3), 8700));
+        n.Of(2, say(old, 0), 12000);
+        CHECK(!n.Of(1, say(0, 3), 12000));
+        CHECK(!n.Of(1, say(0, 2), 12001));  // of itself
+        // The host went back to an older save: it gives numbers again that guest 1 has.
+        n.Rolled({5, 0x1200, 5, 5});
+        CHECK(n.Of(1, say(old, 0), 12002) != old && n.Of(1, say(0x0E000000000011FFull, 0), 12003) == 0x0E000000000011FFull);
+        // A load of the host's: what guest 2 made is known on, what it drove of the host's is not.
+        const auto made = n.Of(2, say(b, 0), 20000);
+        n.Loaded();
+        CHECK(made != b && n.Of(0, say(0, 3), 21500) == made && n.Of(1, say(0, 3), 21500) == made);
+        n.Of(2, say(0x0E000000000011FFull, 0), 22000), n.Loaded();
+        CHECK(!n.Of(0, say(0, 3), 30000));
+        n.Of(2, say(b, 0), 40000), n.Copied(2, {5, 0x1300, 5, 5}), n.Loaded();
+        CHECK(!n.Of(0, say(0, 3), 40100));  // it has a new copy of the world
+    }
+}
+
+void TestStock() {
+    using namespace stock;
+    Reading a{}, b{};
+    CHECK(Changed(nullptr, a) == Change::initial && Changed(&a, b) == Change::unchanged);
+    b.amounts[0] = 2;
+    CHECK(Changed(&a, b) == Change::added && Changed(&b, a) == Change::spent);
+    a.amounts[1] = 1;
+    CHECK(Changed(&a, b) == Change::mixed);
+    b.produced[0] = 45;
+    CHECK(Changed(&a, b) == Change::production);
+    b.level = 3;
+    CHECK(Changed(&a, b) == Change::unlock && Box(0x402) && !Box(0));
+    // The host's record, its limit, and the copies an Undo in the host's own menu would write back.
+    std::uint64_t now[6]{8, 5};
+    const std::uint64_t limit[6]{10, 20};
+    const auto add = [&](const Amounts& give) {
+        for (int i = 0; i < 6; ++i) now[i] = std::max(now[i], std::min(limit[i], now[i] + give[i]));
+    };
+    const auto is = [](const std::uint64_t* a, std::uint64_t x, std::uint64_t y) { return a[0] == x && a[1] == y; };
+    CHECK(Settle(now, {}, {6, 3}, {}, add) && is(now, 2, 2));
+    CHECK(!Settle(now, {}, {1, 3}, {}, add) && is(now, 2, 2));  // all or nothing
+    CHECK(!Settle(now, {}, {3}, {0, 5}, add) && is(now, 2, 2));  // what was given comes out again
+    CHECK(!Settle(now, {}, {}, {100, 1}, add) && is(now, 2, 2));  // no room for all of it: the guest keeps it
+    CHECK(Settle(now, {}, {}, {8, 1}, add) && is(now, 10, 3));
+    CHECK(!Settle(now, {}, {}, {1}, add) && is(now, 10, 3));  // two guests, room for one
+    CHECK(Settle(now, {}, {4}, {4}, add) && is(now, 10, 3));  // what is taken makes room
+    CHECK(Settle(now, {}, {0, 5}, {0, 4}, add) && is(now, 10, 2));  // given and used in one menu
+    CHECK(!Settle(now, {}, {~0ull}, {}, add) && is(now, 10, 2));
+    {  // the host's own menu is open: it used 4, not confirmed
+        std::uint64_t copy[6]{10, 2};
+        now[0] = 6;
+        std::uint64_t* const undo[]{copy};
+        CHECK(!Settle(now, undo, {7}, {}, add) && is(now, 6, 2) && is(copy, 10, 2));  // those 4 may stay used
+        CHECK(Settle(now, undo, {5}, {}, add) && is(now, 1, 2) && is(copy, 5, 2));    // Undo gives back the 4, not the guest's 5
+        CHECK(Settle(now, undo, {}, {0, 3}, add) && is(now, 1, 5) && is(copy, 5, 5));
+    }
+    {  // it gave 6, not confirmed: not to be had yet
+        std::uint64_t copy[6]{1, 5};
+        now[0] = 7;
+        std::uint64_t* const undo[]{copy};
+        CHECK(!Settle(now, undo, {2}, {}, add) && is(now, 7, 5) && is(copy, 1, 5));
+        CHECK(Settle(now, undo, {1}, {}, add) && is(now, 6, 5) && is(copy, 0, 5));
+    }
+    {  // a box in a structure: cut at its most, never less than before, nothing of a locked material
+        const Amounts most{100, 100, 100, 100};
+        CHECK((Added({90, 120, 5, 5}, {20, 20, 20, 20}, most, {false, false, true}) == Amounts{100, 120, 5, 25}));
+        CHECK((Added({1}, {~0ull}, most, {}) == Amounts{100}) && (Added({1}, {5}, {}, {}) == Amounts{1}));
+        Amounts have{90, 30}, copy{95, 30};
+        const auto give = [&](const Amounts& g) { have = Added(have, g, most, {}); };
+        std::uint64_t* const undo[]{copy.data()};
+        CHECK(!Settle(have.data(), undo, {0, 10}, {20}, give) && (have == Amounts{90, 30}) && (copy == Amounts{95, 30}));
+        CHECK(Settle(have.data(), undo, {0, 10}, {10}, give) && (have == Amounts{100, 20}) && (copy == Amounts{105, 20}));
+        CHECK(!Settle(have.data(), undo, {0, 21}, {}, give) && (have == Amounts{100, 20}) && (copy == Amounts{105, 20}));
+    }
+    // The guest's own menu: 20 offered with room for 10; used 5 and gave 5 back; nothing went in.
+    CHECK((Gained({90}, {100}, {}, {20}) == Amounts{10}) && (Gained({90, 8}, {90, 8}, {5}, {5, 3}) == Amounts{5}) && (Gained({9}, {4}, {5}, {}) == Amounts{}));
+    {  // the host loads their last save
+        Ledger l;
+        l.Note(1, {}, {50}), l.Saved(), l.Loaded();
+        CHECK(l.Owed().empty());  // it was in the save
+        l.Note(1, {5}, {20}), l.Note(1, {0, 3}, {}), l.Note(2, {7}, {});
+        CHECK(l.Owed().empty());
+        l.Loaded();
+        CHECK(l.Owed().size() == 2 && (With({100, 10}, l.Owed().at(1)) == Amounts{115, 7}) && (With({4}, l.Owed().at(2)) == Amounts{}));
+        l.Paid(1), l.Saved(), l.Loaded();  // saved between: 1 is in it, 2 was not standing yet
+        CHECK(l.Owed().size() == 1 && l.Owed().count(2));
+        l.Paid(2), l.Loaded();  // the same save once more: it has 1, but still not 2
+        CHECK(l.Owed().size() == 1 && l.Owed().at(2)[0] == -7);
+        l.Forget(), l.Loaded();
+        CHECK(l.Owed().empty());
+    }
+    {  // two guests, one stock; a lost answer is given again and nothing is taken twice
+        Desk<net::StockAnswer> first, second;
+        net::StockAnswer said;
+        using What = Desk<net::StockAnswer>::What;
+        CHECK(first.Look(0, &said) == What::old && first.Look(100, &said) == What::fresh);
+        said.granted = Settle(now, {}, {5}, {}, add), said.serial = 100;
+        first.Done(100, said);
+        CHECK(said.granted && now[0] == 1);
+        net::StockAnswer again;
+        CHECK(first.Look(100, &again) == What::again && again.granted && again.serial == 100 && first.Serial() == 100);
+        CHECK(first.Look(99, &again) == What::old && first.Look(101, &again) == What::fresh);
+        CHECK(second.Look(7, &said) == What::fresh && !Settle(now, {}, {5}, {}, add) && now[0] == 1);
+    }
+    {  // on the wire
+        const net::StockOrder o{0xCC63A538, 1798500000, 0xD7, {24, 14, 37}, {0, 0, 0, 0, 0, 9}};
+        net::StockOrder o2;
+        auto m = net::EncodeStockOrder(o);
+        CHECK(m.size() == 64 && m[0] == 50 && net::DecodeStockOrder(m, &o2) && o2.world == o.world && o2.serial == o.serial && o2.station == o.station &&
+              o2.take == o.take && o2.give == o.give);
+        net::StockAnswer said{true, o.world, o.serial, o.station, {24, 83}, {0, 69}}, a2;
+        net::Stocks s{o.world, 3, o.serial, {{0xD7, {1, 2, 3, 4, 5, 6}}, {0x12C, {}}}}, s2;
+        CHECK(!net::DecodeStockAnswer(m, &a2) && !net::DecodeStocks(m, &s2));
+        const auto with = [](std::vector<std::uint8_t> b, std::size_t at, std::uint32_t v) { return std::memcpy(&b[at], &v, 4), b; };
+        CHECK(!net::DecodeStockOrder(with(m, 4, 0), &o2) && !net::DecodeStockOrder(with(m, 8, 0), &o2) && !net::DecodeStockOrder(with(m, 12, 0), &o2));
+        CHECK(!net::DecodeStockOrder(with(m, 12, ~0u), &o2) && !net::DecodeStockOrder(with(m, 16, net::kStockMost + 1), &o2));
+        CHECK(!net::DecodeStockOrder(net::EncodeStockOrder({1, 1, 1, {}, {}}), &o2));  // nothing asked
+        CHECK(!net::DecodeStockOrder(std::span(m).first(63), &o2));
+        m = net::EncodeStockAnswer(said);
+        CHECK(net::DecodeStockAnswer(m, &a2) && a2.granted && a2.before == said.before && a2.after == said.after && !net::DecodeStockOrder(m, &o2));
+        m[2] = 2;
+        CHECK(!net::DecodeStockAnswer(m, &a2));
+        m = net::EncodeStocks(s);
+        CHECK(m.size() == 16 + 2 * 28 && net::DecodeStocks(m, &s2) && s2.seq == 3 && s2.answered == o.serial && s2.list.size() == 2 &&
+              s2.list[0].amounts == s.list[0].amounts && s2.list[1].station == 0x12C);
+        CHECK(!net::DecodeStocks(with(m, 8, 0), &s2) && !net::DecodeStocks(with(m, 16, 0), &s2) && !net::DecodeStocks(with(m, 20, ~0u), &s2));
+        CHECK(!net::DecodeStocks(std::span(m).first(m.size() - 1), &s2) && !net::Relayed(net::kMsgStock));
+        // The boxes players built, with their place.
+        net::StockBoxes b{o.world, 4, o.serial, {{0x2AFA, 3, {-2204.5f, 1890.25f, 60}, {1, 2, 3, 4, 5, 6}}, {0x2B01, 2, {}, {}}}}, b2;
+        m = net::EncodeStockBoxes(b);
+        CHECK(m.size() == 16 + 2 * 44 && net::DecodeStockBoxes(m, &b2) && b2.seq == 4 && b2.answered == o.serial && b2.list.size() == 2);
+        CHECK(b2.list[0].id == 0x2AFA && b2.list[0].kind == 3 && b2.list[0].pos == b.list[0].pos && b2.list[0].amounts == b.list[0].amounts);
+        CHECK(!net::DecodeStocks(m, &s2) && !net::DecodeStockOrder(m, &o2) && !net::DecodeStockAnswer(m, &a2) && !net::DecodeStockBoxes(net::EncodeStocks(s), &b2));
+        CHECK(!net::DecodeStockBoxes(with(m, 8, 0), &b2) && !net::DecodeStockBoxes(with(m, 16, 0), &b2) && !net::DecodeStockBoxes(with(m, 20, 4), &b2));
+        CHECK(!net::DecodeStockBoxes(with(m, 24, 0x7FC00000), &b2) && !net::DecodeStockBoxes(with(m, 36, ~0u), &b2));  // no number; too many
+        CHECK(!net::DecodeStockBoxes(std::span(m).first(m.size() - 1), &b2));
+        b.list.resize(40, b.list[0]);
+        m = net::EncodeStockBoxes(b);
+        CHECK(m[2] == net::kStockBoxesMax && m.size() <= net::kMaxPayload && net::DecodeStockBoxes(m, &b2));
+        s.list.resize(40, {1, {}});
+        m = net::EncodeStocks(s);
+        CHECK(m[2] == net::kStocksMax && m.size() <= net::kMaxPayload && net::DecodeStocks(m, &s2));
     }
 }
 
@@ -3549,9 +4685,9 @@ void TestStations() {
     CHECK(net::ParseStation(e, &got) && got.kind == 3 && got.flag == 2 && got.id == 0x5E4 && got.amounts == paid.amounts);
     std::vector<net::WorldEvent> wire;
     CHECK(net::DecodeEvents(net::EncodeEvents(std::vector<net::WorldEvent>{e}), &wire) && net::ParseStation(wire[0], &got) && got.id == 0x5E4);
-    for (std::uint8_t road : {net::kRoad, net::kMonorail})  // paid for in the same way, but no station with a locker
+    for (std::uint8_t road : {net::kRoad, net::kMonorail, net::kMine, net::kMineStation})  // paid for in the same way, but no station with a locker
         CHECK((e.guid[0] = road, net::ParseStation(e, &got)) && got.kind == road && net::MapRoad(road) && !net::MapStation(road));
-    CHECK(!net::MapRoad(net::kPostBox) && !net::MapRoad(17) && !net::MapRoad(26));
+    CHECK(!net::MapRoad(net::kPostBox) && !net::MapRoad(26) && !net::MapRoad(net::kMineShelf) && net::Mine(17) && net::Mine(18) && !net::Mine(net::kRoad));
     e.guid[0] = 1;  // a shelter has no levels to pay for
     CHECK(!net::ParseStation(e, &got));
     e = net::StationEvent(paid), e.flag = 3;
@@ -3560,6 +4696,45 @@ void TestStations() {
     e = net::StationEvent(paid), std::memcpy(e.state.data(), &minus, 4);
     CHECK(!net::ParseStation(e, &got));
     CHECK(!net::ParseStation(net::ToEvent(net::Structure{}, false), &got));
+
+    // A mine's fuel, and its shelf, which only the host tells of.
+    e = net::StationEvent({net::kMine, 2, 0xFD, {0, 40}, 3, true, 25});
+    CHECK(net::ParseStation(e, &got) && got.fuel && got.used == 25 && got.level == 3 && got.amounts[1] == 40);
+    e.guid[0] = net::kRoad;
+    CHECK(!net::ParseStation(e, &got));  // only a mine has fuel
+    e.guid[0] = net::kMine, e.guid[1] = 0;
+    CHECK(!net::ParseStation(e, &got));  // used up, but not fuel
+    e.guid[1] = 1, e.guid[2] = 6;
+    CHECK(!net::ParseStation(e, &got));
+    e.guid[2] = 0, e.guid[11] = 0xFF;
+    CHECK(!net::ParseStation(e, &got));  // less than none
+    CHECK(net::ParseStation(net::StationEvent({net::kMineShelf, 0, 7, {2, 99}}), &got) && !net::ParseStation(net::StationEvent({net::kMineShelf, 2, 7, {2, 99}}), &got));
+    {   // Host and guest mine at the same time, from a mine with 30 left: 100 a load. Then both have the same left, once.
+        struct World {
+            net::MineFuel in{}, total{}, had{};
+            bool counted = false;
+            int made = 0;
+            void Mine(int fuel) { for (in.paid[0] += fuel; in.paid[0] >= in.used + 100; ++made) in.used += 100; }
+            net::MineFuel Look() {
+                net::MineFuel gained;
+                const net::MineFuel put = net::CountFuel(in, &total, &had, &counted, &gained);
+                net::AddFuel(&in, put), net::AddFuel(&had, put);
+                return gained;
+            }
+        } host, guest;
+        host.in = guest.in = {{230}, 200};
+        CHECK(!net::Any(host.Look()) && !net::Any(guest.Look()));
+        host.Mine(120), guest.Mine(150);
+        const net::MineFuel told = guest.Look();
+        CHECK(host.made == 1 && guest.made == 1 && (told == net::MineFuel{{150}, 100}));
+        host.Look(), net::AddFuel(&host.total, told), host.Look();
+        CHECK((host.in == net::MineFuel{{500}, 400}));
+        net::RaiseFuel(&guest.total, host.total), guest.Look();
+        CHECK(guest.in == host.in && !net::Any(guest.Look()) && !net::Any(host.Look()));
+        host.Mine(0);  // the two rests make one load, for one of them
+        host.Look(), net::RaiseFuel(&guest.total, host.total), guest.Look(), guest.Mine(0);
+        CHECK(host.made == 2 && guest.made == 1 && guest.in == host.in);
+    }
 
     const net::LevelCosts costs{{{0, 0}, {0, 200}, {30, 500}, {30, 500}, {30, 500}}};  // three levels
     CHECK(net::Covered({0, 50}, costs) == 1 && net::Covered({0, 200}, costs) == 2 && net::Covered({29, 900}, costs) == 2);
@@ -3732,6 +4907,19 @@ void TestOrderStartup() {
     // New, offered; finished before, taken, in progress (flags of the log 2026-12-26).
     CHECK(FollowsStart(0xA, 0) && FollowsStart(0xA, 4));
     CHECK(!FollowsStart(0xA, 0x8000006) && !FollowsStart(0xA, 0x40004) && !FollowsStart(0x14, 0x8040104));
+    CHECK(LeftToHandIn(true, true, 2499) && !LeftToHandIn(true, true, 2500) && !LeftToHandIn(true, false, 0) && !LeftToHandIn(false, true, 0));
+    CHECK(WaitsForLinked(true, 9999) && !WaitsForLinked(true, 10000) && WaitsForLinked(false, 2499) && !WaitsForLinked(false, 2500));
+    {  // one hand-in that waits for a record holds up no other
+        using ds2coop::sharedcargo::NextHandIn;
+        CHECK(NextHandIn({}, 5) == -1 && NextHandIn({{0, false, 0}}, 5) == -1 && NextHandIn({{0, true, 0}}, 5) == 0);
+        CHECK(NextHandIn({{0, true, 0}, {0, false, 0}, {2, true, 0}}, 5) == 2);   // one of two pieces is missing: the next one goes
+        CHECK(NextHandIn({{0, true, 1005}, {1, true, 0}}, 5) == 1 && NextHandIn({{0, true, 1005}, {1, true, 0}}, 1005) == 0);  // busy: later
+        CHECK(NextHandIn({{0, true, 0}, {1, true, 0}, {0, true, 0}}, 5) == 0);
+    }
+    CHECK(MayStartNext(false, 3000, 5000, true, true));
+    CHECK(!MayStartNext(false, 2999, 5000, true, true));
+    CHECK(!MayStartNext(false, 3000, 4999, true, true));
+    CHECK(!MayStartNext(true, 10000, 10000, true, true));
     CHECK(!MayStartNext(true, 999999, 999999, false) && !MayStartNext(false, 4000, 4000, false) && MayStartNext(false, 5000, 5000, false));
     CHECK(!MayStartNext(false, 53000, 53000, true) && MayStartNext(false, 60000, 60000, true));  // gaps of up to 53 s between scenes
     // A time noted after `now` was read is no time ago (2026-12-27 13:19:27).
@@ -3739,17 +4927,35 @@ void TestOrderStartup() {
     // A partner's finish: at once for a hand-in, after 20 s for a script's, never in a boss fight here.
     CHECK(MayFinishFor(true, false, 0) && !MayFinishFor(false, false, 19999) && MayFinishFor(false, false, 20000));
     CHECK(!MayFinishFor(true, true, 60000) && !MayFinishFor(false, true, 60000));
+    // One a script finished there stays open here once its 20 s are over; a hand-in or the game's own target does not.
+    CHECK(!LeavesOpen(true, 19999) && LeavesOpen(true, 20000) && !LeavesOpen(false, 60000));
+    {  // a script's menu: 5 s locked with no page is stuck, told once; scenes and loading do not count
+        using Lock = menucheck::Lock;
+        using Say = Lock::Say;
+        Lock l;
+        CHECK(l.Look(false, false, false, 1000) == Say::nothing && l.Look(true, true, false, 2000) == Say::nothing);
+        CHECK(l.Look(true, false, false, 3000) == Say::nothing && l.Look(true, false, false, 3800) == Say::nothing);  // between two pages
+        CHECK(l.Look(true, true, false, 9000) == Say::nothing && l.Look(true, false, true, 10000) == Say::nothing);
+        CHECK(l.Look(true, false, true, 90000) == Say::nothing && l.Look(true, false, false, 90100) == Say::nothing);
+        CHECK(l.Look(true, false, false, 95100) == Say::stuck && l.Look(true, false, false, 99000) == Say::nothing);
+        CHECK(l.Look(true, true, false, 122000) == Say::long_open && l.Look(true, true, false, 123000) == Say::nothing);
+        CHECK(l.Look(false, false, false, 124000) == Say::let_go && l.Held() == 122000 && l.Look(false, false, false, 124100) == Say::nothing);
+    }
     CHECK(InBossFight(1ull << 16) && InBossFight(1ull << 17) && !InBossFight(1ull << 30));
     // A hand-in goes on once every other player is ready, at most 20 s; one who left does not count.
     CHECK(!MayFinish(0b0110, 0b0010, 0) && MayFinish(0b0110, 0b0110, 0) && MayFinish(0b0100, 0b0110, 0));
     CHECK(!MayFinish(0b0010, 0, 19999) && MayFinish(0b0010, 0, 20000) && MayFinish(0, 0, 0));
     CHECK(SharesFinish(0x000001010000000A, 0x14) && !SharesFinish(0x000001010000000A, 0xA));
     CHECK(!SharesFinish(0x0000000300000123, 0x14) && !SharesFinish(0x000001011000000A, 0x14));  // standard; not from game data
+    // Only the first order's finish by its script is held (public #66); a boss order's never (2026-12-27).
+    CHECK(HoldsFinish(0x000001010000000A, false) && !HoldsFinish(0x000001010000000A, true) && !HoldsFinish(0x000001010000003C, false));
     // A hand-in's cutscene waits until all are near and ready, at most 60 s; without a cutscene nobody has to come.
     CHECK(!MayStartScene(0b0110, 0b0010, 0b0110, true, 59999) && MayStartScene(0b0110, 0b0010, 0b0110, true, 60000));
     CHECK(MayStartScene(0b0110, 0b0110, 0b0110, true, 0) && MayStartScene(0, 0, 0, true, 0));
     CHECK(!MayStartScene(0b0010, 0, 0b0010, false, 1999) && MayStartScene(0b0010, 0, 0b0010, false, 2000));
     CHECK(!MayStartScene(0b0010, 0, 0, false, 19999) && MayStartScene(0b0010, 0, 0, false, 20000));
+    // One who did not answer is asked again every 5 s: a player who joined, or was loading, since the first time.
+    CHECK(AsksAgain(0b1110, 0b0110, 5000) && !AsksAgain(0b1110, 0b0110, 4999) && !AsksAgain(0b1110, 0b1110, 60000));
     // A hand-in's cutscene is joined only near who handed it in.
     CHECK(JoinsScene(0) && JoinsScene(50) && !JoinsScene(50.1) && !JoinsScene(-1));
     // A scene dropped with an earlier one: only in play, in co-op, and not right after a skip of your own.
@@ -3775,6 +4981,9 @@ void TestOrderStartup() {
     }
     CHECK(party::KeepScene(true, false, 60000) && !party::KeepScene(true, false, 9999));
     CHECK(!party::KeepScene(true, true, 60000) && !party::KeepScene(false, false, 60000));
+    // One left on by a skipped intro counts once, not in every scene after it.
+    bool asked = false;
+    CHECK(party::NewSkip(true, asked) && !party::NewSkip(true, asked) && !party::NewSkip(false, asked) && party::NewSkip(true, asked));
 }
 
 void TestInspector() {
@@ -4102,6 +5311,60 @@ void TestCastIndex() {
     CHECK(!lookup());
 }
 
+void BranchChecksrescuewindow() {
+    using namespace ds2coop::rescue;
+    Trial t;
+    std::array<Peer,4> peers{};
+    peers[1]={true,2.5}; peers[2]={true,2.5};
+    t.Update(0,true,false,peers);
+    CHECK(t.helper==1 && t.phase==Phase::inRange);
+    t.Update(251,true,false,peers);
+    CHECK(t.since==251);
+    peers[1].eligible=false;
+    t.Update(300,true,false,peers);
+    CHECK(t.helper==2 && t.since==300);
+    for (unsigned ms=400;ms<=3300;ms+=100) t.Update(ms,true,false,peers);
+    CHECK(t.phase==Phase::opportunity);
+    t.Update(3400,true,true,peers);
+    t.Update(3500,true,false,peers);
+    CHECK(t.phase==Phase::blocked);
+    t.Update(3600,false,false,peers);
+    CHECK(t.phase==Phase::clear);
+    peers[2].metres=-1;
+    t.Update(4000,true,false,peers);
+    CHECK(t.phase==Phase::waiting);
+    // The order: held only while somebody can come, let go on refusal, distance, time and the game's own way on.
+    CHECK(OrderFor(t,peers,false)==Order::letGo);
+    peers[3]={true,100};
+    CHECK(OrderFor(t,peers,false)==Order::hold && OrderFor(t,peers,true)==Order::letGo);
+    peers[3]={true,100.5};
+    CHECK(OrderFor(t,peers,false)==Order::letGo);
+    peers[3]={false,2};
+    CHECK(OrderFor(t,peers,false)==Order::letGo);
+    peers[3]={true,2};
+    for (unsigned ms=4100;ms<=7100;ms+=100) t.Update(ms,true,false,peers);
+    CHECK(t.phase==Phase::opportunity && t.helper==3 && OrderFor(t,peers,false)==Order::getUp && OrderFor(t,peers,true)==Order::letGo);
+    t.Update(7200,true,true,peers);
+    CHECK(OrderFor(t,peers,false)==Order::letGo);
+    t.Update(7300,false,false,peers);
+    peers[3].metres=50;
+    t.Update(8000,true,false,peers);
+    CHECK(OrderFor(t,peers,false)==Order::hold);
+    t.Update(38000,true,false,peers);
+    CHECK(t.phase==Phase::expired && OrderFor(t,peers,false)==Order::letGo);
+
+    using namespace ds2coop::net;
+    Rescue r{RescuePhase::helping,2,17,40,9},q;
+    auto b=EncodeRescue(r);
+    CHECK(Relayed(kMsgRescue) && DecodeRescue(b,&q) && q.phase==r.phase && q.helper==2 && q.left_s==17 && q.percent==40 && q.seq==9);
+    auto bad=b; bad[2]=4; CHECK(!DecodeRescue(bad,&q));
+    bad=b; bad[1]=4; CHECK(!DecodeRescue(bad,&q));
+    bad=b; bad[8]=101; CHECK(!DecodeRescue(bad,&q));
+    bad=b; bad[1]=1; CHECK(!DecodeRescue(bad,&q));  // waiting has no helper
+    bad=b; bad.pop_back(); CHECK(!DecodeRescue(bad,&q));
+    CHECK(DecodeRescue(EncodeRescue({}),&q) && q.phase==RescuePhase::over);
+}
+
 void TestParty() {
     using namespace net;
     Party p, q;
@@ -4167,6 +5430,38 @@ void TestParty() {
     CHECK(!Authorized(group[1], receipt, 1)); // old approval cannot skip the next event
     CHECK(round.Update(group, 7, 7, 3500) == Tickets{});
     CHECK(Authorized(group[1], round.Update(group, 7, 7, 5500), 1));
+
+    const auto voter = [](std::uint8_t scene, std::uint64_t vote) {
+        Party v;
+        v.cinematic = true, v.scene[0] = scene, v.vote = vote;
+        return v;
+    };
+    {  // the approval was lost (2 s of a dead link): it is given again while the vote stands
+        VoteRound r;
+        const std::array<Party, 4> g{voter(1, 0), voter(2, 7)};
+        r.Update(g, 3, 3, 1000);
+        CHECK(r.Update(g, 3, 3, 3000)[1] == 7 && r.Update(g, 3, 3, 4999)[1] == 7);
+        CHECK(r.Update(g, 3, 3, 5000)[1] == 7 && r.Update(g, 3, 3, 9000)[1] == 7);
+    }
+    {  // four players in two scenes: each pair skips its own, and neither waits for the other's
+        VoteRound r;
+        std::array<Party, 4> g{voter(1, 11), voter(1, 12), voter(2, 21), voter(2, 22)};
+        r.Update(g, 15, 15, 1000);
+        CHECK(r.Update(g, 15, 15, 1600) == (Tickets{11, 12, 21, 22}));
+        g[0].vote = 0, g[1].vote = 0;  // the first pair went on
+        g[2].vote = 23;                // a new request of the second pair
+        CHECK(r.Update(g, 15, 15, 4000)[2] == 0 && r.Update(g, 15, 15, 4600)[2] == 23);
+    }
+    {  // one of the first pair stays behind with an approved vote (another window in front): the second pair still gets its skip
+        VoteRound r;
+        std::array<Party, 4> g{voter(1, 11), voter(2, 0), voter(2, 0), Party{}};
+        r.Update(g, 15, 15, 1000);
+        CHECK(r.Update(g, 15, 15, 3000)[0] == 11);
+        g[1].vote = 31, g[2].vote = 32;
+        r.Update(g, 15, 15, 6000);
+        const auto out = r.Update(g, 15, 15, 6600);
+        CHECK(out[1] == 31 && out[2] == 32);
+    }
 }
 
 void TestOrderNotices() {
@@ -4183,11 +5478,18 @@ void TestOrderNotices() {
     CHECK(starts.First(20, 1600, true));
     CHECK(!starts.First(10, 31300, true));
     CHECK(starts.First(10, 31301, true));
+    RecentFinishes done;  // two orders of one hand-in: the first one's cutscene is still joined
+    done.Add(10, 1000), done.Add(20, 1010);
+    CHECK(done.Has(10, 2000) && done.Has(20, 2000) && !done.Has(30, 2000));
+    CHECK(done.Has(10, 30999) && !done.Has(10, 31000) && done.Has(20, 31000) && done.Has(20, 900));
 }
 
 void TestOrderCargo() {
+    CHECK(ds2coop::orders::Restorable(0x10100000014ull,0x14));
+    CHECK(!ds2coop::orders::Restorable(0x10100000014ull,0xa));
+    CHECK(!ds2coop::orders::Restorable(0x310000001ull,0x14));
     net::OrderCargo c;
-    c.seq = 9;
+    c.seq = 9; c.world=82;
     net::OrderPiece a, b, d;
     a.handle = 0x0000000300000123ull, a.index = 2, a.place = net::CargoPlace::carried, a.slot = 1;
     b.handle = 0x0000000300000123ull, b.index = 5, b.place = net::CargoPlace::dropped;
@@ -4592,6 +5894,7 @@ void TestPostReservations() {
     CHECK(!host.Locked(a.host_id));
     CHECK(host.Reserve(1, a, true));
     CHECK(host.Locked(a.host_id));  // host action now blocked
+    CHECK(host.HeldBy(1, a.host_id) && !host.HeldBy(2, a.host_id) && !host.HeldBy(1, a.host_id + 1));
     CHECK(host.Reserve(1, a, true));  // grant packet lost, retry
     CHECK(!host.Reserve(2, a, true));
     CHECK(!host.Reserve(2, b, true));
@@ -4737,9 +6040,180 @@ void TestMuleHit() {
         CHECK(kills[0].Alive(1000 + enemies::kBtKillMs - 1) && !kills[0].Alive(1000 + enemies::kBtKillMs));
         CHECK(OnlyOne(a, {b, a}) == 1 && OnlyOne(a, {b}) == -1 && OnlyOne(a, {a, b, a}) == -2);
     }
+    CHECK(enemies::IsMechDamage(".?AVDSGhostMechDamageComponent@@") && enemies::IsMechDamage(".?AVDSMechSoldierDamageComponent@@"));
+    CHECK(enemies::IsMechDamage(".?AVDSDengDamageComponent@@") && enemies::IsMechDamage(".?AVDSBdogDamageComponent@@") &&
+          enemies::IsMechDamage(".?AVDSBikeRbDamageComponent@@"));
+    // A MULE, a BT, a drone and the octopus are not destroyed that way; nor is another component of a mech meant.
+    CHECK(!enemies::IsMechDamage(".?AVDSBanditDamageComponent@@") && !enemies::IsMechDamage(".?AVDSGazerBTDamageComponent@@"));
+    CHECK(!enemies::IsMechDamage(".?AVDSDronDamageComponent@@") && !enemies::IsMechDamage(".?AVDSMechOctopusDamageComponent@@"));
+    CHECK(!enemies::IsMechDamage(".?AVDSMechSoldierLowComponent@@") && !enemies::IsMechDamage(""));
+    {  // mechs partners destroyed, waiting to be loaded here
+        std::vector<enemies::WaitingMech> list;
+        const std::array<std::uint8_t, 16> a{1}, b{2};
+        enemies::WaitForMech(list, {a, 1, 7, 1000});
+        enemies::WaitForMech(list, {b, 2, 8, 1000});
+        enemies::WaitForMech(list, {a, 2, 9, 5000});  // the same one again: one entry, its time starts again
+        CHECK(list.size() == 2 && list[0].player == 2 && list[0].event == 9 && list[1].uuid == b);
+        CHECK(!enemies::MechWaitOver(list[0], 1000 + enemies::kMechWaitMs) && enemies::MechWaitOver(list[0], 5000 + enemies::kMechWaitMs));
+        CHECK(enemies::MechWaitOver(list[1], 1000 + enemies::kMechWaitMs) && !enemies::MechWaitOver(list[1], 999));
+        for (int i = 0; i < 100; ++i) enemies::WaitForMech(list, {{3, static_cast<std::uint8_t>(i)}, 1, 1, 1});
+        CHECK(list.size() == 64);
+    }
     CHECK(!enemies::PendingAlive(1000, 999));
     CHECK(enemies::PendingAlive(1000, 1000 + enemies::kPendingMs - 1));
     CHECK(!enemies::PendingAlive(1000, 1000 + enemies::kPendingMs));
+}
+
+void TestSpecials() {
+    using net::Special;
+    Special bola, beam, down, q;
+    bola.what = Special::kBola, bola.id = 7, bola.weapon = 55, bola.pos[1] = -1200.5, bola.rot[8] = 1;
+    beam.id = 8, beam.weapon = 59, beam.state = 1;
+    down.what = Special::kDown, down.id = 9, down.weapon = 141, down.state = 3, down.uuid[15] = 4;
+    CHECK(net::Relayed(net::kMsgSpecial));
+    CHECK(net::DecodeSpecial(net::EncodeSpecial(bola), &q) && q.what == Special::kBola && q.id == 7 && q.weapon == 55 && q.pos[1] == -1200.5 &&
+          q.rot[8] == 1);
+    CHECK(net::DecodeSpecial(net::EncodeSpecial(beam), &q) && q.what == Special::kBeam && q.weapon == 59 && q.state == 1);
+    CHECK(net::DecodeSpecial(net::EncodeSpecial(down), &q) && q.what == Special::kDown && q.weapon == 141 && q.state == 3 && q.uuid == down.uuid);
+    const auto refused = [&](Special s, auto change) {
+        change(s);
+        return !net::DecodeSpecial(net::EncodeSpecial(s), &q);
+    };
+    CHECK(refused(bola, [](auto& s) { s.pos[0] = std::numeric_limits<double>::quiet_NaN(); }) && refused(bola, [](auto& s) { s.pos[2] = 2e7; }));
+    CHECK(refused(bola, [](auto& s) { s.rot[3] = 1.5f; }) && refused(beam, [](auto& s) { s.state = 2; }));
+    CHECK(refused(down, [](auto& s) { s.state = 4; }) && refused(down, [](auto& s) { s.uuid = {}; }) && refused(beam, [](auto& s) { s.what = 4; }));
+    auto cut = net::EncodeSpecial(bola);
+    cut.pop_back();
+    CHECK(!net::DecodeSpecial(cut, &q));
+
+    using namespace specials;
+    CHECK(OfGun(24) == Weapon::tranq && OfGun(55) == Weapon::bola && OfGun(59) == Weapon::maser && OfGun(128) == Weapon::rod);
+    CHECK(OfGun(57) == Weapon::none && OfGun(132) == Weapon::none && OfGun(23) == Weapon::none);  // sticky gun, a MULE's rod, a rifle
+    CHECK(OfAttack(49) == Weapon::tranq && OfAttack(50) == Weapon::tranq && OfAttack(51) == Weapon::none && OfAttack(141) == Weapon::bola);
+    CHECK(OfAttack(144) == Weapon::none && OfAttack(148) == Weapon::maser && OfAttack(356) == Weapon::rod && OfAttack(410) == Weapon::none);
+    CHECK(OfAttack(575) == Weapon::none);  // the strand
+    CHECK(Judge(2, 2, 0) == Verdict::same && Judge(0, 1, 0) == Verdict::same && Judge(2, 4, 7999) == Verdict::wait);
+    CHECK(Judge(2, 1, 8000) == Verdict::other && Judge(3, 4, 8000) == Verdict::other && Judge(1, -1, 8000) == Verdict::unknown);
+    CHECK(CopysBola(141, ~0ull) && CopysBola(143, 0x0100000000000005ull) && !CopysBola(141, 0) && !CopysBola(49, ~0ull));
+}
+
+void TestWatchers() {
+    using net::WatcherKind;
+    net::Watchers m;
+    m.area = 100, m.seq = 3;
+    for (int i = 0; i < 20; ++i) {
+        net::Watcher w;
+        w.id[0] = static_cast<std::uint8_t>(i + 1), w.kind = i % 2 ? WatcherKind::hunter : WatcherKind::floating, w.life = 80, w.seen_s = 30;
+        w.pos[0] = 10.f * i;
+        m.alive.push_back(w);
+        net::WatcherDeath d;
+        d.id[1] = static_cast<std::uint8_t>(i + 1), d.event = 1000u + i;
+        m.died.push_back(d);
+    }
+    auto b = net::EncodeWatchers(m);
+    net::Watchers q;
+    CHECK(b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgWatchers) && net::DecodeWatchers(b, &q));
+    CHECK(q.area == 100 && q.seq == 3 && q.alive.size() == net::kWatchersMax && q.died.size() == net::kWatcherDeathsMax);
+    CHECK(q.alive[1].kind == WatcherKind::hunter && q.alive[1].life == 80 && q.alive[1].seen_s == 30 && q.alive[1].pos[0] == 10.f);
+    CHECK(q.died[2].id[1] == 3 && q.died[2].event == 1002);
+    b.pop_back();
+    CHECK(!net::DecodeWatchers(b, &q));
+    const auto refused = [&](auto change) {
+        net::Watchers x;
+        x.alive = {m.alive[0]}, x.died = {m.died[0]};
+        change(x);
+        return !net::DecodeWatchers(net::EncodeWatchers(x), &q);
+    };
+    CHECK(!refused([](auto&) {}));
+    CHECK(refused([](auto& x) { x.alive[0].pos[2] = std::numeric_limits<float>::infinity(); }));
+    CHECK(refused([](auto& x) { x.alive[0].id = {}; }) && refused([](auto& x) { x.died[0].id = {}; }));
+    CHECK(refused([](auto& x) { x.alive[0].kind = static_cast<WatcherKind>(3); }) && refused([](auto& x) { x.alive[0].life = 101; }));
+
+    using namespace watchers;
+    const double me[3] = {0, 0, 0};
+    const auto none = [](const Id&) { return false; };
+    std::vector<net::Watcher> theirs = {m.alive[0], m.alive[1]};
+    std::vector<Here> mine = {{m.alive[0].id, WatcherKind::floating, {4, 0, 0}}, {m.alive[1].id, WatcherKind::hunter, {10, 0, 0}}};
+    Compare c;
+    auto r = c.Look(theirs, mine, me, 1000, none);
+    CHECK(r.Ok() && r.same == 2 && r.worst == 4);
+    mine[1].id = Id{9, 9};
+    CHECK(c.Look(theirs, mine, me, 2000, none).Ok());  // not missing for long enough yet
+    r = c.Look(theirs, mine, me, 12000, none);
+    CHECK(r.Decided() && !r.Ok() && r.missing == 1 && r.nearest == 0);
+    r = c.Look(theirs, mine, me, 30000, [&](const Id& id) { return id == m.alive[1].id; });
+    CHECK(r.Ok() && r.dead == 1);
+    CHECK(!c.Look(theirs, mine, me, 31000, none).missing);  // it counts from anew
+    theirs[0].seen_s = 5, theirs[1].pos[0] = 150;
+    CHECK(!c.Look(theirs, mine, me, 60000, none).Decided());
+
+    Kill k;
+    k.kind = WatcherKind::hunter, k.since = 1000;
+    CHECK(WhatNext(k, true, false, true, 1000) == Next::hit && WhatNext(k, true, false, false, 1000) == Next::wait);
+    CHECK(WhatNext(k, false, false, true, 5000) == Next::wait && WhatNext(k, false, true, true, 5000) == Next::forget);
+    CHECK(WhatNext(k, true, false, true, 1000 + 10 * 60 * 1000) == Next::forget);
+    k.stood = true;
+    CHECK(WhatNext(k, false, true, true, 1200) == Next::gone);
+    k.given = 2000;
+    CHECK(WhatNext(k, true, false, true, 3000) == Next::wait && WhatNext(k, true, false, true, 7000) == Next::stays);
+    CHECK(WhatNext(k, false, false, true, 3000) == Next::gone);
+    k = Kill{}, k.since = 1000;  // floating: the BT kills go first
+    CHECK(WhatNext(k, true, false, true, 2000) == Next::wait && WhatNext(k, true, false, true, 4000) == Next::hit);
+
+    enemies::FollowCheck f;
+    int is = 0;
+    for (int i = 0; i < 40; ++i) is = f.Add(0.5, 0.0, 0.1);
+    CHECK(is == 0);  // it never moved
+    for (int i = 0; i < 20; ++i) is = f.Add(0.5, 0.3, 0.1);
+    CHECK(is == 1);
+    for (int i = 0; i < 90; ++i) is = f.Add(4, 0.3, 0.1);
+    CHECK(is == 0);
+    for (int i = 0; i < 12; ++i) is = f.Add(4, 0.3, 0.1);
+    CHECK(is == -1);
+}
+
+void TestHolograms() {
+    net::Holograms m;
+    m.area = 100, m.seq = 7;
+    for (int i = 0; i < 10; ++i) {
+        net::Hologram h;
+        h.id = static_cast<std::uint16_t>(i + 1), h.projectile = 216, h.age_ms = 70000, h.resource[3] = 9, h.pos[2] = -1.5f;
+        h.rot[1] = 1, h.rot[3] = -1, h.rot[8] = 1;
+        m.list.push_back(h);
+    }
+    auto b = net::EncodeHolograms(m);
+    net::Holograms q;
+    CHECK(b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgHolograms) && net::DecodeHolograms(b, &q));
+    CHECK(q.area == 100 && q.seq == 7 && q.list.size() == net::kHologramsMax && q.list[2].id == 3 && q.list[2].projectile == 216);
+    CHECK(q.list[0].age_ms == 70000 && q.list[0].resource[3] == 9 && q.list[0].pos[2] == -1.5f && q.list[0].rot[3] == -1.f);
+    b.pop_back();
+    CHECK(!net::DecodeHolograms(b, &q));
+    const auto refused = [&](auto change) {
+        net::Holograms x;
+        x.list = {m.list[0], m.list[1]};
+        change(x.list[1]);
+        return !net::DecodeHolograms(net::EncodeHolograms(x), &q);
+    };
+    CHECK(!refused([](net::Hologram&) {}));
+    CHECK(refused([](net::Hologram& h) { h.pos[0] = std::numeric_limits<float>::quiet_NaN(); }));
+    CHECK(refused([](net::Hologram& h) { h.id = 1; }));
+    CHECK(refused([](net::Hologram& h) { h.id = 0; }));
+    CHECK(refused([](net::Hologram& h) { h.resource = {}; }));
+    CHECK(refused([](net::Hologram& h) { h.rot[8] = 0; }));
+    CHECK(net::DecodeHolograms(net::EncodeHolograms({}), &q) && q.list.empty());
+
+    decoys::Seen s;
+    s.listed = s.same_area = true, s.from_you = 40, s.projectile = 216;
+    CHECK(decoys::Shows(s));
+    const auto hidden = [&](auto change) { auto x = s; change(x); return !decoys::Shows(x); };
+    CHECK(hidden([](auto& x) { x.listed = false; }));
+    CHECK(hidden([](auto& x) { x.same_area = false; }));
+    CHECK(hidden([](auto& x) { x.silent_ms = 3001; }));
+    CHECK(hidden([](auto& x) { x.projected = true; }));  // this game's own copy of the device shows it
+    CHECK(hidden([](auto& x) { x.from_you = 260; }) && !hidden([](auto& x) { x.from_you = 260, x.stands = true; }));
+    CHECK(hidden([](auto& x) { x.projectile = decoys::kPlainProjectile, x.known_ms = 1000; }));
+    CHECK(!hidden([](auto& x) { x.projectile = decoys::kPlainProjectile, x.known_ms = 1500; }));
+    CHECK(decoys::SameLife(30500, 100, 30100) && !decoys::SameLife(33100, 100, 30100) && !decoys::SameLife(10000, 0, 30000));
 }
 
 void TestMules() {
@@ -4771,6 +6245,107 @@ void TestMules() {
     CHECK(MuleRunner(1, 0, 50, c, 5000 + enemies::kLeaseMs, 0) == 0);                    // its runner left
     c[2] = {5, 5000};
     CHECK(MuleRunner(1, 0, 50, c, 5100, 0) == 2);
+    {  // one that noticed a hologram: its thrower runs it, at once, however near the others are, until it is over
+        using enemies::kLured;
+        std::array<enemies::MuleClaim, 4> l{};
+        l[1] = {2, 5000};
+        CHECK(MuleRunner(1, 0, kLured, l, 5100, 0) == 0 && MuleRunner(0, 0, kLured, l, 5100, 0) == 0);  // the thrower's game
+        l[1] = {kLured, 5000};
+        CHECK(MuleRunner(0, 0, 0.5, l, 5100, 0) == 1 && MuleRunner(2, 0, 0.5, l, 5100, held) == 1);     // the others' games
+        CHECK(MuleRunner(1, 0, 0.5, l, 5100, held) == 1);                                             // and it stays there
+        // two holograms: the first keeps it; both running it, the lower number
+        CHECK(MuleRunner(1, 0, kLured, l, 5100, held) == 1 && MuleRunner(0, 0, kLured, l, 5100, 0) == 0);
+        l[0] = {kLured, 5000};
+        CHECK(MuleRunner(1, 1, kLured, l, 5100, 0) == 0);
+        l = {}, l[1] = {40, 5000};
+        CHECK(MuleRunner(1, 0, 20, l, 5100, held) == 0 && MuleRunner(1, 0, 20, l, 5100, held - 1) == 1);  // over: by distance again
+        CHECK(MuleRunner(1, 0, 20, l, 5000 + enemies::kLeaseMs, 0) == 0);                              // the thrower left
+        // Two games, claims every 100 ms: how often either changes its runner in 60 s. Player 1 stands 5 m from it, player 0 threw.
+        auto changes = [](auto noticed, auto far_off) {
+            std::array<enemies::MuleClaim, 4> heard[2]{};
+            heard[0][1] = {5, 19900};
+            int runner[2] = {1, 1}, n = 0;
+            unsigned long long since[2] = {1000, 1000};
+            enemies::LureClaim lure;
+            for (unsigned long long t = 20000; t < 80000; t += 100) {
+                const double away = far_off(t), d[2] = {lure.Update(noticed(t), away, t) ? kLured : away, 5};
+                double tell[2] = {-1, -1};
+                for (int g = 0; g < 2; ++g) {
+                    const int was = runner[g];
+                    runner[g] = MuleRunner(was, g, d[g], heard[g], t, t - since[g]);
+                    if (runner[g] != was) since[g] = t, ++n;
+                    if (runner[g] == g && (g || away <= 150)) tell[g] = d[g];
+                }
+                for (int g = 0; g < 2; ++g)
+                    if (tell[g] >= 0) heard[1 - g][g] = {tell[g], t};
+            }
+            return std::pair{n, runner[0]};
+        };
+        const auto sixty = [](unsigned long long) { return 60.0; };
+        const auto once = changes([](unsigned long long t) { return t < 20500; }, sixty);
+        CHECK(once.first == 4 && once.second == 1);  // there and back, in both games
+        CHECK(changes([](unsigned long long t) { return t / 1000 % 2 == 0; }, sixty).first == 2);  // on and off each second: stays
+        CHECK(changes([](unsigned long long) { return true; }, [](unsigned long long t) { return t / 2000 % 2 ? 149.0 : 151.0; }).first == 0);
+        // walking 100 to 160 m and back every 8 s: there and back at most once in 15 s
+        CHECK(changes([](unsigned long long) { return true; }, [](unsigned long long t) { return 130 + 30 * std::sin(t / 1273.0); }).first <= 18);
+        net::Mules sent, heard;
+        sent.list.resize(1), sent.list[0].uuid[0] = 1, sent.list[0].dist = static_cast<float>(kLured);
+        CHECK(net::DecodeMules(net::EncodeMules(sent), &heard) && heard.list[0].dist == kLured);
+    }
+    {
+        enemies::WalkTrack walk;
+        enemies::WalkTrack::Sample v;
+        const float a[3]{}, b[3]{0.2f, 0, 0.04f}, distant[3]{80, 0, 0};
+        CHECK(!walk.Read(1000, v));
+        walk.Push(a, 3.1, 1000);
+        walk.Push(b, -3.1, 1100);
+        CHECK(walk.Read(1150, v) && std::abs(v.pos[0] - 0.1) < 1e-5 && std::abs(v.pos[2] - 0.02) < 1e-5);
+        CHECK(std::abs(v.heading - 3.14159) < 1e-4);
+        CHECK(walk.Read(1300, v) && v.pos[0] == b[0]);
+        CHECK(!walk.Read(1451, v) && !walk.Read(1050, v));
+        const double base[3]{}, step[3]{0.032, 0, 0}, across[3]{0, 0.032, 0};
+        CHECK(walk.InStep(base, step, .016, .12));
+        CHECK(!walk.InStep(base, across, .016, .12) && !walk.InStep(step, base, .016, .12));
+        CHECK(!walk.InStep(base, step, .016, .3) && !walk.InStep(base, base, .016, .12));
+        walk.Push(distant, 0, 1200);
+        CHECK(walk.Read(1200, v) && v.pos[0] == 80 && !walk.gap);
+        walk.Push(b, 0, 2200);
+        CHECK(walk.Read(2200, v) && !walk.gap);
+    }
+
+    {   // what a followed MULE is told to do
+        using enemies::NextStep, enemies::Step;
+        enemies::WalkTrack walk;
+        for (int i = 0; i < 10; ++i) {
+            const float p[3]{0.14f * i, 0, 0};
+            walk.Push(p, 0, 1000 + 100ull * i);
+        }
+        CHECK(std::abs(walk.vel[0] - 1.4) < 0.01 && walk.vel[1] == 0);
+        const enemies::WalkTrack::Sample goal{{10, 0, 0}, 0}, back{{10, 0, 0}, 3.1};
+        const double fast[2]{1.4, 0}, none[2]{}, there[3]{10, 0, 0}, behind[3]{9, 0, 0}, ahead[3]{10.7, 0, 0}, past[3]{12, 0, 0},
+            near_by[3]{9.5, 0, 0}, lost[3]{0, 0, 0};
+        auto o = NextStep(false, there, 0, goal, fast);
+        CHECK(o.step == Step::walk && std::abs(o.speed - 1.4) < 1e-9 && std::abs(o.to[0] - 11.4) < 1e-9);
+        CHECK(NextStep(false, behind, 0, goal, fast).speed > 2 && NextStep(false, ahead, 0, goal, fast).speed < 0.9);
+        CHECK(NextStep(true, past, 0, goal, fast).step == Step::stand);
+        CHECK(NextStep(false, there, 0, back, fast).step == Step::none && NextStep(false, lost, 0, goal, fast).step == Step::none);
+        CHECK(NextStep(false, behind, 0, goal, none).step == Step::walk && NextStep(true, near_by, 0, goal, none).step == Step::walk);
+        CHECK(NextStep(false, near_by, 0, goal, none).step == Step::stand && NextStep(false, there, 1.5, goal, none).step == Step::turn);
+        enemies::Obeys obeys;
+        for (int i = 0; i < 60; ++i) obeys.Add(o, 1.2 / 60, 0, there, 1.0 / 60);
+        CHECK(obeys.Yes());
+        for (int i = 0; i < 60; ++i) obeys.Add(o, 0, 0, there, 1.0 / 60);  // told, but it stands
+        CHECK(!obeys.Yes());
+        obeys = {};
+        for (int i = 0; i < 60; ++i) obeys.Add(o, i % 4 ? 0 : 1.2 * 4 / 60, 0, there, 1.0 / 60);  // moved every fourth frame only
+        CHECK(obeys.Yes());
+        const enemies::WalkOrder stand{Step::stand};
+        for (int i = 0; i < 90; ++i) obeys.Add(stand, 0, 0, there, 1.0 / 60);
+        CHECK(obeys.Yes());
+        for (int i = 0; i < 60; ++i) obeys.Add(stand, 1.2 / 60, 0, there, 1.0 / 60);  // told to stand, but it walks
+        CHECK(!obeys.Yes());
+        CHECK(enemies::NetShare(0.3, .016) == 0 && enemies::NetShare(1.2, .016) == enemies::FollowShare(1.2, .016));
+    }
     CHECK(enemies::FollowShare(0.02, 0.016) == 0 && enemies::FollowShare(16, 0.016) == 1);
     CHECK(enemies::FollowShare(0.2, 0.016) > 0.05 && enemies::FollowShare(1, 0.016) < 0.12);
     const auto stationary = enemies::FollowShare(0.02, 0.016);
@@ -4809,7 +6384,7 @@ void TestPosts() {
         o.kind = net::PostOpKind::reserve, o.key = p.key, o.host_id = 5, o.ticket = 1;
         CHECK(c.Reserve(1, o, true));
         o.kind = net::PostOpKind::take;
-        CHECK(c.Finish(1, o) && c.Locked(5));
+        CHECK(c.Finish(1, o) && c.Locked(5) && !c.HeldBy(1, 5));  // done: the floor knows who holds it
         c.Reuse(5);
         o.kind = net::PostOpKind::reserve;
         CHECK(!c.Locked(5) && !c.Reserve(1, o, true));
@@ -4825,6 +6400,18 @@ void TestPosts() {
     net::Post empty;
     CHECK(net::DecodePost(net::EncodePost(empty), &q) && q.pieces.empty());
 
+    {   // The two lockers of a box are two posts, built or not, and the wire tells them apart.
+        using namespace ds2coop::posts;
+        const net::PostKey game{0x561563DE, 0}, built{0x561563DE, 1};
+        const auto priv = LockerKey(game, kSlotPrivate), built_priv = LockerKey(built, kSlotPrivate);
+        CHECK(LockerKey(game, kSlotPublic) == game && !(priv == game) && !(built_priv == built) && !(priv == built_priv));
+        CHECK(BuiltLocker(built, 1) && BuiltLocker(built_priv, 1) && !BuiltLocker(priv, 1) && !BuiltLocker(built_priv, 2));
+        std::vector<net::PostKey> four = {game, priv, built, built_priv}, back;
+        CHECK(net::DecodePostKeys(net::EncodePostKeys(four), &back) && back == four);
+        // What came with the copy of the host's world is his; what was put or made in since goes to him.
+        CHECK(Unmatched(true, false) == BoxPiece::check_gone && Unmatched(true, true) == BoxPiece::keep);
+        CHECK(Unmatched(false, false) == BoxPiece::send && Unmatched(false, true) == BoxPiece::send);
+    }
     std::vector<net::PostKey> keys = {{1, 2}, {3, 4}};
     std::vector<net::PostKey> k2;
     CHECK(net::DecodePostKeys(net::EncodePostKeys(keys), &k2) && k2 == keys);
@@ -4895,6 +6482,17 @@ void TestScenePlay() {
     CHECK(j.Step(601000, false, false, true) == J::over && !j.Busy());
     j.Asked(1000);  // nothing at all came of it
     CHECK(j.Step(11000, false, false, false) == J::late && j.Step(11001, false, false, false) == J::over);
+
+    Watched<int> seen;  // terminal 7's network, node 2: every story order handed in there may play it
+    seen.Over(7, 2);
+    CHECK(!seen.Take(8, 2, false) && !seen.Take(7, 1, false));
+    CHECK(seen.Take(7, 2, false) && !seen.Take(7, 2, false));  // the late hand-in: passed over once
+    seen.Over(7, 2);
+    seen.Joined(7);  // the next order's cutscene, joined: it plays
+    CHECK(!seen.Take(7, 2, false));
+    seen.Over(7, 2);
+    CHECK(!seen.Take(7, 2, true));   // a story order of one's own: the others are told of it and join, so it plays here too
+    CHECK(!seen.Take(7, 2, false));  // and the old mark is gone
 }
 
 void TestRoster() {
@@ -5320,7 +6918,8 @@ void TestMissionRecovery() {
     CHECK(!floor::RecoverMission(data, spot, id + 1, id, link, link, 0, true));
     CHECK(!floor::RecoverMission(data, spot, id + 1, id + 1, link, link, 0, true));
     CHECK(!floor::RecoverMission(data, spot, id, id, link, link + 1, 0, true));
-    CHECK(!floor::RecoverMission(data, spot, id, id, 0, 0, 0, true));
+    auto plain = data;  // ordinary cargo a guest carries: it is nowhere else, the guest's copy of the world is thrown away
+    CHECK(floor::RecoverMission(plain, spot, id, id, 0, 0, 0, true) && plain[0x171] == 1);
     CHECK(!floor::RecoverMission(data, spot, id, id, link, link, 2, true));
     CHECK(!floor::RecoverMission(data, spot, id, id, link, link, 8, true));
     CHECK(!floor::RecoverMission(data, spot, id, id, link, link, 0, false));  // terminal
@@ -5391,6 +6990,12 @@ void TestHeldRecovery() {
 }
 
 void TestFloorLogic() {
+    CHECK(!floor::OrderBusy(true, false, false, 0));
+    CHECK(floor::OrderBusy(true, false, false, 1ull << 4));
+    CHECK(floor::OrderBusy(true, false, false, 1ull << 5));
+    CHECK(floor::OrderBusy(true, false, true, 1ull << 21));
+    CHECK(floor::OrderBusy(false, false, false, 0));
+    CHECK(floor::OrderBusy(true, true, false, 0));
     // 2-poll debounce: one odd poll changes nothing
     floor::Debounce d;
     CHECK(!d.Update(true) && !d.state);
@@ -5446,7 +7051,76 @@ void TestFloorLogic() {
     floor::OpenClaim got;
     CHECK(book.Close({0xFFFFFFFEu, net::ClaimResult::ok, 5}, &got) && got.claim.host_id == 5);
     CHECK(!book.Close({0xFFFFFFFEu, net::ClaimResult::ok, 5}, nullptr));  // a repeated answer
-    CHECK(book.Expire(10199).empty() && book.Expire(10200).size() == 1 && book.Size() == 0);
+    // What moves a piece stays open until it is answered: the host answers after its cargo menu or loading screen, and a refusal
+    // nobody waited for any more left the piece with both.
+    CHECK(book.Expire(100000).empty() && book.HasOpen(6, net::ClaimOp::take));
+    book.Reset(1);
+    for (auto op : {net::ClaimOp::drop, net::ClaimOp::gone, net::ClaimOp::store, net::ClaimOp::new_drop, net::ClaimOp::load}) c.op = op, book.Open(c, 200);
+    CHECK(book.Expire(100000).empty() && book.Size() == 5);
+    book.Reset(1);
+    for (auto op : {net::ClaimOp::settle, net::ClaimOp::wear, net::ClaimOp::deliver}) c.op = op, book.Open(c, 200);
+    CHECK(book.Expire(10199).empty() && book.Expire(10200).size() == 3 && book.Size() == 0);
+    c.op = net::ClaimOp::take;
+    // The host took it in the same moment, or its refusal was lost: asked again, once.
+    CHECK(floor::AskAgain(true, false, false, false, false, false));
+    CHECK(!floor::AskAgain(true, false, false, true, false, false));   // the host holds it for you
+    CHECK(!floor::AskAgain(true, false, false, false, true, false));   // not answered yet
+    CHECK(!floor::AskAgain(true, false, false, false, false, true));   // asked already
+    CHECK(!floor::AskAgain(true, false, true, false, false, false));   // out of this world for a moment: when it is back
+    CHECK(!floor::AskAgain(true, true, false, false, false, false));   // in a MULE post
+    CHECK(!floor::AskAgain(false, false, false, false, false, false));
+    CHECK(floor::MayPutAside(false, false, false) && floor::MayPutAside(true, true, false));
+    CHECK(!floor::MayPutAside(true, false, false));  // your own order's
+    CHECK(floor::MayPutAside(true, false, true));    // copied with the host's world, and another guest carries it
+    {  // cargo on a truck's bed: one piece, where the host has it
+        using floor::BedStep;
+        constexpr std::uint8_t bed = net::kGroundStored | net::kGroundMission, held = net::kGroundHeldByGuest, ground = 0;
+        CHECK(floor::NextBedStep(false, false, true, bed, true) == BedStep::on);      // the host loaded it
+        CHECK(floor::NextBedStep(false, true, true, bed, false) == BedStep::on);
+        CHECK(floor::NextBedStep(true, false, true, bed, true) == BedStep::none);     // on both trucks
+        CHECK(floor::NextBedStep(true, false, true, ground, true) == BedStep::down);  // the host put it on the ground: not there and here
+        CHECK(floor::NextBedStep(true, false, false, 0, true) == BedStep::off);       // somebody carries it
+        CHECK(floor::NextBedStep(true, false, false, 0, false) == BedStep::none);     // the host's list does not reach that truck
+        CHECK(floor::NextBedStep(true, false, true, held, true) == BedStep::none);    // yours
+        CHECK(floor::NextBedStep(true, false, true, held | net::kGroundStored, true) == BedStep::none);  // in a MULE post, not on a bed
+        CHECK(floor::NextBedStep(false, false, true, ground, true) == BedStep::none);  // an ordinary piece on the floor
+        CHECK(floor::NextBedStep(false, true, true, ground, true) == BedStep::down);   // put out of sight before: seen again
+        CHECK(floor::NextBedStep(false, false, false, 0, true) == BedStep::none);      // the floor's own rule puts it away
+        CHECK(floor::YouUnloaded(true, false) && !floor::YouUnloaded(false, false) && !floor::YouUnloaded(true, true));
+        floor::BedPlace p;
+        double at[3] = {100, 0, 0};
+        p.Update(at);
+        CHECK(p.told[0] == 100);
+        for (int i = 0; i < 10; ++i) at[0] += 1, p.Update(at);
+        CHECK(p.told[0] == 100);  // it drives: not told at each step
+        for (int i = 0; i < 11; ++i) at[0] += 1, p.Update(at);
+        CHECK(p.told[0] == 121);
+        at[0] += 5, p.Update(at), p.Update(at);
+        CHECK(p.told[0] == 126);  // it stands
+    }
+    {   // A guest left: locker, else truck, else the ground; a piece that would be used up in a slot always the ground.
+        using enum floor::LeftAt;
+        CHECK(floor::PlaceForLeft(true, true, true) == locker && floor::PlaceForLeft(true, false, true) == truck);
+        CHECK(floor::PlaceForLeft(true, false, false) == ground && floor::PlaceForLeft(false, true, true) == ground);
+    }
+    CHECK(!party::ReadyForLongScene(-1, 7999) && party::ReadyForLongScene(-1, 8000));
+    CHECK(!party::ReadyForLongScene(999, 5000) && party::ReadyForLongScene(1000, 50));
+    CHECK(party::StartsTogether(true, 50) && !party::StartsTogether(true, 49));
+    CHECK(!party::StartsTogether(false, 59999) && party::StartsTogether(false, 60000));
+    // The first delivery's gear, by the ids of 2026-12-29 19:59:12: beside its parcel, never the parcel, nor the same things made at another time.
+    constexpr std::uint64_t parcel = 0x47940000003EDF;
+    CHECK(floor::IsFirstGear(0x1FC4BB90, 0x478C0000003EE0, parcel) && floor::IsFirstGear(0x1FA9E883, 0x47920000003EE1, parcel));
+    CHECK(floor::IsFirstGear(0x77C78A58, 0x47900000003EE2, parcel) && floor::IsFirstGear(0x3A7CA5B6, 0x478E0000003EE3, parcel));
+    CHECK(!floor::IsFirstGear(0x4B72CC69, parcel, parcel) && !floor::IsFirstGear(0x4B72CC69, 0x47940000003EE0, parcel));
+    CHECK(!floor::IsFirstGear(0x3A7CA5B6, 0x478E0000003EDE, parcel) && !floor::IsFirstGear(0x3A7CA5B6, 0x478E0000004EE3, parcel));
+    CHECK(!floor::IsFirstGear(0x3A7CA5B6, 0x478E0000003EE3, 0));
+    CHECK(floor::YieldsTo(1, 0) && !floor::YieldsTo(0, 1) && floor::YieldsTo(3, 2));  // exactly one of two gives up
+    for (int i = 0; i < 12; ++i)
+        for (int j = 0; j < i; ++j) {
+            double p[3] = {}, q[3] = {};
+            floor::SpreadOut(i, &p[0], &p[1]), floor::SpreadOut(j, &q[0], &q[1]);
+            CHECK(floor::Distance(p, q) > 0.4);
+        }
     for (int i = 0; i < 20; ++i) book.Open(c, 300);
     CHECK(book.List().size() == 20);  // 19 drops at once must all stay open (2026-12-14 13:58:25)
     for (int i = 0; i < 100; ++i) book.Open(c, 300);
@@ -5596,6 +7270,11 @@ void TestBodies() {
     CHECK(PartnerAppearance(0xFFFFFFFFu, false) == 0xFFFFFFFFu);
     CHECK(PartnerAppearance(0xFFFFFFFFu, true) == 0xFFFFEFFFu);
     CHECK(PartnerAppearance(0u, true) == 0u);
+    // Public #16: nobody is half there. A scene of either player hides the body; a private-room action does not, and a body in the
+    // room wears no character, which such an action would have hidden with Sam under it.
+    CHECK(!BodyHidden(false, false, false) && BodyHidden(true, false, false) && BodyHidden(false, true, false));
+    CHECK(!BodyHidden(false, true, true) && BodyHidden(true, false, true) && !BodyHidden(false, false, true));
+    CHECK(CharacterOn(true, false) && !CharacterOn(true, true) && !CharacterOn(false, false));
     CHECK((EquipmentMask(false) & 0x20Cu) == 0x20Cu);
     CHECK((EquipmentMask(true) & 0x20Cu) == 0);
     CHECK((EquipmentMask(false) & ~0x20Cu) == EquipmentMask(true));
@@ -5640,6 +7319,114 @@ void TestBodies() {
     CHECK(SameSpotSide(1, true) == -1.0 && SameSpotSide(1, false) == 1.0);
     CHECK(SameSpotSide(2, true) == 1.0 && SameSpotSide(2, false) == -1.0);
     CHECK(SameSpotSide(3, true) == SameSpotSide(1, true));
+    {  // a guest arrives inside the host: each gets a place of its own
+        const double at[3] = {-1400, 1568, 118}, near_by[3] = {-1400.5, 1568, 118}, away[3] = {-1398.5, 1568, 118};
+        CHECK(SameSpot(at, at) && SameSpot(at, near_by) && !SameSpot(at, away));
+        CHECK(StillLanding(0.0, 0) && StillLanding(0.9, 14999) && !StillLanding(1.1, 0) && !StillLanding(0.0, 15000));
+        CHECK(JoinSide(1) == 1.5 && JoinSide(2) == -1.5 && JoinSide(3) == 3.0);
+    }
+    {  // public #42 and #18: hot springs and sandstorms (place_rules.hpp)
+        using namespace ds2coop::places;
+        const double at[3] = {10, -20, 30};
+        Key a{}, b{};
+        a[0] = 1, b[15] = 2;
+        auto e = ToEvent(Step::dug, at, a);
+        std::vector<net::WorldEvent> out;
+        CHECK(net::DecodeEvents(net::EncodeEvents(std::vector{e}), &out) && Read(out[0]) == Step::dug && out[0].guid == a && out[0].pos[1] == -20);
+        e.guid = {};
+        CHECK(!Read(e));  // a spring without its number
+        CHECK(!Read(ToEvent(Step::bathes, at, a)) && Read(ToEvent(Step::bathes, at)) == Step::bathes && Read(ToEvent(Step::storm, at, {}, true)) == Step::storm);
+        e = ToEvent(Step::storm, at), e.state[0] = 2;
+        CHECK(!Read(e));
+        e = ToEvent(Step::dressed, at), e.flag = 4;
+        CHECK(!Read(e));
+        e.flag = 2, e.kind = net::EventKind::animal;
+        CHECK(!Read(e));
+
+        Dug d;
+        CHECK(d.Look(7, {a}).empty());  // there from the start
+        CHECK(d.Look(7, {a}).empty() && d.Look(7, {a, b}) == std::set<Key>{b} && d.Look(7, {a, b}).empty());
+        CHECK(d.Look(8, {}).empty() && d.Look(9, {a, b}).empty());  // another save
+        CHECK(d.Look(9, {}).empty());
+        d.Know(a);  // opened here for another player: not told back
+        CHECK(d.Look(9, {a}).empty());
+
+        StormCheck s;
+        CHECK(!s.Look(false, false, 5, 1000) && !s.Look(true, true, -1, 2000) && !s.Look(true, true, 61, 3000));
+        CHECK(!s.Look(true, false, 5, 10000) && !s.Look(true, true, 5, 20000) && !s.Look(true, true, 5, 49999));  // one was in it earlier
+        CHECK(s.Look(true, true, 5, 50000) == true && !s.Look(true, true, 5, 90000));  // said once
+        CHECK(!s.Look(true, false, 5, 91000) && s.Look(true, false, 5, 121000) == false);
+        CHECK(!s.Look(true, false, 70, 122000) && !s.Look(false, true, 5, 123000) && s.Look(false, true, 5, 153000) == false);
+    }
+    {  // public #22: "travel together?" (travel_rules.hpp)
+        using namespace ds2coop::travel;
+        Trip t;
+        CHECK(t.Tick(false, true, 0) == Trip::Now::nothing);
+        t.Begin(1000);
+        CHECK(t.On() && t.Tick(true, false, 5000) == Trip::Now::nothing && t.Tick(true, true, 9000) == Trip::Now::nothing);
+        CHECK(t.Tick(false, false, 20000) == Trip::Now::nothing);  // the private room after a trip with the ship
+        CHECK(t.Tick(false, true, 30000) == Trip::Now::nothing && t.Tick(false, false, 31000) == Trip::Now::nothing);  // a scene again
+        CHECK(t.Tick(false, true, 40000) == Trip::Now::nothing && t.Tick(false, true, 41999) == Trip::Now::nothing);
+        CHECK(t.Tick(false, true, 42000) == Trip::Now::arrived && !t.On() && t.Tick(false, true, 50000) == Trip::Now::nothing);
+        t.Begin(0);
+        CHECK(t.Tick(true, false, Trip::kLongestMs + 1) == Trip::Now::given_up && !t.On());
+
+        using S = Invite::State;
+        Invite v;
+        CHECK(!v.Yes(0) && !v.No());
+        CHECK(v.Offer(2, 1000) && v.Is() == S::asked);
+        v.Arrived(2);
+        CHECK(v.Tick(true, 2000) == Invite::Now::nothing);  // nobody is moved without a yes
+        CHECK(v.Tick(true, 1000 + Invite::kAskMs + 1) == Invite::Now::nothing && v.Is() == S::none && !v.Yes(70000));  // no answer: no
+        CHECK(v.Offer(2, 0) && v.Yes(10) && v.Tick(true, 20) == Invite::Now::nothing);  // not before they are there
+        CHECK(!v.Offer(3, 30) && v.Player() == 2);
+        v.Arrived(3);
+        CHECK(v.Tick(true, 40) == Invite::Now::nothing);
+        v.Arrived(2);
+        CHECK(v.Tick(false, 50) == Invite::Now::nothing && v.Tick(true, 60) == Invite::Now::go && v.Tick(true, 70) == Invite::Now::nothing);
+        CHECK(v.Is() == S::going && !v.No());
+        v.Drop();
+        CHECK(v.Offer(1, 0) && v.Yes(1) && v.No() && v.Is() == S::none);  // taken back
+        v.Arrived(1);
+        CHECK(v.Tick(true, 2) == Invite::Now::nothing);
+        CHECK(v.Offer(1, 0) && v.Yes(1) && !v.There());  // the last trip's arrival does not count for this one
+        CHECK(v.Tick(true, Invite::kWaitMs + 2) == Invite::Now::given_up && v.Is() == S::none);
+        CHECK(v.Offer(1, 0) && v.Yes(1));
+        v.Lost(2);
+        CHECK(v.Is() == S::coming);
+        v.Lost(1);
+        CHECK(v.Is() == S::none);
+
+        Key a{}, b{};
+        a[0] = 1, b[0] = 2;
+        CHECK(GroundIsShared({}, a, 0) && GroundIsShared(a, a, 0) && !GroundIsShared(a, b, 20) && !GroundIsShared(a, {}, 150) && GroundIsShared(a, b, 151));
+    }
+    {  // questions to the player: one at a time, each once, again only without an answer
+        using namespace ds2coop::selfcheck;
+        Questions q;
+        Questions::Item item, gone;
+        CHECK(!q.Current(1000, &gone) && !q.Give(Answer::yes, &item));
+        CHECK(q.Ask("a", "A?", 1000) && !q.Ask("a", "A?", 1001) && q.Ask("b", "B?", 1002) && !q.Ask("", "?", 1002));
+        CHECK(!q.Give(Answer::yes, &item));  // not on the screen yet
+        CHECK(q.Current(2000, &gone)->id == "a" && gone.id.empty());
+        CHECK(q.Give(Answer::no, &item) && item.id == "a" && !q.Ask("a", "A?", 3000));  // answered: never again
+        CHECK(q.Current(3000, &gone)->id == "b" && gone.id.empty());
+        CHECK(!q.Current(3000 + Questions::kShowMs, &gone) && gone.id == "b");  // ran out
+        CHECK(q.Ask("b", "B?", 60000) && q.Current(60000, nullptr)->id == "b");
+        CHECK(!q.Current(60000 + Questions::kShowMs, nullptr) && q.Ask("b", "B?", 120000));
+        CHECK(!q.Current(120000 + Questions::kStaleMs + 1, nullptr) && !q.Ask("b", "B?", 200000));  // too late, and 3 times is enough
+        for (int i = 0; i < 5; ++i) CHECK(q.Ask("n" + std::to_string(i), "?", 300000));
+        CHECK(!q.Ask("n5", "?", 300000));
+        CHECK(AskAgain(Answer::none, true) && !AskAgain(Answer::yes, false) && !AskAgain(Answer::yes, true));
+        CHECK(!AskAgain(Answer::no, true) && AskAgain(Answer::no, false) && !AskAgain(Answer::unsure, true) && AskAgain(Answer::unsure, false));
+    }
+    {  // the logos of the host's cargo in a guest's lists (numbers of the log of 2026-12-28 22:51)
+        using labelprobe::OrderIconKind;
+        CHECK(OrderIconKind(0) == 0 && OrderIconKind(0x0000000300000000ull) == 0);
+        CHECK(OrderIconKind(0x00A0030300035B7Aull) == 3 && OrderIconKind(0x00A0020200000151ull) == 2);
+        CHECK(OrderIconKind(0x00000007100005C5ull) == 7 && OrderIconKind(0x00002007100005C5ull) == 10);
+        CHECK(OrderIconKind(0x0000000600000001ull) == 9 && OrderIconKind(0x0000000E00000001ull) == 9);
+    }
     // Three bodies dropped on your spot, placed in slot order, each pushed off you and the lower slots: none closer
     // than the room to you or to another (what MakeRoom does once eased in).
     {
@@ -5783,6 +7570,30 @@ void TestThreePlayer() {
     CHECK(std::strcmp(age, "12 s") == 0);
 }
 
+void TestFootprints() {
+    using namespace footprints;
+    Walk w;
+    double p[3] = {1000, 2000, 30};
+    unsigned long long now = 1000;
+    int pieces = 0;
+    Point end{};
+    for (int i = 0; i < 1000; ++i, p[0] += 0.1, now += 16)  // 100 m on foot, a step a frame
+        if (const auto piece = w.At(p, now)) {
+            CHECK(piece->size() == kPiece);
+            if (pieces++) CHECK(piece->front().pos[0] == end.pos[0]);  // goes on where the last one ended
+            end = piece->back();
+        }
+    CHECK(pieces == 2);
+    p[0] += 500;  // a teleport: what was walked so far is a path, nothing joins the two places
+    const auto cut = w.At(p, now += 16);
+    CHECK(cut && cut->size() >= 2 && cut->back().pos[0] < 1101);
+    CHECK(!w.End());  // one point is no path
+    for (int i = 0; i < 100; ++i, p[1] += 0.1, now += 16) w.At(p, now);
+    CHECK(w.At(p, now + kGapMs + 100).has_value());  // not seen for a while
+    CHECK(PathId(3, kPieces) == PathId(3, 0) && PathId(1, 0) != PathId(2, 0));  // the newest takes the place of the oldest
+    CHECK(SlotOfPath(PathId(3, kPieces - 1)) == 3 && SlotOfPath(PathId(2, 7) | 0x03000000) == 2 && SlotOfPath(0x1234) == -1);
+}
+
 }  // namespace
 
 void TestName() {
@@ -5916,21 +7727,61 @@ void TestHeldClock() {
     CHECK(!c.Held(7.53f, 112000));
 }
 
+void TestCastRoots() {
+    using namespace castload;
+    RootIndex index;
+    std::istringstream empty;
+    CHECK(!ReadGraph(empty, index.graph) && index.graph.empty());
+    std::string raw("header");
+    RootQuery query;
+    for (int i = 0; i < 12; ++i) {
+        RootKey key{};
+        key.bytes[0] = static_cast<std::uint8_t>(20 + i);
+        key.bytes[15] = 0xff;
+        query.candidates.push_back(key);
+        if (i != 1) raw.insert(0, reinterpret_cast<const char*>(key.bytes), 16);
+    }
+    std::istringstream file(raw);
+    CHECK(ReadGraph(file, index.graph) && index.graph == raw);
+    index.Search(query);
+    CHECK(query.matches.size() == 8 && query.matches.front().bytes[0] == 20 && query.matches.back().bytes[0] == 28);
+    CHECK(index.known.size() == 9);
+    index.Search(query);
+    CHECK(index.known.size() == 9 && query.matches.size() == 8);
+    auto second = query;
+    std::reverse(second.candidates.begin(), second.candidates.end());
+    index.Search(second);
+    CHECK(second.matches.size() == 8 && second.matches.front().bytes[0] == 31);
+    CHECK(query.matches.front().bytes[0] == 20);
+    query.candidates = {query.candidates[1]};
+    index.Search(query);
+    CHECK(query.matches.empty());
+}
+
 void TestQuakeRepeat() {
     {  // The main shock after a guest's warning: only if none came in 15 s, once.
         using namespace ds2coop::quakeprobe;
-        MainShock m;
-        std::array<std::uint8_t, 16> a{}, b{};
+        ShockQueue m;
+        Resource a{}, b{}, due{};
         a[0] = 1, b[0] = 2;
-        m.Played(a, 1, false, 1000);
-        CHECK(!m.Due(1000 + kMainShockMs));  // the host's own warning: its own script goes on
-        m.Played(a, 1, true, 1000);
-        CHECK(!m.Due(999 + kMainShockMs));
-        m.Played(b, 0, true, 2000);  // another quake's
-        CHECK(m.Due(1000 + kMainShockMs) && !m.Due(1001 + kMainShockMs));
-        m.Played(a, 1, true, 1000);
-        m.Played(a, 0, false, 9000);  // it came
-        CHECK(!m.Due(1000 + kMainShockMs));
+        m.SetWorld(1);
+        CHECK(m.Played(a, 1, false, 1000) && !m.Due(1000 + kMainShockMs, due));
+        m.SetWorld(2);
+        CHECK(m.Played(a, 1, true, 1000) && m.Played(b, 1, true, 2000));
+        CHECK(!m.Played(a, 1, true, 3000) && !m.Due(999 + kMainShockMs, due));
+        CHECK(m.Due(1000 + kMainShockMs, due) && due == a);
+        CHECK(m.Played(a, 0, false, 16000) && !m.Played(a, 0, true, 16500));
+        CHECK(m.Due(17000, due) && due == b && !m.Due(17001, due));
+        m.SetWorld(3);
+        CHECK(m.Played(a, 1, true, 1000) && m.Played(b, 1, true, 1100));
+        CHECK(m.Played(a, 0, true, 5000));
+        CHECK(m.Due(17000, due) && due == b && !m.Due(17001, due));
+        m.SetWorld(4);
+        CHECK(m.Played(a, 1, true, 1000));
+        m.SetWorld(0);
+        CHECK(!m.Due(16000, due));
+        m.SetWorld(5);
+        CHECK(m.Played(a, 1, true, 1000) && !m.Due(31001, due));
     }
     using ds2coop::quakeprobe::RepeatFilter;
     using ds2coop::quakeprobe::kQuakeRepeatMs;
@@ -6089,19 +7940,27 @@ int wmain(int argc, wchar_t** argv) {
     TestInterp();
     TestPath();
     TestTruckSeats();
+    BranchChecksvehiclevariants();
     TestTruck();
     TestGear();
+    BranchCheckscargopresets();
     TestCargo();
     TestBackpack();
+    TestBackpackPlace();
+    TestMelee();
+    TestWindAndMask();
     TestPerks();
     TestAbilities();
     TestCastPowers();
+    BranchChecksvehicleliveries();
     TestDirt();
+    TestHits();
     TestMeshes();
     TestWorn();
     TestFloor();
     TestName();
     TestEnemies();
+    TestCastRoots();
     TestQuakeRepeat();
     TestHeadAxis();
     TestHourJump();
@@ -6114,6 +7973,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSceneSteps();
     TestScore();
     TestLikes();
+    BranchCheckspartyjukebox();
     TestMusic();
     TestMissionLedger();
     TestMissionRecovery();
@@ -6130,6 +7990,7 @@ int wmain(int argc, wchar_t** argv) {
     TestLinkSearch();
     TestSteam();
     TestLinkThree();
+    TestLinkFour();
     TestLinkSameAddress();
     TestLinkVersion();
     TestRepair();
@@ -6138,6 +7999,7 @@ int wmain(int argc, wchar_t** argv) {
     TestPicks();
     TestBoss();
     TestThrows();
+    BranchChecksvehiclecombat();
     TestShots();
     TestPersistenceGuards();
     TestGuestCarryTransition();
@@ -6145,8 +8007,19 @@ int wmain(int argc, wchar_t** argv) {
     TestMuleProbe();
     TestMuleHit();
     TestMules();
+    TestHolograms();
+    TestWatchers();
+    TestSpecials();
     TestPosts();
+    TestHazardSignals();
+    TestNativeHazards();
+    TestSlides();
     TestEvents();
+    TestAnimals();
+    TestCreatures();
+    TestHooks();
+    TestTruckGuns();
+    TestHeldRope();
     TestStructures();
     TestWorldList();
     TestBulk();
@@ -6154,6 +8027,8 @@ int wmain(int argc, wchar_t** argv) {
     TestFlight();
     TestWorldCopy();
     TestVisit();
+    TestTruckOwner();
+    TestStock();
     TestMaterials();
     TestStations();
     TestMarkers();
@@ -6168,6 +8043,7 @@ int wmain(int argc, wchar_t** argv) {
     TestFollowerStep();
     TestNativeCast();
     TestCastIndex();
+    BranchChecksrescuewindow();
     TestParty();
     TestOrderNotices();
     TestOrderCargo();
@@ -6175,6 +8051,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSecondCopyConfig();
     TestRoster();
     TestScenePlay();
+    TestFootprints();
     std::printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -31,7 +31,7 @@ struct RepeatFilter {
         std::uint64_t ms = 0;
         bool used = false;
     };
-    Seen seen[8];
+    Seen seen[32];  // keep both phases of overlapping warnings
     bool Allow(const std::array<std::uint8_t, 16>& guid, std::uint8_t flag, std::uint64_t now) {
         Seen* slot = nullptr;
         for (Seen& s : seen)
@@ -50,17 +50,50 @@ struct RepeatFilter {
 // The main shock after a guest's warning: that guest's script may never ask for it (logs 2026-12-24 and 12-26). It comes 4.9 to 13.3 s
 // after the warning (15 pairs, docs/re/world-events.md), so after 15 s without one the host plays it.
 inline constexpr std::uint64_t kMainShockMs = 15 * 1000;
-struct MainShock {
-    std::array<std::uint8_t, 16> guid{};
-    std::uint64_t due = 0;
-    void Played(const std::array<std::uint8_t, 16>& g, std::uint8_t flag, bool guests, std::uint64_t now) {
-        if (flag && guests) guid = g, due = now + kMainShockMs;
-        else if (!flag && g == guid) due = 0;
+using Resource = std::array<std::uint8_t, 16>;
+struct ShockQueue {
+    struct Pending {
+        Resource guid{};
+        std::uint64_t due = 0;
+    };
+    Pending pending[8]{};
+    RepeatFilter recent{};
+    std::uint32_t world = 0;
+
+    void SetWorld(std::uint32_t id) {
+        if (id != world) {
+            for (auto& item : pending) item = {};
+            recent = {};
+            world = id;
+        }
     }
-    bool Due(std::uint64_t now) {
-        if (!due || now < due) return false;
-        due = 0;
+
+    bool Played(const Resource& g, std::uint8_t flag, bool guest, std::uint64_t now) {
+        if (!recent.Allow(g, flag, now)) return false;
+        Pending* freeSlot = nullptr;
+        for (auto& item : pending) {
+            if (item.due && item.guid == g) {
+                if (!flag) item = {};
+                return true;
+            }
+            if (!item.due && !freeSlot) freeSlot = &item;
+        }
+        if (flag && guest && freeSlot) *freeSlot = {g, now + kMainShockMs};
         return true;
+    }
+
+    // Copy the resource before Start re-enters the play hook. Never replay
+    // an old warning after a long scene or a trip back to the title.
+    bool Due(std::uint64_t now, Resource& out) {
+        for (auto& item : pending) {
+            if (!item.due || now < item.due) continue;
+            const auto ready = item;
+            item = {};
+            if (now - ready.due > kMainShockMs) continue;
+            out = ready.guid;
+            return true;
+        }
+        return false;
     }
 };
 

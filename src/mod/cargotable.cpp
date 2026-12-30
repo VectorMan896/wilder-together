@@ -15,6 +15,16 @@
 #include "mod/log.hpp"
 #include "mod/orderlog.hpp"
 
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include "imgui.h"
+#include "mod/config.hpp"
+#include "mod/cargo-presets.hpp"
+#include "mod/selfcheck.hpp"
+#include "preset-panel.inc"
+
 namespace ds2coop::cargotable {
 namespace {
 
@@ -288,6 +298,24 @@ void Tick(void* player, bool ready, std::uint64_t now_ms) {
         if (Rd<std::uint32_t>(b, 0xE8) & 2) continue;  // a display copy, no piece of yours
         now.push_back({Rd<std::uint64_t>(b, 0x18), places.pieces[i].name, Rd<float>(b, 0x8C), b});
         at.push_back(places.pieces[i]);
+    }
+    if (GetTickCount64()<presets::watch_until.load()) {
+        presets::List eligible;
+        for (size_t i=0;i<now.size();++i) {
+            auto b=now[i].record;
+            auto& p=at[i];
+            const auto item=Rd<const void*>(b,0x38);
+            const auto bits=Rd<unsigned>(b,0xE8);
+            if (!item || !p.name || Rd<uint64_t>(b,0x28) || floor::OrderLinkOf(now[i].id) ||
+                (bits&0x1020)==0x1020 || (Rd<unsigned>(b,0xEC)&1) || (p.flags&net::kCargoHostPiece)) continue;
+            auto label=Text(Rd<const void*>(item,0x20));
+            for (char& ch:label) if (ch=='\r'||ch=='\n') ch=' ';
+            if (label.size()>512) label.clear();
+            float weight=Rd<float>(item,0x60);
+            eligible.push_back({p.name,p.amount,p.slot,p.stack,p.level,Rd<unsigned char>(item,0x4D),
+                std::isfinite(weight)?weight:0.f,label});
+        }
+        presets::Publish(std::move(eligible));
     }
     for (const Change& c : s_tracker.Look(now, now_ms - s_since < 5000)) {
         const net::CargoPiece* place = nullptr;

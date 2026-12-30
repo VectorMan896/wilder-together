@@ -26,6 +26,13 @@ inline constexpr std::uint32_t PartnerAppearance(std::uint32_t shown, bool room)
     return room ? shown & ~(1u << 12) : shown;
 }
 
+// Whether a body is out of sight, with everything on it: your cutscene, or its player's. Not a private-room action of theirs
+// (shower, drink, sit), which the game plays as a scene too: the body stays in the room.
+inline constexpr bool BodyHidden(bool my_scene, bool their_scene, bool in_room) { return my_scene || (their_scene && !in_room); }
+// Whether a body wears its player's character. In the private room it is Sam in the room clothes: with a character on, a room
+// action hid both (the character for the scene, Sam under it) and left the glasses in the air (public #16).
+inline constexpr bool CharacterOn(bool worn, bool in_room) { return worn && !in_room; }
+
 // ---- Baggage node ids ----
 // A body's baggage node gets bit 31 on its id and parent id so it links only with that body's nodes (real ids never
 // have it, docs: tenth test). With two bodies made from one resource, bit 31 alone links body A's node under body B's
@@ -75,6 +82,16 @@ inline constexpr double SameSpotSide(int slot, bool host) {
     const double first = host ? -1.0 : 1.0;
     return slot == 2 ? -first : first;
 }
+
+// A guest arrives where the host stands: whether it does, and how far to the host's right each guest (1 to 3) goes.
+template <class A, class B>
+bool SameSpot(const A& a, const B& b) {
+    const double d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1.0;
+}
+// After a load that put all on one spot (out of the first base, 2026-12-30): looked for until the guest walks off by itself, 15 s at most.
+inline constexpr bool StillLanding(double moved_m, unsigned long long since_load_ms) { return moved_m < 1.0 && since_load_ms < 15000; }
+inline constexpr double JoinSide(int guest) { return guest == 2 ? -1.5 : guest == 3 ? 3.0 : 1.5; }
 
 // F10 / the stand-ins: a body that follows your own pose shows it this long ago and this far to your right (negative:
 // left). Slot 1 keeps the two-player 1.5 s, 2 m right; the others stand apart and lag a little more, so three bodies

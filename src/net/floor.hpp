@@ -41,6 +41,10 @@ inline constexpr std::uint8_t kGroundFromGuest = 8;    // made for a guest's new
 // bits 5-6. Bit 4 clear: nobody in this session (a piece of the world), bits 5-6 zero.
 inline constexpr std::uint8_t kGroundHasOwner = 16;
 inline constexpr std::uint8_t kGroundStored = 0x80;  // held for the guest in a MULE post
+// kGroundStored without kGroundHeldByGuest: the piece is on the bed of the host's truck. Its place is the truck's, told anew when that
+// stands or went 20 m on.
+inline constexpr bool GroundOnBed(std::uint8_t flags) { return (flags & (kGroundStored | kGroundHeldByGuest)) == kGroundStored; }
+inline constexpr std::uint8_t kGroundBike = kGroundFromGuest;  // on a bed: a bike's, not a truck's
 inline constexpr std::uint8_t kGroundFlags = 0xFF;
 inline constexpr std::uint8_t GroundOwnerFlags(int player) {
     return player < 0 || player > 3 ? 0 : static_cast<std::uint8_t>(kGroundHasOwner | player << 5);
@@ -49,7 +53,8 @@ inline constexpr int GroundOwner(std::uint8_t flags) { return flags & kGroundHas
 
 // wear (protocol 15): the guest's game changed a lying piece's case or contents (a shot, a fall, the repair spray):
 // the claim's case / contents are the new absolute values, written onto the host's record.
-enum class ClaimOp : std::uint8_t { take = 1, drop = 2, settle = 3, new_drop = 4, gone = 5, wear = 6, store = 7, deliver = 8 };
+enum class ClaimOp : std::uint8_t { take = 1, drop = 2, settle = 3, new_drop = 4, gone = 5, wear = 6, store = 7, deliver = 8, load = 9 };
+// load: the guest put the piece it holds on the bed of the truck (a bike: terminal 1) that stands at the claim's place.
 // delivered: no claim's answer (req 0): the host's game handed in its piece from this guest's body (protocol 40).
 enum class ClaimResult : std::uint8_t { ok = 0, refused = 1, stale = 2, delivered = 3 };
 
@@ -110,7 +115,8 @@ struct FloorClaim {
     // GONE: the terminal the guest handed the piece in at (0: not a hand-in), so the host's game hands in its own
     // piece there too (protocol 18).
     // DELIVER (protocol 40): the terminal the guest opened while it holds the host's order pieces that its own game
-    // cannot hand in; the host's game hands in there what that guest carries.
+    // cannot hand in; the host's game hands in there what that guest carries. A piece on the bed of the host's truck
+    // or bike: what lies on that one too.
     // TAKE uses the same spare word for a mission ticket. Bit 31
     // requests recovery of that exact ticket instead of a new pickup.
     std::uint32_t terminal = 0;

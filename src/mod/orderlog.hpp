@@ -21,7 +21,7 @@ namespace ds2coop::orderlog {
 void Install();
 // The game thread (ReservedStartMission Do / RequestStartMission): a mission this game starts. `share`: tell the other
 // players (false for a guest's order the host-takes-orders rule refuses). The same handle twice within 30 s: once.
-void NoteStarted(std::uint64_t handle, const char* how, bool share);
+void NoteStarted(std::uint64_t handle, const char* how, bool share, bool terminal = false);
 // The title scene already has a player and a writable mission table (#93).
 // ReadGameState includes WaitOnTitle, Setup and pending load transitions in loading.
 constexpr bool WorldReady(bool player, bool known, bool loading) {
@@ -46,8 +46,8 @@ constexpr HostDone AfterHostDone(unsigned state, int terminal_pieces, int record
 // only out of menus and some time after the last scene (`quiet_ms`): longer when one was finished here lately, since its scenes
 // come in a row with gaps and the last of them may start the next order itself. A menu does not start that time again: with
 // one opened every half minute the order never started (2026-12-27 13:21 and 13:33).
-constexpr bool MayStartNext(bool other_in_progress, std::uint64_t free_ms, std::uint64_t quiet_ms, bool finished_lately) {
-    return !other_in_progress && free_ms >= 3000 && quiet_ms >= (finished_lately ? 60000u : 5000u);
+constexpr bool MayStartNext(bool other_in_progress, std::uint64_t free_ms, std::uint64_t quiet_ms, bool finished_lately, bool confirmed_terminal = false) {
+    return !other_in_progress && free_ms >= 3000 && quiet_ms >= (finished_lately && !confirmed_terminal ? 60000u : 5000u);
 }
 // Whether this game follows another player who started a story order: only one never started here. A finished one is
 // "available" again with flags 0x8000006 (2026-12-24 02:22:45: "Return Home" was started a second time), a new one has 0 or 4.
@@ -71,6 +71,25 @@ constexpr bool InBossFight(std::uint64_t lo) { return (lo & (1ull << 16 | 1ull <
 // Whether an order another player finished may be finished here now. Not in a boss fight: this game's own script finishes it
 // and shows its result. One a script finished there: this game's own script gets 20 s to do the same first.
 constexpr bool MayFinishFor(bool terminal, bool boss, std::uint64_t ms) { return !boss && (terminal || ms >= 20000); }
+// One that a compiled script of the game finished there (a "go" with kByScript): 15 of those 17 scripts also set story facts, resume the
+// scenes that wait for them or move the ship, and a finish we ask for does none of it (docs/re/party-vote.md, T19). So after the 20 s
+// this game's own stays open, for its own script to finish; FollowHostStory finishes it only when its only cargo is gone.
+// Whether it is left to the hand-in repeated here with this game's own copy of the cargo (sharedcargo.cpp), which comes some 0.2 s after the "go".
+// Finished without it, the results page counted no cargo: a C, and nothing in the career statistics (2026-12-30).
+constexpr bool LeftToHandIn(bool terminal, bool has_copy, std::uint64_t since_go_ms) { return terminal && has_copy && since_go_ms < 2500; }
+// The same for an order whose cargo every game has linked (orders::LinkedDelivery): the hand-in here waits for a menu or a record that is still made.
+// `can`: this game has records of it and nothing refused them. After that it is finished all the same: left open it blocks every story order after it,
+// and the page takes the other player's result anyway (score.cpp).
+constexpr bool WaitsForLinked(bool can, std::uint64_t since_go_ms) { return since_go_ms < (can ? 10000u : 2500u); }
+inline constexpr std::uint32_t kByScript = 2;
+constexpr bool LeavesOpen(bool script, std::uint64_t ms) { return script && ms >= 20000; }
+// The second order. A script starts it at the end of the first one's scenes and opens the route tutorial.
+inline constexpr std::uint64_t kSecondOrder = 0x0000010100000014;
+// "Return Home", the first order: a script finishes it as a player walks in, and the finish starts the story's long scene. Held until
+// the others are near and free, as before 0549e42 (281 ms to 1.2 s, 2026-12-24 and 12-26: the scene played for all); no page follows
+// it, unlike a boss order. Who is not near then keeps the order and gets the scene by walking in (public #66).
+inline constexpr std::uint64_t kReturnHome = 0x000001010000000A;
+constexpr bool HoldsFinish(std::uint64_t handle, bool terminal) { return handle == kReturnHome && !terminal; }
 // Whether a player joins the cutscene of another's hand-in: only near who handed it in (the owner, 2026-12-23: nobody is
 // moved there from far away). -1 = the distance is not known.
 constexpr double kJoinMetres = 50;
@@ -87,16 +106,21 @@ constexpr bool MayStartScene(unsigned others, unsigned there, unsigned ready, bo
     if (scene) return (others & ~there) == 0 || ms >= 60000;
     return ms >= 2000 && MayFinish(others, ready, ms);
 }
+// Whether the others are asked once more: one who joined or loaded a world since then never heard it, and was waited for in vain.
+constexpr bool AsksAgain(unsigned others, unsigned ready, std::uint64_t asked_ms) { return (others & ~ready) != 0 && asked_ms >= 5000; }
 // Any thread: true while the cutscene of an order handed in here waits for the others. HoldScene also notes that there is
 // one; call it only for the network whose next node is a cutscene.
+// Any thread: the first order's long scene is held for the others (party.cpp): first-scene counts from its start.
+void NoteSceneWaits();
 bool SceneMayWait();
 bool HoldScene();
 // Any thread: a cutscene starts here, node `node` (-1: not found) of the sequence network `network`. The first one after a
-// story order is handed in here is told to the others, with what it goes on to. `instance`: that network.
-void NoteCutscene(const std::array<std::uint8_t, 16>& network, int node, const void* instance);
+// story order is handed in here is told to the others, with what it goes on to. `instance`: that network. True for that one.
+bool NoteCutscene(const std::array<std::uint8_t, 16>& network, int node, const void* instance);
 // Game thread: this game's orders for the comparison with the host's world (worldcheck.cpp): those in progress, and the story orders that
 // are done. Never one numbered per save. Correct: brings this game's order to the host's; false: there is no way to.
 std::vector<net::TableRow> Orders();
+std::vector<net::TableRow> LostDestinations();
 bool Correct(const net::TableDiff& d, std::uint64_t now);
 // `ready`: CanSync. `world`: WorldReady.
 void Tick(std::uint64_t now, bool ready, bool world);

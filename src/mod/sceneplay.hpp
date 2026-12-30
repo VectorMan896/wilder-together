@@ -43,8 +43,8 @@ std::vector<net::SceneCaller> Callers(const void* instance);
 // The scene start hook (any thread): the node the game should start `instance` at, else `node` as it came.
 void* StartNode(void* instance, void* node);
 // Whether node `node` of the scene `key` was joined and is over: true once (the host's own hand-in at that terminal, after the
-// rest, played the joined cutscene again, 2026-12-26 23:37:09). Any thread.
-bool TakeWatched(const Key& key, int node);
+// rest, played the joined cutscene again, 2026-12-26 23:37:09). `own`: it is to play all the same (Watched). Any thread.
+bool TakeWatched(const Key& key, int node, bool own);
 void RequestSkip();          // the game's own skip: only a scene that can be skipped takes it
 void RequestStop(const Key& key);  // ends a scene started here at once
 

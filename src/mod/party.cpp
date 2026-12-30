@@ -1,15 +1,21 @@
 #include "mod/party.hpp"
+#include "mod/nativehaz.hpp"
+#include "mod/rescue.hpp"
 
 #include <windows.h>
 #include <intrin.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include "imgui.h"
+#include "mod/edition.hpp"
+#include "mod/feed.hpp"
 #include "mod/hooks.hpp"
 #include "mod/ingame.hpp"
 #include "mod/log.hpp"
@@ -17,6 +23,7 @@
 #include "mod/orderlog.hpp"
 #include "mod/sceneplay.hpp"
 #include "mod/session.hpp"
+#include "mod/travel.hpp"
 
 namespace ds2coop::party {
 namespace {
@@ -125,8 +132,8 @@ bool NoteCutscene(char* network, char* sequence) {
     for (int i = 0; nodes && i < count && i < 1024 && index < 0; ++i)
         if (Read<char*>(Read<char*>(nodes, i * 8), 0x20) == resource) index = i;
     const auto key = Read<SceneKey>(from, 0x10);
-    orderlog::NoteCutscene(key, index, network);
-    const bool again = sceneplay::TakeWatched(key, index);
+    const bool own = orderlog::NoteCutscene(key, index, network);
+    const bool again = sceneplay::TakeWatched(key, index, own || !session::PartnerConnected());
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 300)
         LOG("[scene] cutscene %s starts: network %02X%02X%02X%02X, node %d of %d", SequenceName(sequence).c_str(), key[0], key[1],
@@ -144,6 +151,47 @@ bool CutsceneNext(char* network) {
     return sequence && game::IsClass(sequence, "SequenceResource") && Read<std::uint8_t>(sequence, 0xC2) == 1;
 }
 
+// The long first scene starts for all together (StartsTogether; party-vote.md, end).
+constexpr SceneKey kLongScene{0x2C, 0x81, 0xE2, 0x3A, 0xED, 0x3A, 0x11, 0xEC, 0xAE, 0x49, 0x3C, 0x52, 0x82, 0x60, 0xBA, 0xD8};
+constexpr SceneKey kNextNetwork{0x7A, 0x9D, 0x1D, 0xC4, 0xF8, 0xDC, 0x40, 0xB9, 0xAF, 0x33, 0x0A, 0x8F, 0xA7, 0x30, 0x97, 0x68};
+std::atomic<Ms> wait_since{0}, wait_seen{0}, wait_done{0}, next_started{0};
+std::atomic<bool> others_here{false};  // everybody near is at the scene too (Tick)
+
+// The wait that began at `since`: whether this game is ready to start the scene. A start from before the last minute is another save's.
+bool Ready(Ms since, Ms now) {
+    const Ms next = next_started;
+    return ReadyForLongScene(next && next <= now && next + 60000 > since ? static_cast<long long>(now - next) : -1, now - since);
+}
+
+// This player is at the long scene: waiting for it and ready, or it has just started. Told to the others.
+bool AtLongScene(Ms now) {
+    const Ms since = wait_since;
+    return (since && now < wait_seen + 500 && Ready(since, now)) || (wait_done && now < wait_done + 3000);
+}
+
+// Whether the network's next scene is the long one and it waits for the others.
+bool HoldLongScene(char* network) {
+    if (!kSharedStory || !session::PartnerConnected() || !CutsceneNext(network)) return false;
+    auto* sequence = Read<char*>(Read<char*>(Read<char*>(Read<char*>(network, 0x78), 0), 8), 0x20);
+    if (Read<SceneKey>(sequence, 0x10) != kLongScene) return false;
+    const Ms now = GetTickCount64();
+    if (wait_done && now < wait_done + 5000) return false;  // let go: its files may still be loading
+    if (!wait_since || now > wait_seen + 2000) {
+        wait_since = now;
+        LOG("[scene] the long first scene waits for the others (a scene is %s here)", Read<void*>(network, 0x148) ? "still on" : "not on");
+        if (!others_here) feed::Post("The cutscene starts when everyone is here (60 seconds at most)");
+    }
+    wait_seen = now;
+    const Ms waited = now - wait_since;
+    if (!Ready(wait_since, now) || !StartsTogether(others_here, waited)) {
+        orderlog::NoteSceneWaits();
+        return true;
+    }
+    LOG("[scene] the long first scene starts after %llu ms, %s", waited, others_here ? "together" : "WITHOUT the others");
+    wait_done = now, wait_since = 0;
+    return false;
+}
+
 // The network's update starts its next scene and, when another scene jumped to its end in this frame ([0x619BCE8]+0x120),
 // marks the new one skipped (+0x59B at 0x48A9E5): its skip point ends it on its first frame.
 using NetworkUpdate = void(__fastcall*)(char*);
@@ -154,22 +202,42 @@ void __fastcall NetworkUpdateDetour(char* network) {
         network[0x360] = 1;
         return;
     }
+    if (HoldLongScene(network)) {
+        network[0x360] = 1;
+        return;
+    }
     auto* const node = *reinterpret_cast<void**>(network + 0x108);
     auto* const before = *reinterpret_cast<char**>(network + 0x148);
     network_original(network);
     auto* const after = *reinterpret_cast<char**>(network + 0x148);
+    // A scene gone on the frame after its start, with no skip and no jump logged (public #66, 2026-12-29 19:58:21): what the game says of it.
+    static std::atomic<char*> started{nullptr};
+    static std::atomic<unsigned long long> started_ms{0};
+    if (after && after != before) started = network, started_ms = GetTickCount64();
+    else if (started == network && !after && !Read<void*>(network, 0x128) && session::PartnerConnected()) {
+        started = nullptr;
+        if (const auto ms = GetTickCount64() - started_ms; ms < 1000)
+            LOG("[scene] a scene ended %llu ms after its start: network flags +360 %u, next nodes %d, skip request %u, last skip %llu ms ago, keep %d",
+                static_cast<unsigned long long>(ms), Read<std::uint8_t>(network, 0x360), Read<int>(network, 0x70),
+                Read<std::uint8_t>(game::Get().skip_request, 0), static_cast<unsigned long long>(GetTickCount64() - skipped_ms.load()), keep.load() ? 1 : 0);
+    }
     if (after && after != before && NoteCutscene(network, after - 0x20)) {
         // The mark the game sets itself (0x48A9E5): the scene's skip point ends it on its first frame, and its network goes on.
         if (char* scene = Outermost(after - 0x20)) scene[0x59B] = 1;
         LOG("[scene] %s was already watched with the others: skipped here", SequenceName(after - 0x20).c_str());
         return;
     }
-    if (!keep.load(std::memory_order_relaxed)) return;
     if (!after || (after == before && node == *reinterpret_cast<void**>(network + 0x108))) return;
     char* scene = Outermost(after - 0x20);
     if (!scene || !scene[0x59B]) return;
-    scene[0x59B] = 0;
     static std::atomic<int> logged{0};
+    if (!keep.load(std::memory_order_relaxed)) {
+        if (session::PartnerConnected() && logged.fetch_add(1) < 300)
+            LOG("[scene] %s is marked skipped and stays so: a skip %llu ms ago, or a load", SequenceName(scene).c_str(),
+                static_cast<unsigned long long>(GetTickCount64() - skipped_ms.load()));
+        return;
+    }
+    scene[0x59B] = 0;
     if (logged.fetch_add(1) < 300) LOG("[scene] %s was marked skipped along with the one before it: it plays", SequenceName(scene).c_str());
 }
 
@@ -315,8 +383,13 @@ Hud hud;
 
 }  // namespace
 
+void NoteSequence(const SceneKey& key) {
+    if (key == kNextNetwork) next_started = GetTickCount64();
+}
+
 void Install() {
     ReadLook();
+    rescue::Install();
     const auto& a = game::Get();
     if (!a.skip_check || !a.skip_return || !a.skip_request ||
         !hooks::Create("skip_check", a.skip_check, &Check, &original))
@@ -337,9 +410,11 @@ void Tick(void* entity, const game::GameState& w, const net::Pose& pose, Ms now)
     static int previous = -1;
     const int me = session::MyPlayer();
     const bool active = session::PartnerConnected() && me >= 0 && me < 4 && !session::Replaying();
-    if (auto* request = static_cast<volatile char*>(game::Get().skip_request); request && *request) skipped_ms = now;
+    static bool asked = false;
+    if (auto* request = static_cast<volatile char*>(game::Get().skip_request); request && NewSkip(*request != 0, asked)) skipped_ms = now;
     keep = KeepScene(active, !w.known || w.loading, now - skipped_ms.load());
     if (!active || me != previous) {
+        rescue::Reset();
         if (previous >= 0) {
             visible = false;
             host = {};
@@ -350,7 +425,7 @@ void Tick(void* entity, const game::GameState& w, const net::Pose& pose, Ms now)
         previous = active ? me : -1;
         if (!active) return;
     }
-    if (now - last < 50) return;
+    if (now - last < 50 && !AtLongScene(now)) return;
     last = now;
     Hud h;
     h.me = me;
@@ -379,7 +454,9 @@ void Tick(void* entity, const game::GameState& w, const net::Pose& pose, Ms now)
     mine.down = Down(w);
     // Without the menu's renderer this game cannot vote and skips alone: the others do not wait for it.
     mine.cinematic = w.cutscene && ingame::Ready();
+    if (AtLongScene(now)) mine.cinematic = true, mine.scene = kLongScene;
     if (pose.flags && !w.cutscene && !w.loading) mine.hp = Health(entity);
+    nativehaz::Exposure(pose.flags && !w.cutscene && !w.loading ? entity : nullptr,mine.hp,now);
     for (int i = 0; i < 4; ++i) {
         if (i != me && !session::PlayerConnected(i)) continue;
         h.names[i] = session::DisplayName(i);
@@ -395,11 +472,25 @@ void Tick(void* entity, const game::GameState& w, const net::Pose& pose, Ms now)
             h.metres[i] = std::hypot(pose.pos[0] - peer.pose.pos[0], pose.pos[1] - peer.pose.pos[1],
                                      pose.pos[2] - peer.pose.pos[2]);
     }
+    static Ms had[4] = {};  // when they were last at the long scene: one who has had it is not waited for
+    if (w.loading) std::fill(std::begin(had), std::end(had), 0);
+    bool here = true;
+    for (int i = 0; i < 4; ++i) {
+        if (i == me || !(h.connected & 1u << i)) { had[i] = 0; continue; }
+        const session::PartyPeer peer = session::ReadParty(i);
+        if (!(peer.pose.flags & Pose::kHasEntity)) had[i] = 0;  // another world since
+        if ((h.fresh & 1u << i) && h.peers[i].scene == kLongScene) { had[i] = now; continue; }
+        const double metres = orderlog::MetresFrom(i);
+        if (!had[i] && metres >= 0 && metres < 200) here = false;
+    }
+    others_here = here;
+    rescue::Tick(entity, w, pose, now, h.peers, h.fresh, h.metres, me);
     h.ballot = Tally(h.peers, h.connected, h.fresh, mine.scene);
     if (me == 0) {
-        const auto before = host.until;
+        static Tickets told{};
         mine.commit = host.Update(h.peers, h.connected, h.fresh, now);
-        if (host.until != before) LOG("[vote] host approved");
+        for (int i = 0; i < 4; ++i)
+            if (mine.commit[i] && std::exchange(told[i], mine.commit[i]) != mine.commit[i]) LOG("[vote] host approved player %d's skip", i + 1);
     }
     if (Authorized(mine, h.peers[0].commit, me)) {
         std::lock_guard lock(gate);
@@ -415,7 +506,7 @@ void Tick(void* entity, const game::GameState& w, const net::Pose& pose, Ms now)
     visible = draw;
 }
 
-bool Visible() { return visible.load(); }
+bool Visible() { return visible.load() || travel::Visible(); }
 void Withdraw() { withdraw = true; }
 void Options() {
     int tags = nametag::g_mode;
@@ -449,6 +540,8 @@ void Options() {
 }
 
 void Draw() {
+    travel::Draw();
+    rescue::Draw();
     if (!visible) return;
     Hud h;
     {

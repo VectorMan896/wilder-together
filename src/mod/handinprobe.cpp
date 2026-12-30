@@ -234,10 +234,10 @@ bool EnoughStack() {
 }
 
 // Builds `terminal`'s list with only the bodies' nodes as carriers (our own call: the detour leaves it alone).
-bool BuildFromBodies(std::uint32_t terminal, void* list) {
+bool BuildFromBodies(std::uint32_t terminal, void* list, void* vehicle = nullptr) {
     const unsigned long me = GetCurrentThreadId();
     g_probe_thread = me;
-    game::SetPartnerHandIn(me);
+    game::SetPartnerHandIn(me, vehicle);
     const bool built = CallBuild(terminal, list);
     game::SetPartnerHandIn(0);
     g_probe_thread = 0;
@@ -261,13 +261,13 @@ bool HandInBusy() { return Busy(MenuList()); }
 const char* HandInBusyWhy() { return BusyWhy(MenuList()); }
 
 HandIn HandInFromBodies(std::uint32_t terminal, const std::vector<std::uint64_t>& ids, std::string* why,
-                        std::vector<std::uint64_t>* handed) {
+                        std::vector<std::uint64_t>* handed, void* vehicle, bool exact) {
     void* list = MenuList();
     if (!g_build || !g_clear || !game::Get().delivery_put_do || !game::Get().delivery_shelve)
         return *why = "an address is missing", HandIn::refused;
     if (Busy(list)) return *why = "busy (a menu, pause, cutscene or loading)", HandIn::busy;
     if (!EnoughStack()) return *why = "not enough stack", HandIn::refused;
-    if (!BuildFromBodies(terminal, list)) {
+    if (!BuildFromBodies(terminal, list, vehicle)) {
         CallClear(list);
         return *why = "the builder faulted", HandIn::refused;
     }
@@ -282,6 +282,18 @@ HandIn HandInFromBodies(std::uint32_t terminal, const std::vector<std::uint64_t>
         if (std::find(ids.begin(), ids.end(), h.id) == ids.end()) ++stranger;
     const int ready = listed;
     char b[160];
+    const char* entries = Rd<const char*>(list, 8);
+    for (int i = 0; vehicle && entries && i < n && i < 64; ++i)
+        if (const char* e = entries + static_cast<std::size_t>(i) * 0xB8; !Rd<std::uint8_t>(e, 0xAD) && Rd<std::uint8_t>(e, 0xB1) && Rd<std::uint8_t>(e, 0xB5) != 2) {
+            CallClear(list);
+            return *why = "an order is not complete with what is here", HandIn::refused;
+        }
+    if (exact && (ids.size()!=here.size() || !std::all_of(ids.begin(),ids.end(),[&](auto id) {
+        return std::count_if(here.begin(),here.end(),[&](const auto& h){return h.id==id;})==1;
+    }))) {
+        CallClear(list);
+        return *why="waiting for the exact set of linked records", HandIn::busy;
+    }
     if (n <= 0 || stranger || !ready) {
         CallClear(list);
         std::snprintf(b, sizeof(b), "not handed in: %d entr%s, %d piece(s) listed, %d not ours, %d complete or partial",

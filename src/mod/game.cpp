@@ -200,6 +200,12 @@ const Row kRows[] = {
      &g_addr.decoy_holo_ctor},
     {{"stealth_holo_ctor", "48 83 EC 28 4C 8B D2 48 85 D2 74 1D 48 8B CA E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 49 89 42 20 4D 89 1A 48 83 C4 28 C3 CC CC 40 53"},
      &g_addr.stealth_holo_ctor},
+    // Every kind of hologram device: takes the old hologram away and makes the new one at component +0x118. Only queued by its address
+    // (from each class's slot +0xD0, and the decoy's update when the picture changes), never called directly: safe to hook. docs/re/decoy-sync.md.
+    {{"hologram_project", "40 57 48 83 EC 40 48 8B F9 E8 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 48 8B 87 10 01 00 00"},
+     &g_addr.hologram_project},
+    // Looks a GUID up in the object manager's table (global 0x6266938, +0x5A8, under the lock +0x5B8). docs/re/decoy-sync.md.
+    {{"object_by_guid", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 3D ?? ?? ?? ?? 48 8B F2 48 8D 9F B8 05 00 00"}, &g_addr.object_by_guid},
     // Player action states' entry functions (vtable slot 11; each the only reference to it): docs/re/player-actions.md.
     {{"act_strike", "48 89 5C 24 10 55 56 57 48 83 EC 40 48 8B 91 98"}, &g_addr.act_strike},
     {{"act_kick", "40 53 48 83 EC 50 48 8B 91 98 00 00 00 48 8B D9"}, &g_addr.act_kick},
@@ -209,10 +215,32 @@ const Row kRows[] = {
     {{"act_aed_revive", "40 53 48 81 EC 80 00 00 00 48 8B 91 98 00 00 00 48 8B D9 C5"}, &g_addr.act_aed_revive},
     {{"act_rescue", "48 89 5C 24 18 57 48 81 EC B0 01 00 00 C5 F8 29 BC 24 90 01"}, &g_addr.act_rescue},
     {{"act_death", "4C 8B DC 49 89 73 20 55 41 54 41 55 41 56 41 57"}, &g_addr.act_death},
+    // A knock-out, frame by frame: decides after 1 s whether the player is taken away, else gets them up after 5 s. Only its vtable refers to it.
+    {{"knockout_update", "40 53 56 41 54 41 57 48 81 EC 28 02 00 00"}, &g_addr.knockout_update},
+    // Whether a knocked-out player is taken away from where they lie, and by whom. Reads only. Called, not hooked. docs/re/rescue-window.md.
+    {{"knockout_taken", "40 53 55 57 41 57 48 83 EC 38 33 DB"}, &g_addr.knockout_taken},
+    // Sets the player's health; at 0 it decides between dying and the resuscitation device. docs/re/rescue-window.md, "0 health".
+    {{"life_set", "40 57 48 83 EC 30 48 8B 81 B0 00 00 00 48 8B F9 C5 F8 29 74 24 20"}, &g_addr.life_set},
+    // DSPlayerDeathState: its frame, and whether it is over (there the device's way and the real death part).
+    {{"death_update", "40 53 48 83 EC 40 48 8B 81 90 01 00 00"}, &g_addr.death_update},
+    {{"death_ends", "40 56 57 41 55 B8 40 21 01 00 E8 ?? ?? ?? ??"}, &g_addr.death_ends},
     {{"act_drag", "48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 48 8B"}, &g_addr.act_drag},
     // World-feature watch points (docs/re/world-features.md): constructors are the only writers of their vtables.
     {{"blood_explosive_ctor", "48 83 EC 28 4C 8B C2 48 85 D2 74 28 48 8B CA E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 49 89 08 49 89 40 20 49 C7 80 10 01 00 00 00 00 00 00 48 83 C4 28 C3 CC CC CC CC CC CC CC 40 53 48 83"},
      &g_addr.blood_explosive_ctor},
+    {{"water_step", "4C 8B DC 49 89 5B 10 57 48 81 EC 90 00 00 00 48 8B 05 ?? ?? ?? ?? C4 C1 78 29 73 E8 C5 F8 28 F1"}, &g_addr.water_step},
+    {{"fire_step", "40 57 48 83 EC 40 8B 81 90 00 00 00 48 8B F9 C5 F8 57 C0 C4 E1 FB 2A C0 C5 FB 59 0D ?? ?? ?? ?? C5 F3 5A C9 C7 81 90 00"}, &g_addr.fire_step},
+    {{"hazard_condition", "40 55 48 8B EC 48 83 EC 60 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 F0 C5 F8 10 41 10 48 8B 49 20 48 8D 55 C0 C5 F8 11 45 C0 48 C7 45 D0 00 00 00 00 48 C7 45 D8 00 00 00 00 48 C7 45 E0 00 00 00 00 48 C7 45 E8 00 00 00 00 E8 ?? ?? ?? ?? 48 8B 4D F0"}, &g_addr.hazard_condition},
+    {{"fire_start_return", "0F B6 D8 C5 7B 10 2D ?? ?? ?? ?? 48 8B 8F 88 00 00 00 C5 FC 10 51 40"}, &g_addr.fire_start_return},
+    {{"fire_second_return", "C5 FA 10 47 10 C5 FA 10 57 0C 44 0F B6 F0 0F B6 47 03 88 5F 03 44 88 77 05"}, &g_addr.fire_second_return},
+    {{"water_return", "0F B6 4B 01 8B D1 84 C0 74 1B 85 C9 74 0A 83 EA 01 74 3A 83 FA 02 EB 1A"}, &g_addr.water_return},
+    {{"water_manager", "4C 8B DC 49 89 5B 10 57 48 81 EC 90 00 00 00 48 8B 05 ?? ?? ?? ?? C4 C1 78 29 73 E8 C5 F8 28 F1", 18, scan::Read::rel32}, &g_addr.water_manager},
+    {{"native_wear", "48 8B C4 55 53 56 57 41 54 41 55 41 56 48 8D 68 A1 48 81 EC D0 00 00 00 C5 F8 29 70 B8 C5 F8 29 78"}, &g_addr.native_wear},
+    {{"flood_wear_return", "E9 CF 00 00 00 48 8B 47 30 33 D2 8B 48 38 89 4F 70 48 8B CE"}, &g_addr.flood_wear_return},
+    {{"slide_step", "48 8B C4 53 48 81 EC B0 00 00 00 80 79 68 00 48 8B D9 C5 F8 29 70 E8 C5 F8 28 F1 0F 84 BD 05 00 00 80 B9 10 02 00 00 00"}, &g_addr.slide_step},
+    {{"slide_velocity", "48 89 74 24 18 57 41 56 41 57 48 83 EC 20 83 3A FF 4D 8B F8 48 8B 39 48 8B F2 4C 8B F1 0F 84 AE 00 00 00"}, &g_addr.slide_velocity},
+    {{"fire_cycle", "40 55 48 8B EC 48 83 EC 60 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 F0 C5 F8 10 41 10 48 8B 49 20 48 8D 55 C0 C5 F8 11 45 C0 48 C7 45 D0 00 00 00 00 48 C7 45 D8 00 00 00 00 48 C7 45 E0 00 00 00 00 48 C7 45 E8 00 00 00 00 E8 ?? ?? ?? ?? 34 01 FE C0 48 8B 4D F0"}, &g_addr.fire_cycle},
+    {{"fire_cycle_return", "C5 FA 10 BC 24 E8 01 00 00 C5 7B 10 4C 24 40 C5 7B 10 54 24 48 C5 7B 10 5C 24 50"}, &g_addr.fire_cycle_return},
     {{"flooding_check", "48 8B C4 48 89 58 18 48 89 70 20 55 57 41 56 48 8D 68 A1 48 81 EC 00 01"}, &g_addr.flooding_check},
     {{"damage_area_deal", "48 8B C4 41 55 48 81 EC A0 00 00 00 80 B9 29 0D"}, &g_addr.damage_area_deal},
     {{"burning_shader_ctor", "48 85 D2 74 5D 33 C9 48 8D 05 ?? ?? ?? ?? 48 89 02 48 8D 05 ?? ?? ?? ?? C5 F8 57 C0"},
@@ -537,6 +565,14 @@ const Row kRows[] = {
     {{"raw_material_system", "48 89 5C 24 10 57 48 83 EC 60 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 50 4C 8B 15 ?? ?? ?? ??", 28,
       scan::Read::rel32},
      &g_addr.raw_material_system},
+    {{"station_add", "48 89 5C 24 10 57 48 83 EC 60 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 50 4C 8B 15 ?? ?? ?? ??"}, &g_addr.station_add},
+    // The menus' picks (docs/re/stations-sync.md): queueing one 0x399930: mov rbx,[rip+manager]; Fix 0x398E90; Undo 0x399160
+    {{"menu_commands", "48 89 5C 24 08 57 48 83 EC 40 48 8B 1D ?? ?? ?? ?? B9 28 00 00 00", 13, scan::Read::rel32}, &g_addr.menu_commands},
+    {{"menu_commands_fix",
+      "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 48 89 54 24 10 57 41 54 41 55 41 56 41 57 48 83 EC 20 48 8B E9"},
+     &g_addr.menu_commands_fix},
+    {{"menu_commands_undo", "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 48 83 EC 20 44 8B F2"},
+     &g_addr.menu_commands_undo},
     {{"baggage_node_qualifies", "48 89 5C 24 10 48 89 74 24 18 48 89 4C 24 08 57 48 83 EC 20 41 8B F8 48 8B DA 41 F6 C0 04"},
      &g_addr.baggage_node_qualifies},
     {{"baggage_register", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 48 8B 35 ?? ?? ?? ?? 48 8D 4C 24 20 48 8B DA 48 8D 96 48 67 03 00"},
@@ -596,6 +632,16 @@ const Row kRows[] = {
     // Script export IsFalling 0x80DD10 (1.10.89.0).
     {{"human_is_falling", "48 83 EC 28 48 85 C9 75 07 32 C0 48 83 C4 28 C3 48 81 C1 A0 00 00 00 48 8D 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 E1 48 8B 88 B8 01 00 00 48 8B 01 48 83 C4 28 48 FF A0 B8 01 00 00"},
      &g_addr.human_is_falling},
+    // Hot springs (docs/re/hot-springs.md): the boring points' manager, read in 0xC6BAC0 (how many springs are dug).
+    {{"boring_points_global", "48 8B 05 ?? ?? ?? ?? 48 8B FA C6 02 00 C7 01 00 00 00 00 8B 58 18", 3, scan::Read::rel32}, &g_addr.boring_points_global},
+    // The call in the boring machine's start (0x130CD12) that puts its point in the set of those dug.
+    {{"guid_set_add", "33 C0 48 8D 4E 10 F2 48 0F 38 F1 47 10 8B D0 4C 8D 47 10 F2 48 0F 38 F1 57 18 81 CA 00 00 00 80 E8", 33, scan::Read::rel32}, &g_addr.guid_set_add},
+    // Hides or shows what covers a boring point; the game calls it after a load and when the place streams in.
+    {{"boring_point_cover", "40 53 57 41 56 48 83 EC 40 48 8B 9A C8 01 00 00"}, &g_addr.boring_point_cover},
+    // Every fast travel of the game goes through it: a building, a hot spring, the ship, a place (docs/re/fast-travel.md).
+    {{"fast_travel_start", "48 89 5C 24 20 55 56 57 48 8D 6C 24 B9 48 81 EC B0 00 00 00 48 8B 01 48 8B F2 48 8B D9 33 FF FF 50 10"}, &g_addr.fast_travel_start},
+    // The anchor point the ship lies at: +0x40 its object (GUID +0x10), +0x48 u16 map, +0x50 world transform.
+    {{"ship_anchor", "40 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 30 48 8B 05 ?? ?? ?? ?? 48 8B 48 10 48 8B 59 30 48 85 DB"}, &g_addr.ship_anchor},
     {{"change_area", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 4C 8B 15 ?? ?? ?? ?? 49 8B F1 48 8B 1D ?? ?? ?? ?? 41 0F B6 E8 0F B7 FA 4D 85 D2 74 11 41 80 BA A8 00 00 00 00"},
      &g_addr.change_area},
     {{"area_manager_global", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 4C 8B 15 ?? ?? ?? ?? 49 8B F1 48 8B 1D ?? ?? ?? ?? 41 0F B6 E8 0F B7 FA 4D 85 D2 74 11 41 80 BA A8 00 00 00 00",
@@ -689,6 +735,7 @@ const Row kRows[] = {
     {{"play_record_key64", "4C 8B 4F 18 48 8D 15 ?? ?? ?? ?? 8B 04 F2 8B 0C F2 83 E0 07", 7, scan::Read::rel32},
      &g_addr.play_record_key64},
     // A finished order's score, shared (party-vote.md, step 4, 2026-12-24).
+    {{"result_menu", "4C 8B DC 55 53 56 57 41 57 49 8D AB B8 FE FF FF 48 81 EC 20 02 00 00"}, &g_addr.result_menu},
     {{"order_record", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 20 48 8D 71 28"}, &g_addr.order_record},
     {{"order_rows_assign", "48 89 5C 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B 59 08 4C 8B F2 48 8B F9 48 39 1A 0F 84 ?? ?? ?? ?? "
       "41 B8 02 00 00 00 48 89 6C 24 30 48 8B D3 E8 ?? ?? ?? ?? 49 63 6E 08 3B 6F 04 0F 8E ?? ?? ?? ?? 48 89 74 24 38 "
@@ -740,13 +787,42 @@ const Row kRows[] = {
     {{"ride_on_side", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 70 48 8D 9A A8 02 00 00"}, &g_addr.ride_on_side},
     {{"ride_off_side", "4C 8B DC 55 41 56 49 8D 6B A1 48 81 EC 88 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 1F"}, &g_addr.ride_off_side},
     {{"vehicle_lights", "4C 8B DC 53 48 81 EC A0 00 00 00 48 8B 41 40"}, &g_addr.vehicle_lights},
+    // The weapons on a truck and a bullet's damage (docs/re/vehicle-combat.md).
+    {{"truck_weapon_may", "48 83 EC 28 48 8B 51 10 83 BA FC 04 00 00 00"}, &g_addr.truck_weapon_may},
+    {{"truck_weapon_search", "40 55 41 56 41 57 B8 60 11 00 00"}, &g_addr.truck_weapon_search},
+    {{"weapon_resource", "48 83 EC 28 48 8D 91 64 02 00 00 48 8B 42 08 48 0B 02 75 05"}, &g_addr.weapon_resource},
+    // The hook of the sticky gun and its line (the same note).
+    {{"ammo_resource", "48 83 EC 28 48 8D 91 98 01 00 00 48 8B 42 08 48 0B 02 75 05"}, &g_addr.ammo_resource},
+    {{"hook_update", "40 55 53 56 57 41 54 48 8D AC 24 C0 FE FF FF 48 81 EC 40 02 00 00"}, &g_addr.hook_update},
+    {{"hook_move", "4C 8B DC 57 41 56 41 57 48 81 EC F0 03 00 00 C4 41 78 29 4B 98"}, &g_addr.hook_move},
+    {{"hook_points", "BA 14 00 00 00 48 8D 8F 98 05 00 00 E8"}, &g_addr.hook_points},
+    {{"bullet_damage", "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 57 48 81 EC 20 01 00 00 C5 FA 6F 05 ?? ?? ?? ?? C5 F8 59 89 50 01 00 00 4C 8B 89 20 01 00 00 48 8B DA"},
+     &g_addr.bullet_damage},
+    {{"bullet_damage_through", "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 57 48 81 EC 20 01 00 00 C5 FA 6F 05 ?? ?? ?? ?? C5 F8 59 89 50 01 00 00 4C 8B 89 20 01 00 00 48 8B F2"},
+     &g_addr.bullet_damage_through},
+    // The effect of a hit: blood, sparks (docs/re/partner-hits.md).
+    {{"life_impact", "40 53 48 83 EC 20 48 8B 4A 20 48 8B DA 48 85 C9 74 3A E8 ?? ?? ?? ?? 48 8B 48 18 44 8B 81 10 01 00 00"}, &g_addr.life_impact},
+    {{"impact_make", "48 89 5C 24 18 48 89 6C 24 20 56 57 41 56 48 81 EC B0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 A0 00 00 00 C5 F9 EF C0 33 C0 48 8D 99 48 24 00 00"},
+     &g_addr.impact_make},
+    // The swarm AI's update and the game's "object of this content id" (docs/re/chiral-creatures.md).
+    {{"swarm_ai_update", "48 8B C4 55 53 41 57 48 8D 68 A8 48 81 EC 40 01 00 00 48 89 70 18 48 8D 54 24 20 48 89 78 E0 48 8B D9"}, &g_addr.swarm_ai_update},
+    {{"object_of_id", "40 53 48 83 EC 20 48 8B 02 4C 8B C0 49 C1 F8 38 49 83 F8 39"}, &g_addr.object_of_id},
     {{"vehicle_manager_global", "4C 8B 15 ?? ?? ?? ?? 45 8B C6 48 8B 83 18 06 00 00 49 63 8A 50 79 00 00", 3, scan::Read::rel32}, &g_addr.vehicle_manager_global},
+    // The wild animals (docs/re/animals.md): from the function that writes an animal's kept state (0x1A759C0).
+    {{"animal_manager_global", "48 8B 3D ?? ?? ?? ?? 49 8B F0 49 63 E9 48 8D 5F 30", 3, scan::Read::rel32}, &g_addr.animal_manager_global},
     // A voice line starts (docs/re/voice-lines.md), an animation's sound, a footstep, where a socket of an entity is.
     {{"voice_start", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 48 8B 99 C8 00 00 00"},
      &g_addr.voice_start},
     {{"animation_sound", "48 83 EC 48 4C 8D 4A 14 C7 44 24 38 00 00 00 00"}, &g_addr.animation_sound},
     {{"footstep_event", "41 56 41 57 48 81 EC B8 02 00 00 48 8B 05 ?? ?? ?? ??"}, &g_addr.footstep_event},
     {{"locate_socket", "4C 8B DC 53 56 41 54 48 81 EC 20 01 00 00"}, &g_addr.locate_socket},
+    // The other players' footprints (docs/re/footprints.md): a player body's step mark made ready (0xE8EE40 in 1.10.89), the footprint
+    // trail's update, a path added to it and taken away, and one decal put on the ground.
+    {{"step_mark", "48 89 5C 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 40 4C 8B 55 60"}, &g_addr.step_mark},
+    {{"trail_update", "40 55 53 56 57 41 56 48 8D AC 24 80 FC FF FF"}, &g_addr.trail_update},
+    {{"trail_path_add", "48 8B C4 89 50 10 48 89 48 08 55 56"}, &g_addr.trail_path_add},
+    {{"trail_path_remove", "41 54 41 55 41 57 48 83 EC 30 4C 8B 3D ?? ?? ?? ??"}, &g_addr.trail_path_remove},
+    {{"decal_make", "48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 60 4C 8D 91 A8 00 00 00"}, &g_addr.decal_make},
     // A facial clip on a face (docs/re/skin-gaps.md, "Faces on worn characters"; 0x33B630 in 1.10.89.0).
     {{"facial_play", "40 53 48 83 EC 50 48 8B 99 98 00 00 00 C5 F8 29 74 24 30"}, &g_addr.facial_play},
     {{"dollman_link_global", "48 8B 3D ?? ?? ?? ?? 48 85 DB C6 41 38 01 48 8D 73 20 48 0F 44 F5 48 39 B7 88 00 00 00", 3,
@@ -759,6 +835,9 @@ const Row kRows[] = {
     // Placement preview update. A ladder can enter it with no +0x60 object (#127, docs/re/structures.md).
     {{"placement_preview_update", "40 56 57 48 81 EC 48 0B 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 20 0B 00 00 48 8B 05 ?? ?? ?? ?? 33 F6 48 8B F9"},
      &g_addr.placement_preview_update},
+    // Its end: its start is the same as another component's.
+    {{"strap_removal", "48 8B 8B 18 57 00 00 48 83 C4 20 5B E9", -0xBC}, &g_addr.strap_removal},
+    {{"lou_removal", "48 8B 8B 18 57 00 00 E8 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 C7 80 38 65 22 00 00 00 00 00", -0xC6}, &g_addr.lou_removal},
     {{"pod_visibility", "48 89 5C 24 18 48 89 74 24 20 48 89 54 24 10 57 48 83 EC 30 80 79 50 00 48 8B F9"}, &g_addr.pod_visibility},
     {{"weak_link_link", "40 57 48 83 EC 20 48 8B F9 48 8B 09 48 85 C9 74 5A 33 C0"}, &g_addr.weak_link_link},
     // Moves weak-link entries down an array, each linked at its new place and unlinked at the old (0x2684F0); the
@@ -772,6 +851,7 @@ const Row kRows[] = {
     {{"mission_by_handle", "40 53 48 83 EC 20 48 8B 59 10 48 89 54 24 30"}, &g_addr.mission_by_handle},
     {{"lost_order_dtor", "40 53 48 83 EC 20 48 8D 05 ?? ?? ?? ?? 48 8B D9 48 89 01 48 8D 05 ?? ?? ?? ?? 48 89 81 F0 00 00 00 48 81 C1 10 01 00 00"}, &g_addr.lost_order_dtor},
     {{"label_cargo_detail", "4C 8B DC 49 89 4B 08 55 41 56 41 57 49 8D 6B B8"}, &g_addr.label_cargo_detail},
+    {{"cargo_icon", "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B 15 ?? ?? ?? ?? 48 8B F9"}, &g_addr.cargo_icon},
     {{"label_menu_text", "48 89 5C 24 10 4C 89 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8B EC"},
      &g_addr.label_menu_text},
     {{"label_holo_names", "48 8B C4 48 89 50 10 48 89 48 08 55 53 48 8D 68 A1"}, &g_addr.label_holo_names},
@@ -835,12 +915,28 @@ const Row kRows[] = {
     {{"gazer_manager", "48 89 5C 24 08 57 48 83 EC 20 48 8B 3D ?? ?? ?? ?? 48 8B DA 48 8B CF FF 15 ?? ?? ?? ?? 84 C0 75 09 48 8B CF FF 15 ?? ?? ?? ?? 48 8B 1B",
       0x0D, scan::Read::rel32},
      &g_addr.gazer_manager},
+    // Every enemy's "receive a hit" (vtable +0x80 of DSNpcDamageComponent and eleven kinds of it): copies the hit into the component's queue.
+    // The bola gun's launch: makes the DSBolaGunRopeEntity at a transform, its shooter the gun's user. docs/re/special-weapons.md.
+    {{"npc_receive_hit", "40 53 48 81 EC 20 01 00 00 48 8B D9 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 03 48 8D 54 24 20 48 8B CB C6 84 24 1A 01 00 00 01 FF 90 A8 00 00 00"},
+     &g_addr.npc_receive_hit},
+    {{"bola_launch", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B 81 B0 05 00 00 48 8B F1 C5 F8 29 74 24 30 48 8B EA 48 8B 48 10 E8"},
+     &g_addr.bola_launch},
+    // The hunters' manager: read in what a hunter's death calls (0x1B4B600), which puts its GUID (+0x10) in the manager's list of the dead.
+    // +0x18 the living, +0x38 the dead. docs/re/watchers.md.
+    {{"hunter_manager", "40 53 48 83 EC 20 48 83 79 58 00 48 8D 59 48 75 13 48 8B 13 48 8B 0D ?? ?? ?? ?? 48 83 C2 10 E8", 0x17, scan::Read::rel32},
+     &g_addr.hunter_manager},
     {{"catcher_manager", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 1D ?? ?? ?? ?? 48 8B F2 48 8D 7B 68", 0x12, scan::Read::rel32},
      &g_addr.catcher_manager},
     {{"entity_from_id", "4C 8B 0D ?? ?? ?? ?? 4C 8B 02 49 8B C8"}, &g_addr.entity_from_id},
     {{"bandit_manager", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 48 8B 35 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 44 24 20 C5 F9 EF C0 C6 44",
       0x12, scan::Read::rel32},
      &g_addr.bandit_manager},
+    // The four functions of an NPC's walk, read in the exe 2026-12-28 (docs/re/mule-walk.md).
+    {{"npc_mover_update", "48 89 5C 24 08 57 48 83 EC 30 48 8B 01 48 8B FA 48 8B D9 FF 50 68 84 C0 0F 84 ?? ?? ?? ?? 48 8B D7 48 8B CB C5 F8 29 74 24 20"},
+     &g_addr.npc_mover_update},
+    {{"npc_mover_animated", "48 89 5C 24 10 56 48 83 EC 20 48 8B 01 48 8B F2"}, &g_addr.npc_mover_animated},
+    {{"npc_mover_graph", "48 8B C4 55 57 41 55 48 8D 6C 24 90"}, &g_addr.npc_mover_graph},
+    {{"npc_mover_matching", "4C 8B DC 53 56 48 81 EC 58 02 00 00 C4 41 78 29 43 98"}, &g_addr.npc_mover_matching},
     {{"ghostmech_manager", "48 8B 05 ?? ?? ?? ?? 4C 8B 80 30 01 00 00 48 63 80 28 01 00 00 4D 8D 1C C0 4D 3B C3 0F 84", 3,
       scan::Read::rel32},
      &g_addr.ghostmech_manager},
@@ -854,6 +950,8 @@ const Row kRows[] = {
     {{"collectible_kind", "0F B6 51 02 80 FA 3E 77 13 48 B9 F0 3F 00 00 00 00 F0 43"}, &g_addr.collectible_kind},
     {{"baggage_save_record", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 60 48 8D B2 28 01 00 00 48 8B D9"},
      &g_addr.baggage_save_record},
+    {{"baggage_fits", "48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 50 E0 FE FF B8 B0 20 01 00 E8 ?? ?? ?? ?? 48 2B E0 C5 F8 29 B4 24 A0 20 01 00 48 8B 05"},
+     &g_addr.baggage_fits},
     {{"baggage_slot_by_type", "48 89 7C 24 20 41 56 48 83 EC 20 48 63 41 28 45 33 C9 44 0F B6 F2 48 8B"},
      &g_addr.baggage_slot_by_type},
     {{"backpack_init_look", "48 83 EC 28 4C 8B C9 48 8D 51 04 41 B8 1E 00 00 00 45 33 D2"}, &g_addr.backpack_init_look},
@@ -868,6 +966,11 @@ const Row kRows[] = {
      &g_addr.backpack_set_life},
     {{"backpack_option_resource", "48 83 EC 28 48 8B 41 34 48 8D 51 2C 48 0B 02 75 05 48 83 C4 28 C3 48 89 5C 24 20 E8"},
      &g_addr.backpack_option_resource},
+    // docs/re/backpack-drop.md: the two mover switches of DSBackpackComponent. Not the whole taking off (0xF3E3F0) and
+    // putting on (0xF3EBE0), which change the local player's carrier.
+    {{"backpack_fixed_mover", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B 41 30 48 8B E9 48 8B 79 48 48 8B CF"},
+     &g_addr.backpack_fixed_mover},
+    {{"backpack_attach_mover", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 8B 81 AC 00 00 00"}, &g_addr.backpack_attach_mover},
     {{"hood_request", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 33 DB 48 8D B1 10 2D 00 00 4C 63 16 8B FA"},
      &g_addr.hood_request},
 };
@@ -1309,6 +1412,13 @@ std::uint16_t CurrentArea() {
         !ReadMemory(mgr + 0xA8, &ready, 1) || !ready || !ReadMemory(mgr + 0x50, &area, 2))
         return 0xFFFF;
     return area;
+}
+
+std::uint8_t AreaReason() {
+    char* mgr = nullptr;
+    std::uint8_t reason = 0;
+    if (g_addr.area_manager_global && ReadPointer(g_addr.area_manager_global, reinterpret_cast<void**>(&mgr)) && mgr) ReadMemory(mgr + 0xA0, &reason, 1);
+    return reason;
 }
 
 // How the baggage manager carries cargo over a map change: its settings, one per reason and target map (+0x20 u8, +0x22 u16, 0xFFFF
@@ -2094,6 +2204,41 @@ void __fastcall PodVisibilityDetour(char* component, void* message) {
     g_pod_visibility(component, message);
 }
 
+// Lou's strap keeps the first player of the game's list (+0x60), who is you for a partner's strap too, and asks that player as it goes.
+// A load removes you first, then the partner's body: the host crashed at 0xF32749 (public #66, 2026-12-29 04:50:16). Nothing is
+// left to sign off from then.
+using StrapRemovalFn = void(__fastcall*)(char*, void*);
+StrapRemovalFn g_strap_removal = nullptr;
+void __fastcall StrapRemovalDetour(char* component, void* message) {
+    void* player = nullptr;
+    if (!ReadPointer(component + 0x60, &player) || !IsA(player, ".?AVDSPlayerEntity@@")) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1) < 20) LOG("[game] a strap goes after its player %p: left alone (it crashed here)", player);
+        return;
+    }
+    g_strap_removal(component, message);
+}
+
+// Lou beside that strap (DSElevenMonthBBControllerComponent) keeps the same player at +0x470 and asks them in the same way as she goes.
+// GuardRemoval skips this for a body we remove ourselves; a load removes the body without us.
+// The player-state global +0x226538 points into your Lou (+0x770, set at 0xF32551) and the game writes through it: if she is the one that
+// goes, it is cleared as the game does (0xF32369). A partner's never is there (kPlayerSlots).
+StrapRemovalFn g_lou_removal = nullptr;
+void __fastcall LouRemovalDetour(char* component, void* message) {
+    void* player = nullptr;
+    if (!ReadPointer(component + 0x470, &player) || !IsA(player, ".?AVDSPlayerEntity@@")) {
+        char* global = nullptr;
+        void* shown = nullptr;
+        const bool yours = g_addr.player_life_global && ReadPointer(g_addr.player_life_global, reinterpret_cast<void**>(&global)) && global &&
+                           ReadPointer(global + 0x226538, &shown) && shown == component + 0x770;
+        if (yours) *reinterpret_cast<void**>(global + 0x226538) = nullptr;
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1) < 20) LOG("[game] Lou goes after her player %p: left alone (%s)", player, yours ? "your own" : "a partner's");
+        return;
+    }
+    g_lou_removal(component, message);
+}
+
 // The map's board (0x14E3B20, a job) calls a method of every entry's object: entries at [+0x30], count +0x3C, 0xA0
 // bytes each, the object at entry +0x10 (null is skipped by the game itself). An object already destroyed still has
 // its memory, with the base class's vtable (no such method) or none: DS2.exe+0x14E3BDA crashed a guest at 00:25:38 and
@@ -2158,6 +2303,10 @@ bool InstallResourceWatch() {
                          &g_build_components) &&
            (!g_addr.pod_visibility || !g_addr.dollman_link_global ||  // optional: the crash guard
             hooks::Create("pod_visibility", g_addr.pod_visibility, &PodVisibilityDetour, &g_pod_visibility) || true) &&
+           (!g_addr.strap_removal ||  // optional: the crash guard
+            hooks::Create("strap_removal", g_addr.strap_removal, &StrapRemovalDetour, &g_strap_removal) || true) &&
+           (!g_addr.lou_removal ||  // optional: the crash guard
+            hooks::Create("lou_removal", g_addr.lou_removal, &LouRemovalDetour, &g_lou_removal) || true) &&
            (!g_addr.placement_preview_update ||
             hooks::Create("placement_preview_update", g_addr.placement_preview_update, &PreviewUpdateDetour, &g_preview_update) || true) &&
            (!g_addr.map_board_update ||  // optional: the crash guard
@@ -2795,6 +2944,18 @@ void* FindEntityOfClass(const char* decorated) {
     return nullptr;
 }
 
+// The same table: a group is the kind in an id's top byte, and starts (+0x20E0) with a counter. A new entity gets its value and adds one
+// (0x171B30). The save keeps the counters (written at 0x714C70, read at 0x716070). docs/re/vehicles.md, "One owner for each truck".
+bool NextVehicleNumbers(std::array<std::uint64_t, 4>* out) {
+    std::int32_t rel = 0;
+    const char* code = static_cast<const char*>(g_addr.entity_from_id);
+    void* table = nullptr;
+    if (!code || !ReadMemory(code + 3, &rel, sizeof(rel)) || !ReadPointer(code + 7 + rel, &table) || !table) return false;
+    for (std::size_t k = 0; k < out->size(); ++k)
+        if (!ReadMemory(static_cast<const char*>(table) + 0x20E0 + (0x0D + k) * 0xE8, &(*out)[k], 8)) return false;
+    return true;
+}
+
 void* PlayerResource() {
     void* r = g_player_resource.load();
     return r && IsA(r, kPlayerResource) ? r : nullptr;
@@ -2960,7 +3121,9 @@ void RestoreEquipmentList(const PlayerSlots& saved, const char* when) {
 // was deleted (a copy's BB pod registers in YOUR manager when the partner's gear changes; removing the copy leaves it
 // null), and the game's next pass over the list (0xF67E90, 0xDBC0C0) reads null+0xA0. Each null entry is taken out
 // the game's own way (0xF5EC50: unlink, shift the rest down, count - 1), never freeing the array.
-void DropDeadEquipmentLinks() {
+// `is_copy_part`: the entries of a copy's parts too.
+static bool HeldByCopy(void* link, bool (*is_copy_part)(const void*));
+static void DropEquipmentLinks(bool (*is_copy_part)(const void*)) {
     using ShiftFn = void(__fastcall*)(void* unused, void* list, int to, int from, int n);
     char* local = static_cast<char*>(LocalPlayerEntity());
     char* eqm = nullptr;
@@ -2973,7 +3136,8 @@ void DropDeadEquipmentLinks() {
     int dropped = 0;
     __try {
         for (std::int32_t i = count - 1; i >= 0; --i) {
-            if (*reinterpret_cast<void**>(list + i * 0x20)) continue;
+            void* const item = *reinterpret_cast<void**>(list + i * 0x20);
+            if (item && !(is_copy_part && HeldByCopy(item, is_copy_part))) continue;
             reinterpret_cast<WeakLinkFn>(g_addr.weak_link_unlink)(reinterpret_cast<void**>(list + i * 0x20));
             const std::int32_t n = *reinterpret_cast<std::int32_t*>(eqm + 0xCD0);
             reinterpret_cast<ShiftFn>(g_addr.weak_link_array_shift)(nullptr, list, i, i + 1, n - i - 1);
@@ -2984,9 +3148,10 @@ void DropDeadEquipmentLinks() {
         return;
     }
     if (dropped)
-        LOG("[game] your equipment manager's item list had %d entr%s whose item is gone: taken out (%d left)", dropped,
-            dropped == 1 ? "y" : "ies", count - dropped);
+        LOG("[game] your equipment manager's item list had %d entr%s whose item is gone%s: taken out (%d left)", dropped,
+            dropped == 1 ? "y" : "ies", is_copy_part ? " or a copy's" : "", count - dropped);
 }
+void DropDeadEquipmentLinks() { DropEquipmentLinks(nullptr); }
 
 // The companion links (kDollmanLinks) the same way: a copy's part made after the body (its BB pod, WearSet) links
 // itself there some frames later, outside the save/restore window; when the copy goes, the engine clears the link and
@@ -3039,11 +3204,22 @@ void GuardEquipment(bool (*is_copy_part)(const void*)) {
     char* local = static_cast<char*>(LocalPlayerEntity());
     char* eqm = nullptr;
     void* held = nullptr;
+    void* lou = nullptr;
     void* global = nullptr;
     std::int32_t count = 0;
     if (!local || !ReadPointer(local + 0x5718, reinterpret_cast<void**>(&eqm)) || !eqm ||
-        !ReadPointer(eqm + 0xBC8, &held) || !ReadMemory(eqm + 0xCD0, &count, 4))
+        !ReadPointer(eqm + 0xBC8, &held) || !ReadPointer(eqm + 0xBD0, &lou) || !ReadMemory(eqm + 0xCD0, &count, 4))
         return;
+    // Lou on the chest came without her strap: her start writes these two and one link (0xF0C2D1, 0xF0C2E7). The others are left as the
+    // game has them now: last frame's could be of a strap or pod of yours that went since.
+    if (!is_copy_part(held) && is_copy_part(lou) && g_own.eqm == eqm) {
+        for (const int i : {2, 4}) *reinterpret_cast<void**>(eqm + kEqmPod[i]) = g_own.field[i];
+        static int s_lou_logs = 0;
+        if (s_lou_logs < 20 && ++s_lou_logs) LOG("[game] a copy's Lou %p took your equipment manager's (yours %p): put back", lou, g_own.field[2]);
+        DropEquipmentLinks(is_copy_part);
+        return;
+    }
+    if (!is_copy_part(held) && is_copy_part(lou)) held = lou;
     if (g_addr.player_life_global) ReadPointer(g_addr.player_life_global, &global);
     if (!is_copy_part(held)) {  // yours: saved
         g_own.eqm = eqm;
@@ -3333,6 +3509,17 @@ bool SetEntityParent(void* child, void* parent) {
     }
     LeaveCriticalSection(lock);
     return ok;
+}
+
+bool ClearEntityParent(void* child) {
+    if (!child || !g_addr.entity_set_parent) return false;
+    using Fn = void(__fastcall*)(void*, void*, int);
+    __try {
+        reinterpret_cast<Fn>(g_addr.entity_set_parent)(child, nullptr, 0);  // as the game calls it (0x2D3FC5)
+        return true;
+    } __except (LogFault(GetExceptionInformation(), "entity_set_parent", EXCEPTION_EXECUTE_HANDLER)) {
+        return false;
+    }
 }
 
 bool AttachToHelper(void* part, const void* helper, void* parent, const void* helper2, const float* offset) {

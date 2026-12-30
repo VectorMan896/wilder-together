@@ -17,6 +17,7 @@
 #include "mod/prompts.hpp"
 #include "mod/facts.hpp"
 #include "mod/floor.hpp"
+#include "mod/footprints.hpp"
 #include "mod/crashlog.hpp"
 #include "mod/enemies.hpp"
 #include "mod/feed.hpp"
@@ -26,6 +27,7 @@
 #include "mod/ingame.hpp"
 #include "mod/labelprobe.hpp"
 #include "mod/porters.hpp"
+#include "mod/stationstock.hpp"
 #include "mod/storage.hpp"
 #include "mod/envprobe.hpp"
 #include "mod/signprobe.hpp"
@@ -40,6 +42,8 @@
 #include "mod/featureprobe.hpp"
 #include "mod/fxprobe.hpp"
 #include "mod/quakeprobe.hpp"
+#include "mod/nativehaz.hpp"
+#include "mod/slidemotion.hpp"
 #include "mod/gunbox.hpp"
 #include "mod/handprobe.hpp"
 #include "mod/scenelog.hpp"
@@ -49,8 +53,11 @@
 #include "mod/worldslot.hpp"
 #include "mod/shotprobe.hpp"
 #include "mod/shots.hpp"
+#include "mod/decoys.hpp"
+#include "mod/specials.hpp"
 #include "mod/throws.hpp"
 #include "mod/game.hpp"
+#include "mod/hookline.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/markers.hpp"
@@ -65,6 +72,9 @@
 #include "mod/abilities.hpp"
 #include "mod/likes.hpp"
 #include "mod/skinprobe.hpp"
+#include "mod/truckguns.hpp"
+#include "mod/partnerhits.hpp"
+#include "mod/swarmtargets.hpp"
 #include "mod/vehicleprobe.hpp"
 #include "mod/voice.hpp"
 #include "mod/faces.hpp"
@@ -72,6 +82,7 @@
 #include "mod/overlay.hpp"
 #include "mod/session.hpp"
 #include "mod/trace.hpp"
+#include "mod/travel.hpp"
 #include "build_id.hpp"
 #include "version.hpp"
 #include "net/join_code.hpp"
@@ -246,12 +257,20 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::featureprobe::Install();               // game states, sandstorms, decoys (#44-#50, log only)
         ds2coop::constructprobe::Install();             // placed structures, shared by the host (#30, #15)
         ds2coop::offline::Install(cfg.block_online);    // the game's own online system never signs in
+        if constexpr (ds2coop::kDevTools) {  // not in the players' edition until tested (docs/re/native-hazards.md, slides.md)
+            ds2coop::stationstock::Install();           // one stock of materials per station, the host's (public #39)
+            ds2coop::nativehaz::Install();
+            ds2coop::slides::Install();
+            ds2coop::footprints::Install();             // the other players' footprints, in their colour
+            ds2coop::specials::Install();  // the bola and the maser on the copies (public #48, docs/re/special-weapons.md)
+        }
         ds2coop::quakeprobe::Install();                 // log earthquake starts (#14, log only)
         ds2coop::scenelog::Install();                   // log room scenes and stain brushes (#27, #16, log only)
         ds2coop::fxprobe::Install();                    // log the effects that start in cutscenes (#33, log only)
         ds2coop::handprobe::Install();                  // log what puts a tool in your hand (#24, log only)
         ds2coop::gunbox::Install();                     // the case a gun is drawn out of, on the copies (#8)
         ds2coop::shots::EnableAudio(cfg.partner_shot_audio);
+        ds2coop::decoys::Install();                     // the holograms of thrown devices (public #24)
         ds2coop::throws::Install();                     // the others' grenades and rockets, without harm (public #30)
         ds2coop::combatprobe::Install();                // also the throwable maker's hook, which throws.cpp uses
         ds2coop::shotprobe::Install();                  // log fire requests (#7, log only)
@@ -259,6 +278,7 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::ingame::Install(cfg.ingame_menu);  // the co-op menu drawn inside the game (stage 2)
         ds2coop::gfxlog::Install(cfg.overlay_log);  // focus and mouse handling also run without the overlay
         ds2coop::party::Install();
+        ds2coop::travel::Install();     // fast travel: its log, and "travel together?" (public #22)
         ds2coop::music::SetTogether(cfg.listen_together);
         ds2coop::abilities::Install(cfg.power_key);  // the worn character's power on a key
         ds2coop::likes::Install(cfg.like_key);  // the likes board and the key that gives one
@@ -266,6 +286,10 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::faces::Install();      // a worn character's face moves with Sam's
         ds2coop::skinprobe::Install();  // log what Sam's body has that a worn character lacks (log only)
         ds2coop::vehicleprobe::Install();
+        ds2coop::truckguns::Install();
+        ds2coop::hookline::Install();
+        ds2coop::partnerhits::Install();
+        ds2coop::swarmtargets::Install();
         ds2coop::passenger::InstallSave();
         ds2coop::passenger::Install(), ds2coop::prompts::Install();
         ds2coop::hooks::EnableAll();

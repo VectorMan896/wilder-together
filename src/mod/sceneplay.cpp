@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -48,7 +47,7 @@ std::vector<net::SceneFact> g_facts;  // joining: what the other player's scenes
 int g_joined_node = -1;  // the node g_scene was joined at
 bool g_area = false;  // joining: the other player's hand-in connected an area
 std::atomic<bool> g_level_up{false};  // from the start of such scenes to their end
-std::map<Key, int> g_watched;  // cutscenes joined to their end: g_lock
+Watched<Key> g_watched;  // g_lock
 bool g_broken = false;  // a start or stop faulted: no more this run
 
 // "Did this terminal connect an area?": the terminal's scenes ask it and go on to the connection scenes (docs/re/area-sync.md).
@@ -294,6 +293,10 @@ void Join(const Key& key, int node, const net::SceneSteps& steps, const std::vec
     g_watch = {}, g_join = {}, g_scene = *s, g_node = at, g_joined_node = node, g_callers.clear(), g_facts.clear();
     LOG("[play] %s: joining, %.0f m away, %s; the game's own check of the node allows it", name.c_str(), s->distance,
         s->running ? "runs already" : "not running");
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_watched.Joined(key);
+    }
     FindCallers(steps, all);
     if (!g_callers.empty()) g_facts = steps.facts;
     g_level_up = false, g_area = !steps.areas.empty();
@@ -398,7 +401,7 @@ void FollowJoin(const std::vector<Scene>& all, unsigned long long now) {
             what = g_join.Played() ? "over" : "over, it never played";
             if (g_join.Played()) {
                 std::lock_guard<std::mutex> l(g_lock);
-                g_watched[g_scene.key] = g_joined_node;
+                g_watched.Over(g_scene.key, g_joined_node);
             }
             break;
     }
@@ -420,12 +423,9 @@ std::string Hex(const Key& key) {
     return hex;
 }
 
-bool TakeWatched(const Key& key, int node) {
+bool TakeWatched(const Key& key, int node, bool own) {
     std::lock_guard<std::mutex> l(g_lock);
-    const auto it = g_watched.find(key);
-    if (it == g_watched.end() || it->second != node) return false;
-    g_watched.erase(it);
-    return true;
+    return g_watched.Take(key, node, own);
 }
 
 std::vector<Scene> List() {

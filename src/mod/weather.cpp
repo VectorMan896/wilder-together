@@ -339,6 +339,11 @@ bool Rain(int player, const double pos[3], int map, unsigned long long ms) {
     return true;
 }
 
+int ActiveMap() {
+    char* mgr=Manager();
+    return mgr ? Rd<int>(mgr,kSlot) : -1;
+}
+
 bool RainHere(const double pos[3], unsigned long long ms, int* region, int* map) {
     char* mgr = Manager();
     *region = std::max(PlayerRegion(), 0);

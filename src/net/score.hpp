@@ -20,7 +20,16 @@
 namespace ds2coop::net {
 
 inline constexpr std::uint8_t kMsgScore = 35;
-inline constexpr std::size_t kScoreHeader = 100, kMaxRanks = 6, kMaxScoreRows = 27;
+inline constexpr std::size_t kScoreHeader = 196, kMaxRanks = 6, kMaxScoreRows = 25;
+using LineValue = std::array<char,16>;
+inline bool ValidLine(const LineValue& text) {
+    bool end=false;
+    for (char c:text) {
+        if (!c) end=true;
+        else if (end || !((c>='0' && c<='9') || c=='%' || c=='/' || c==' ' || c=='.' || c==',' || c==':' || c=='-')) return false;
+    }
+    return end;
+}
 inline constexpr std::uint32_t kMaxScoreLikes = 1000000;  // per category; far above any order's
 inline constexpr std::uint32_t kMaxConnection = 1000000;
 
@@ -47,6 +56,7 @@ struct Score {
     std::uint8_t carrier = 0;  // the guest whose lost cargo the sender's game handed in; 0: the sender's own
     std::uint8_t grade = 0, damage = 0;
     std::array<std::uint8_t, 16> numbers{};
+    std::array<LineValue,kMaxRanks> values{};
     std::vector<std::array<std::uint8_t, 2>> ranks;  // of the page's lines (cargo delivered, damage, time...): kind, rank
     std::vector<ScoreRow> rows;
     std::uint32_t world = 0;  // set by the session

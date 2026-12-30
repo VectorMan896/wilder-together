@@ -11,6 +11,7 @@
 #include "mod/enemies.hpp"
 #include "mod/bodyparts.hpp"
 #include "mod/suits.hpp"
+#include "mod/footprints.hpp"
 #include "mod/ingame.hpp"
 #include "mod/inspector.hpp"
 
@@ -34,16 +35,23 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/music.hpp"
+#include "mod/cargo-presets.hpp"
 #include "mod/likes.hpp"
 #include "mod/nametag.hpp"
 #include "mod/truckseats.hpp"
 #include "mod/skinprobe.hpp"
+#include "mod/session.hpp"
+#include "mod/party-jukebox.hpp"
+#include <random>
 #include "mod/party.hpp"
+#include "mod/rescue.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/passenger.hpp"
 #include "mod/vehicleprobe.hpp"
 #include "mod/puppet.hpp"
 #include "mod/visit.hpp"
 #include "mod/overlay.hpp"
+#include "mod/petcat.hpp"
 
 namespace ds2coop::ingame {
 namespace {
@@ -488,6 +496,88 @@ void PowerKey(const overlay::View& v) {
 
 // The Settings tab (the owner, 2026-12-23): the character you wear (remembered; its abilities will be listed here later),
 // your suit's colour, what is new after an update, and the party display.
+void PartyJukebox(bool together) {
+    if (!ImGui::CollapsingHeader("Party jukebox")) return;
+    ImGui::PushID("jukebox");
+    const auto now=music::Playing();
+    const auto songs=music::Songs();
+    auto find=[&](int id) { return std::find_if(songs.begin(),songs.end(),[&](auto& s){return s.number==id;}); };
+    auto title=[](const music::Song& s) {
+        return s.title.empty() ? "Track "+std::to_string(s.number) : s.title+"  "+s.artist;
+    };
+    if (auto it=find(now.number);it!=songs.end()) {
+        ImGui::TextWrapped("%s  %d:%02d / %d:%02d",title(*it).c_str(),now.seconds/60,now.seconds%60,it->seconds/60,it->seconds%60);
+        if (it->seconds>0) ImGui::ProgressBar(std::clamp(float(now.seconds)/float(it->seconds),0.f,1.f));
+    }
+    if (now.state==music::State::silenced) ImGui::TextDisabled("Music suspended by the game");
+    if (now.state==music::State::paused) ImGui::TextDisabled("Paused");
+    if (now.state==music::State::none) ImGui::TextDisabled("Stopped");
+    if (together && session::Active()) for (int i=0;i<net::ListenTogether::kPlayers;++i) {
+        if (i==session::MyPlayer() || !session::PlayerConnected(i)) continue;
+        net::Music peer;
+        const auto name=session::DisplayName(i);
+        if (!session::ReadMusic(i,&peer)) ImGui::TextDisabled("%s  waiting for music update",name.c_str());
+        else if (peer.state==net::MusicState::none)
+            ImGui::Text("%s  %s",name.c_str(),peer.seconds==net::kHearsOn?"ready":peer.seconds==net::kHearsNotNow?"restricted":"off / legacy");
+        else {
+            ImGui::TextWrapped("%s  %s  %s",name.c_str(),peer.title.c_str(),peer.state==net::MusicState::paused?"paused":"playing");
+            if (peer.number==now.number && now.state==music::State::playing && peer.state==net::MusicState::playing)
+                ImGui::TextDisabled("Reported position relative to yours  %+d s",int(peer.seconds)-now.seconds);
+            else if (find(peer.number)==songs.end()) ImGui::TextDisabled("Unavailable locally");
+        }
+    }
+    static jukebox::Queue q;
+    static ImGuiTextFilter filter;
+    filter.Draw("Find song or artist");
+    if (ImGui::BeginListBox("Unlocked songs",ImVec2(-1,ImGui::GetTextLineHeightWithSpacing()*6))) {
+        for (const auto& s:songs) {
+            auto label=title(s);
+            if (!filter.PassFilter(label.c_str())) continue;
+            ImGui::PushID(s.number);
+            if (ImGui::SmallButton("+") && q.ids.size()<64) q.Add(s.number);
+            ImGui::SameLine();
+            if (ImGui::Selectable(label.c_str(),s.number==now.number)) music::Request(music::Ask::play,s.number);
+            ImGui::PopID();
+        }
+        ImGui::EndListBox();
+    }
+    ImGui::TextDisabled("Select to play or use + to queue. Play next changes the group song when linked.");
+    if (ImGui::Button("Pause")) music::Request(music::Ask::pause);
+    ImGui::SameLine();
+    if (ImGui::Button("Resume")) music::Request(music::Ask::resume);
+    ImGui::SameLine();
+    if (ImGui::Button("Stop")) music::Request(music::Ask::stop);
+    if (!q.ids.empty()) {
+        if (ImGui::Button("Play next")) {
+            int id=q.Next([&](int x){return find(x)!=songs.end();});
+            if (id) music::Request(music::Ask::play,id);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Shuffle")) {
+            static std::mt19937 rng(GetTickCount());
+            std::shuffle(q.ids.begin(),q.ids.end(),rng);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear queue")) q.ids.clear();
+        ImGui::TextDisabled("%zu / 64 queued",q.ids.size());
+        for (size_t j=0;j<q.ids.size();++j) {
+            ImGui::PushID(static_cast<int>(j));
+            bool remove=ImGui::SmallButton("Remove");
+            if (j) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Up")) std::swap(q.ids[j],q.ids[j-1]);
+            }
+            auto it=find(q.ids[j]);
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s",it==songs.end()?"Unavailable":title(*it).c_str());
+            ImGui::PopID();
+            if (remove) { q.ids.erase(q.ids.begin()+j); break; }
+        }
+    }
+    ImGui::TextWrapped("%s",music::Note().c_str());
+    ImGui::PopID();
+}
+
 void SettingsTab(const overlay::View& v, float wrap) {
     ImGui::SeparatorText("Character");
     {
@@ -548,11 +638,13 @@ void SettingsTab(const overlay::View& v, float wrap) {
 
     ImGui::SeparatorText("Music");
     bool listen = v.listen;
+    PartyJukebox(listen);
     if (ImGui::Checkbox("Listen together", &listen)) overlay::Request(overlay::Action::listen, false, {}, {}, listen);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
     ImGui::TextDisabled("The song another player starts plays for you too, and yours for them, if they have this on. Start a song yourself to choose the next one. The volume stays your own.");
     ImGui::PopTextWrapPos();
 
+    presets::Panel();
     ImGui::SeparatorText("What is new");
     bool welcome = v.welcome;
     if (ImGui::Checkbox("Show what is new after an update", &welcome))
@@ -659,6 +751,8 @@ void DebugTab(const overlay::View& v, float wrap) {
                 if (ImGui::SliderFloat("##wetness", &wet, 0.f, 1.f, "%.2f")) skinprobe::SetWetTest(wet);
             }
         }
+        if (bool on = footprints::ColourTest(); ImGui::Checkbox("Footprint colours (test)", &on)) footprints::SetColourTest(on);
+        if (bool on = petcat::Wanted(); ImGui::Checkbox("Floating cat beside you (test)", &on)) petcat::SetWanted(on);
         if (changed) game::SetGearTuning(t);
         if (save) castload::RequestSaveGear();
     }
@@ -985,7 +1079,7 @@ void Frame(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
     nametag::Draw();
     truckseats::Draw();
     party::Draw();
-    if (!menu) perks::Draw(), abilities::Draw();
+    if (!menu) perks::Draw(), abilities::Draw(), selfcheck::Draw();
     if (menu) Menu(w, h);
     ImGui::Render();
 
@@ -1112,7 +1206,7 @@ void OnPresent(void* chain, UINT flags) {
         return;
     }
     if (!g_ready.exchange(true)) LOG("[ingame] the game's swapchain %p presents: the menu can open", chain);
-    if (!g_visible.load(std::memory_order_relaxed) && !party::Visible() && !nametag::Visible() && !perks::Visible() && !abilities::Visible() && !truckseats::Visible()) return;
+    if (!g_visible.load(std::memory_order_relaxed) && !party::Visible() && !rescue::Visible() && !nametag::Visible() && !perks::Visible() && !abilities::Visible() && !truckseats::Visible() && !selfcheck::Visible()) return;
     AcquireSRWLockExclusive(&g_gpu_lock);
     const bool ok = SafeFrame(static_cast<IDXGISwapChain*>(chain), queue);
     if (!ok) {
@@ -1146,6 +1240,7 @@ void OverlayMouse(const RAWMOUSE& mouse) {
 bool OnMessage(HWND w, UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
     if (msg == WM_KEYDOWN && wp == VK_BACK && !(lp & (1ll << 30)) && !Visible() &&
         party::Visible() && GetForegroundWindow() == w) party::Withdraw();
+    if (msg == WM_KEYDOWN && !(lp & (1ll << 30)) && !Visible() && GetForegroundWindow() == w && selfcheck::OnKey(static_cast<int>(wp))) return false;
     if (msg == WM_KEYDOWN && !(lp & (1ll << 30)) && !Visible() && GetForegroundWindow() == w) likes::OnKey(static_cast<int>(wp)), abilities::OnKey(static_cast<int>(wp));
     // Observe F3 without consuming it. Ignore keyboard auto-repeat and inactive windows.
     if (msg == WM_KEYDOWN && wp == VK_F3 && !(lp & (1ll << 30)) && w == GetForegroundWindow())

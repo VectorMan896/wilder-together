@@ -52,8 +52,12 @@ void OwnReceipts(bool own);
 // carries. Its parcels and materials go: an order's out of sight, for the order still needs its own, the rest deleted. Weapons, tools,
 // clothes and the backpack stay, or a guest would stand there with nothing. True once done, else call it again next frame.
 bool LeaveCopies(void* player, unsigned long long now_ms);
-// Forgets every floor map without touching the game (a new connection does this by itself).
+// Forgets every floor map without touching the game (a new connection does this by itself). Guest: before the host's world is loaded
+// (again), for nothing of the world that stands here is in it; no claim of it is sent any more.
 void Reset();
+// Host, game thread: guest `slot` asks for a copy of this world, so it has nothing of the last one any more: what it held is back on
+// the floor.
+void GuestLoadsWorld(int slot);
 // Who put a loose piece down last, by this world's record id (B+0x18): 0 the host, 1..3 a guest (net::GroundOwner);
 // -1 if not known (a piece of the world, or no session). The piece's floating label shows it with
 // the name captured at drop (porters.cpp). Any thread: a table the floor code republishes at every poll.
@@ -97,6 +101,12 @@ bool HostTracks(std::uint64_t record_id);
 // Host, frame thread, before a guest's body is removed: your pieces it carries come off it, hidden. Left on it they
 // were dropped without an entity but in the world index: crash DS2.exe+0x11D2156, 2026-12-19 22:17.
 void TakeOffBody(int slot);
+// The same, of a body's child entities: those of loose pieces hang on nothing from now on. They went with the body, their
+// records stayed on the ground without an entity: crash DS2.exe+0x11DE2B6, 2026-12-28 22:53. How many.
+int LetGoOfLoose(const std::vector<void*>& children);
+// Before a truck is removed (game thread): what is on its carrier `node` lies on the ground at `at`. Left on it, the records would stay
+// without an entity, as those on a body.
+void EmptyBed(void* node, const game::WorldTransform& at);
 // Guest: `local_id` is your copy of host piece *host_id (cargo messages mark it). Game thread.
 // Thread-safe published state for the storage menu.
 enum class StorageAccess { untracked, pending, granted };
@@ -126,5 +136,8 @@ void NoteHandedIn(std::uint64_t record_id, std::uint32_t terminal);
 void NoteTerminalOpened(std::uint32_t terminal, std::vector<std::uint64_t> offered);
 // Loose and hidden (its entity has the hidden override, or none, and it is out of the index).
 bool PieceHidden(const void* b);
+// Your copy of an order's piece another player picked up: the game's first pick-up step runs on it, so your order counts it and its marker shows
+// once it lies on the ground. False: it was counted before, or cannot be. Without the manager lock.
+bool CountPick(void* b);
 
 }  // namespace ds2coop::floor

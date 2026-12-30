@@ -8,7 +8,7 @@
 
 namespace ds2coop::worldsync {
 
-enum Source { kStructures = 0, kSigns = 1, kStations = 2 };
+enum Source { kStructures = 0, kSigns = 1, kStations = 2, kShelves = 3 };
 
 // Host, any thread: an entry's permanent id; the whole list of one source as it is now.
 std::uint32_t NewId();

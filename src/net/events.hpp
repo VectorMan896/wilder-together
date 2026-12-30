@@ -11,6 +11,14 @@
 // bytes 0, 1: the weather region and map); its place.
 // 9 a guest asks the host (mod/worldshare.cpp): flag 1 it found a corpus entry (state u32 its number), 2 it repaired a road or monorail
 //   section (state u64 its key, f32 by how much of 100).
+// 10 a fast travel (mod/travel_rules.hpp, Step): flag 0 leaves, 1 has arrived (guid: the ship's anchor point there, position: its place), 2 the
+//   sender comes along, 3 has followed (guid byte 0: the traveller), 4 the trip did not end.
+// 11 a wild animal (mod/animal_rules.hpp): flag 0 it lives near the sender (test tools), 1 the sender caught it; guid bytes 0..3 its
+//   content id, 4 its type, 5 what it became (0 ordinary cargo, 1 an order's, 2 not known), 8..11 its colour; its place.
+// 13 what goes on at a place (mod/place_rules.hpp, Step): flag 0 a hot spring was dug (guid: the game's boring point), 1 the sender bathes,
+//   2 is out again, 3 is in a sandstorm or not (state byte 0); its place.
+// 15 a swarm of chiral creatures near the sender (test tools; mod/creature_rules.hpp): flag 1 a single big one; guid bytes 0..7 its content id,
+//   8..11 its kind, 12, 13 how many, 14, 15 the map; its place.
 //   per event 104 bytes: id u16 (the sender's counter), kind u8, flag u8, guid 16 bytes (a structure: its kind in
 //   byte 0, the sender's construction id in bytes 4..7), position f64 x3, rotation f32 x9 (the world transform's),
 //   (a sign: its type in byte 0, its area in bytes 1..2; flag 0 placed, 1 removed)
@@ -28,7 +36,7 @@ inline constexpr std::uint8_t kMsgEvents = 22;
 inline constexpr std::size_t kEventSize = 104, kEventsMax = 10;
 inline constexpr unsigned kEventSends = 4;
 
-enum class EventKind : std::uint8_t { quake = 1, far_quake = 2, structure = 3, vehicle = 4, sign = 5, station = 6, gun_case = 7, power = 8, world = 9 };
+enum class EventKind : std::uint8_t { quake = 1, far_quake = 2, structure = 3, vehicle = 4, sign = 5, station = 6, gun_case = 7, power = 8, world = 9, travel = 10, animal = 11, place = 13, swarm = 15 };
 
 struct WorldEvent {
     std::uint16_t id = 0;

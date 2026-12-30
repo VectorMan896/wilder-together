@@ -61,8 +61,20 @@ bool HasBody(int slot);
 bool RemovalPending();
 // The player of this slot is in the private room and wears the room clothes there.
 bool InRoom(int slot);
+// What body `slot` really wears now, for the self checks (places.cpp).
+struct Dress {
+    bool body = false, shown = false;
+    int suit = -1, told = -1;     // on the body (-1: changing), on its player
+    int drawn = 0, hidden = 0;    // of its equipment (the cap left out): drawn, and held hidden as in the private room
+    double apart = 0;             // from where its player is
+    int cargo = 0, cargo_told = 0;  // pieces on the body, and those its player carries
+};
+Dress DressOf(int slot);
 
-// Game thread: whether `p` is a part made for a body (WearSet, Body::worn), e.g. a copy's BB pod (#80).
+// Game thread: the body of this slot does what you do (the test keys), not what a partner does.
+bool FollowsYou(int slot);
+
+// Game thread: whether `p` is a part made for a body (WearSet, Body::worn), e.g. a copy's BB pod (#80), or a creature on it.
 bool IsWornPart(const void* p);
 // The character the player of body `slot` wears over their own (#58): its resource's GUID. `scene`: the body is hidden
 // for a cutscene; `pieces`: which of Sam's things stay on it. False: none, or no body.

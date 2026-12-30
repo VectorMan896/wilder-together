@@ -36,8 +36,10 @@ enum class HandIn { done, busy, refused };
 bool HandInBusy();
 // What it waits for (null: not busy).
 const char* HandInBusyWhy();
-// *handed (optional): the records it handed in, when done.
+// *handed (optional): the records it handed in, when done. `vehicle`: the carrier node of a truck or bike whose cargo counts too, as in
+// the game's own terminal menu; the game decides whether it stands near enough. With it, only whole orders: nobody confirmed
+// anything here, and the rest of an order may still be on its way.
 HandIn HandInFromBodies(std::uint32_t terminal, const std::vector<std::uint64_t>& ids, std::string* why,
-                        std::vector<std::uint64_t>* handed = nullptr);
+                        std::vector<std::uint64_t>* handed = nullptr, void* vehicle = nullptr, bool exact = false);
 
 }  // namespace ds2coop::handinprobe

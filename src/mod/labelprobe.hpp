@@ -9,7 +9,17 @@
 //   - the menu text builder 0x155BF20 (the other caller of 0x1473960): its arguments' classes;
 //   - DSUIHoloName3DHUDLogic's update (vtable slot 10, 0x1681610): the floating holo names, their parts and owners.
 
+#include <cstdint>
+
 namespace ds2coop::labelprobe {
+
+// Which logo the game's lists give cargo of the order with this number (0x156B980); 0: none, the plain one.
+inline constexpr std::uint8_t OrderIconKind(std::uint64_t order) {
+    const auto kind = static_cast<std::uint8_t>((order >> 32) & 0x3F);
+    if (!(order & 0x1FFFFFFF) || !kind) return 0;
+    if (kind == 6 || kind == 9 || kind == 10 || (kind >= 13 && kind <= 16)) return 9;
+    return kind == 7 && ((order >> 45) & 1) ? 10 : kind;
+}
 
 // Start-up thread, before hooks::EnableAll. `on` is the ini's label_probe (false: only the menu's two). Logs which hooks are on.
 void Install(bool on);

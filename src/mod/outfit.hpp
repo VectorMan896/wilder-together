@@ -51,6 +51,7 @@ void ForgetLook();
 struct EquipLights {
     std::uint8_t exo = 0;
     bool exo_light = false, mask_light = false;
+    bool mask_open = false;  // the oxygen mask's face shield (+0x2E5B): drinking, broken or out of power
     std::uint8_t exo_wear = 0, mask_wear = 0;  // of 255
 };
 bool ReadEquipLights(void* local, EquipLights* out);

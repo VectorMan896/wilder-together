@@ -31,6 +31,10 @@ struct Finish {
     bool terminal = false;  // at the terminal here: the game raises the facility's level itself
 };
 thread_local std::optional<Finish> t_finish;
+using MenuFn=void(__fastcall*)(void*,char*);
+MenuFn originalMenu{};
+struct Recent { net::Score score; ULONGLONG at{}; };
+std::vector<Recent> recent;
 net::Score g_told;  // the last order another player finished; g_mutex
 
 std::mutex g_mutex;
@@ -89,8 +93,17 @@ void ReadPage(net::Score* s) {
     s->rows = std::move(read);
     s->numbers = Rd<std::array<std::uint8_t, 16>>(r, 0x30);
     s->damage = Rd<std::uint8_t>(r, 0x5C), s->grade = Rd<std::uint8_t>(r, 0x5D);
-    for (int i = 0; i < Lines(r); ++i) s->ranks.push_back(Rd<std::array<std::uint8_t, 2>>(r, kLines + i * kLine + kLineKind));
-    std::erase_if(s->ranks, [](const auto& k) { return k[1] > 4; });
+    for (int i=0;i<Lines(r);++i) {
+        auto offset=kLines+i*kLine;
+        auto rank=Rd<std::array<std::uint8_t,2>>(r,offset+kLineKind);
+        if (rank[1]>4) continue;
+        auto& text=s->values[s->ranks.size()];
+        auto* chars=Rd<const char*>(r,offset+0x10);
+        for (std::size_t j=0;j<text.size();++j)
+            if (!(text[j]=Rd<char>(chars,j))) break;
+        if (!net::ValidLine(text)) text={};
+        s->ranks.push_back(rank);
+    }
 }
 
 // The game's own copy of a row list allocates in its heap and frees the old one.
@@ -111,7 +124,19 @@ bool WriteRecord(char* r, const net::Score& s) {
     }
 }
 
-// `r`: a record just written to. The value written beside a line's rank (as "0/2") stays this game's own.
+// Only bounded numeric line values cross the link. Decima owns the strings.
+void SetValue(char* line,const net::LineValue& value) {
+    const auto& a=game::Get();
+    if (!value[0] || !a.string_from_chars || !a.string_release || !a.string_assign) return;
+    void* tmp=nullptr;
+    __try {
+        reinterpret_cast<void*(*)(void**,const char*,int)>(a.string_from_chars)(&tmp,value.data(),static_cast<int>(std::strlen(value.data())));
+        if (tmp) {
+            reinterpret_cast<void*(*)(void*,void**)>(a.string_assign)(line,&tmp);
+            reinterpret_cast<void(*)(void**)>(a.string_release)(&tmp);
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { LOG("[score] line assignment fault"); }
+}
 void WriteLines(char* r, const net::Score& s) {
     std::string lines;
     for (int i = 0; i < Lines(r); ++i) {
@@ -120,6 +145,8 @@ void WriteLines(char* r, const net::Score& s) {
             if (k[0] == static_cast<std::uint8_t>(line[0])) {
                 lines += " " + std::to_string(k[0]) + ":" + std::to_string(line[1]) + ">" + std::to_string(k[1]);
                 line[1] = static_cast<char>(k[1]);
+                SetValue(r+kLines+i*kLine+0x10,s.values[&k-s.ranks.data()]);
+                break;
             }
     }
     // Cargo that did not go through this game's hand-in counts as wholly damaged (0x13B95C0): none was asked for, then.
@@ -127,6 +154,33 @@ void WriteLines(char* r, const net::Score& s) {
     if (!had && s.delivered) *reinterpret_cast<std::int32_t*>(r + 0x18) = 0;
     LOG("[score] the page's lines of %016llX (kind:rank here>theirs):%s; pieces here %d of %d, theirs %u",
         static_cast<unsigned long long>(s.handle), lines.empty() ? " none" : lines.c_str(), had, wanted, s.delivered);
+}
+
+void Menu(void* instance,char* result) {
+    if (t_finish && result && session::PartnerConnected() &&
+        Rd<std::uint64_t>(instance,0x28)==t_finish->score.handle &&
+        Rd<std::uint64_t>(result,0)==t_finish->score.handle) {
+        auto mine=t_finish->score;
+        mine.grade=Rd<std::uint8_t>(result,0x5d);
+        const auto world=session::World();
+        net::Score best=mine;
+        bool matched=false;
+        {
+            std::lock_guard guard(g_mutex);
+            for (const auto& entry:recent) {
+                const auto& s=entry.score;
+                if (!world || world!=s.world || s.handle!=mine.handle || mine.uuid!=s.uuid ||
+                    GetTickCount64()-entry.at>30000 || s.rows.empty() || !s.delivered) continue;
+                matched=true;
+                if (net::BetterPage(s,best)) best=s;
+            }
+        }
+        // Likes already granted locally must remain unchanged for the difference calculation.
+        if (matched && net::BetterPage(best,mine) && WriteRecord(result,best)) WriteLines(result,best);
+        LOG("[score] menu %016llX peer %d grade %u -> %u local pieces %d",
+            static_cast<unsigned long long>(mine.handle),matched,mine.grade,Rd<std::uint8_t>(result,0x5d),Rd<int>(result,8));
+    }
+    originalMenu(instance,result);
 }
 
 bool WritePage(const net::Score& s) {
@@ -400,7 +454,7 @@ Finishing::~Finishing() {
     LogScore("finished here:", s);
     {  // a better one was told before: on the page before the game goes on to it
         std::lock_guard<std::mutex> l(g_mutex);
-        if (g_told.handle == s.handle && g_told.uuid == s.uuid && net::BetterPage(g_told, s)) WritePage(g_told);
+        if (g_told.world == session::World() && g_told.handle == s.handle && g_told.uuid == s.uuid && net::BetterPage(g_told, s)) WritePage(g_told);
     }
     if (s.carrier) LOG("[score] player %d carried this lost cargo: the likes are theirs, not yours", s.carrier + 1);
     session::QueueScore(s);
@@ -471,6 +525,8 @@ void Tick(std::uint64_t now) {
         if (!net::LostCargo(p.score.handle)) {
             std::lock_guard<std::mutex> l(g_mutex);
             g_told = p.score;
+            if (recent.size()>=32) recent.erase(recent.begin());
+            recent.push_back({p.score,GetTickCount64()});
         }
         g_theirs.push_back({std::move(p.score), p.player, now, orderlog::MetresFrom(p.player)});
     }
@@ -482,6 +538,7 @@ void Tick(std::uint64_t now) {
 
 void Install() {
     const game::Addresses& a = game::Get();
+    if (a.result_menu && a.order_rows_assign) hooks::Create("result menu",a.result_menu,Menu,&originalMenu);
     if (a.facility_add) hooks::Create("facility_add", reinterpret_cast<FacilityFn>(a.facility_add), &FacilityDetour, &g_facility);
     const bool stars = a.facility_points && a.facility_raise && a.facility_level_up && a.facility_manager_global && a.facility_record &&
                        hooks::Create("facility_points", reinterpret_cast<PointsFn>(a.facility_points), &PointsDetour, &g_points);

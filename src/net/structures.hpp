@@ -8,6 +8,7 @@
 //   in rot and state, types in guid[11..15]
 //   with bit 1 of the flag set, two more follow the points (not in the count): where the rope ends, its type the still byte and the
 //   two after it as bits 0 to 2; then the place and joint of RopeRest::extra
+//   bit 2 of the flag: its owner holds the rope again (the points are still those it lay along). Not in the host's file
 //   every placed one also has an event with flag 3, the same guid[0..9] but guid[8] = 0: rot[0] its wear, guid[11] the
 //   length of its owner's name, the name's bytes in state (24) and rot[1..3] (3 in each, as a whole number)
 //   one that takes materials (HasMaterials) also has an event with flag 4 and guid[8] = 0: state = the 6 amounts put into
@@ -29,7 +30,8 @@
 namespace ds2coop::net {
 
 inline constexpr std::uint8_t kSafehouse = 2, kPostBox = 3, kLadder = 10, kRope = 11, kBridge = 12, kRoad = 13, kChiralBridge = 15, kJumpStand = 16,
-                              kTransponder = 20, kMonorail = 25;
+                              kTransponder = 20, kMonorail = 25,
+                              kMine = 17, kMineStation = 18, kMineShelf = 27;
 
 inline constexpr std::size_t kRopePoints = 30;  // the game object's room
 struct RopePoint {
@@ -55,6 +57,7 @@ struct Structure {
     std::array<std::uint8_t, 24> state{};
     std::vector<RopePoint> points;  // an anchor's rope, in the world; empty: not known
     std::uint8_t points_flag = 0;
+    bool held = false;  // an anchor's: its owner took hold of the rope again after it lay along the points
     std::optional<RopeRest> rest;  // an anchor's; none: from an older build, or its rope was never seen moving here
     float wear = 0;     // what is left of it (DSConstructionPointComponent +0x218); 0: not known
     std::string owner;  // who placed it
@@ -114,13 +117,30 @@ bool AddedMaterials(const WorldEvent& e, Structure* where, Materials* add);  // 
 //   the event (kind station): guid[0] the kind, guid[4..7] the id, state the 6 amounts. flag 0: the host's total, 1: it leaves
 //   the list, 2: what a guest just paid
 bool MapStation(std::uint8_t kind);
-// A road or monorail section: paid for in the same way and told with the same event. Level 2 is finished, and a road can wear out.
+// A road or monorail section, or a mine: paid for in the same way and told with the same event. A road's level 2 is finished, and it can wear out.
 bool MapRoad(std::uint8_t kind);
+bool Mine(std::uint8_t kind);
+// A mine has a second count, its fuel (docs/re/mines.md): what was ever put in to be mined, and how much of its worth is used up.
+// Both only grow, so what each game adds makes the same sum in any order. guid[1] is 1, guid[8..11] the used-up worth.
+// guid[2]: the host's level of a mine. A mine's shelf (test tools only): the id is its cargo node's, the amounts are its pieces and a sum of their ids.
 struct StationPay {
     std::uint8_t kind = 0, flag = 0;
     std::uint32_t id = 0;
     Materials amounts{};
+    std::uint8_t level = 0;
+    bool fuel = false;
+    std::int32_t used = 0;
 };
+struct MineFuel {
+    Materials paid{};
+    std::int32_t used = 0;
+    bool operator==(const MineFuel&) const = default;
+};
+bool Any(const MineFuel& f);
+void AddFuel(MineFuel* to, const MineFuel& add);
+void RaiseFuel(MineFuel* to, const MineFuel& at_least);
+// As CountMaterials, for both counts at once.
+MineFuel CountFuel(const MineFuel& here, MineFuel* total, MineFuel* had, bool* counted, MineFuel* gained);
 WorldEvent StationEvent(const StationPay& s);
 bool ParseStation(const WorldEvent& e, StationPay* out);
 // What each level needs in all, from level 1 on.

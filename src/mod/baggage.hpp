@@ -13,8 +13,8 @@ namespace ds2coop::game {
 // And the world index insert (0x11CD730): baggage the body's carriers drop into the world is recorded (see below).
 bool InstallBaggageGuard();
 // While `thread` (a thread id, 0 = off) runs a carrier search, the filter turns around: only the bodies' nodes
-// qualify, the local player's and vehicles do not (the partner hand-in check, handinprobe.cpp).
-void SetPartnerHandIn(unsigned long thread);
+// qualify, the local player's and vehicles do not (the partner hand-in check, handinprobe.cpp), but for the one node `vehicle`.
+void SetPartnerHandIn(unsigned long thread, void* vehicle = nullptr);
 // The same, but the bodies' nodes besides the usual ones.
 void SetSharedHandIn(unsigned long thread);
 // Set around the body's removal (F9 until the game has removed it): drops recorded meanwhile are "at removal" (as are
@@ -44,7 +44,7 @@ unsigned LabelListsHolding(const void* mgr, const void* b);
 void SetUnlabelled(std::vector<const void*> records);
 // The ids of the pieces another player carries: their order's marker is not shown, or it follows that player all the
 // time (the owner, 2026-12-27). Any thread.
-void SetUnmarked(std::vector<std::uint64_t> ids);
+void SetUnmarked(std::vector<std::uint64_t> ids, bool shared = false);  // `shared`: sharedcargo's list, beside the floor's
 // Logs every registered node, its ids, parent and children; nodes in `ours` are marked. Reads only.
 void LogBaggage(const char* when, const std::vector<void*>& ours);
 // Logs what the body's nodes hold, slot by slot (item at slot+8, weight at +0x28), next to the local player's node

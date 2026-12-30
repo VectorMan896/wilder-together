@@ -356,6 +356,8 @@ const char* HeldEntity(void* me) {
 
 void LogAnchorAim(void* player) { LogAim("yours", player ? const_cast<char*>(HeldEntity(player)) : nullptr, &g_my_aim); }
 
+void* HeldWeapon(void* player) { return player ? const_cast<char*>(HeldEntity(player)) : nullptr; }
+
 std::uint16_t HeldWeaponId(void* player) {
     const char* def = player ? Read<const char*>(HeldEntity(player), 0x2180) : nullptr;
     const auto id = def ? Read<std::uint16_t>(def, 0x20) : std::uint16_t{0};

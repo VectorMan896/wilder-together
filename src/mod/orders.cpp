@@ -9,6 +9,7 @@
 #include <mutex>
 #include <vector>
 
+#include "mod/edition.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/mission_start.hpp"
@@ -36,10 +37,12 @@ std::atomic<long> g_host_logged{0};
 bool g_order_cargo = false;  // ini order_cargo (start-up thread, read on the game thread)
 std::mutex g_shared_mu;
 std::vector<std::uint64_t> g_shared;  // under g_shared_mu
-void AddShared(std::uint64_t handle) {
+std::vector<std::uint64_t> g_replicas;
+void AddShared(std::uint64_t handle, bool replica=false) {
     std::lock_guard<std::mutex> l(g_shared_mu);
     if (std::find(g_shared.begin(), g_shared.end(), handle) == g_shared.end() && g_shared.size() < 64) {
         g_shared.push_back(handle);
+        if (replica && LinkedDelivery(handle)) g_replicas.push_back(handle);  // a placed one is seen by everyone where it lies
         LOG("[orders] %016llX is shared with split cargo (order_cargo=1)", static_cast<unsigned long long>(handle));
     }
 }
@@ -54,6 +57,9 @@ bool SharedStory(std::uint64_t handle) {
     const unsigned t = static_cast<unsigned>(handle >> 32) & 0x3F;
     return g_order_cargo && (t == 1 || t == 2);
 }
+
+// Give every terminal its own linked record. Only the accepting player gets usable cargo.
+bool SplitStory(std::uint64_t handle) { return kSharedStory && g_order_cargo && OwnCopies(handle); }
 
 // A mission handle: bits 32..37 its EDSMissionType (1 Main, 2 Sub, 3 StaticSimpleDelivery, 4 Collect, 5.. online,
 // lost, free, aid requests, beat enemy...).
@@ -93,8 +99,9 @@ std::uint64_t __fastcall DoDetour(void* cmd, void* ctx) {
         for (int i = 0; list && count > 0 && count <= 40 && i < count; ++i) {
             const auto handle = Read<std::uint64_t>(list, static_cast<std::size_t>(i) * 16);
             const bool refused = guest && !Story(handle);
+            if (!refused && g_others.load()>0) ShareFirstCargo(handle);
             orderlog::NoteStarted(handle, refused ? "accepted (refused: the host takes orders)" : "accepted at a terminal",
-                                  !refused);
+                                  !refused, !refused);
         }
     }
     if (g_on.load(std::memory_order_relaxed)) {
@@ -155,6 +162,7 @@ std::uint64_t __fastcall RequestDetour(void* ctrl, void* inst, void* params) {
             LOG("[orders] game declined start %016llX: no notice sent", static_cast<unsigned long long>(handle));
         return result;
     }
+    if (g_others.load(std::memory_order_relaxed) > 0) ShareFirstCargo(handle);
     orderlog::NoteStarted(handle, "start queued", true);
     if (!guest && g_my_player.load(std::memory_order_relaxed) == 0 && g_others.load(std::memory_order_relaxed) > 0 &&
         (!Story(handle) || SharedStory(handle)))
@@ -188,6 +196,12 @@ void Install(bool order_cargo) {
 
 void NoteSession(int my_player, int others) {
     const int was = g_my_player.exchange(my_player), was_others = g_others.exchange(others);
+    if (was_others > 0 && others == 0) {  // alone again: who comes next has a copy of this world, or starts it anew
+        std::lock_guard<std::mutex> l(g_shared_mu);
+        if constexpr (kSharedStory) g_shared.clear();  // RestoreShared finds them again
+        else std::erase(g_shared, orderlog::kSecondOrder);
+        g_replicas.clear();
+    }
     if (was != my_player || (was_others > 1) != (others > 1))
         LOG("[orders] this game is %s with %d other player(s): %s",
             my_player == 0 ? "the host" : my_player > 0 ? "a guest" : "not in a session", others,
@@ -225,7 +239,7 @@ bool StartShared(void* inst) {
             static_cast<unsigned long long>(handle));
         return false;
     }
-    const bool with_cargo = g_order_cargo && !SharedStory(handle);
+    const bool with_cargo = g_order_cargo && (!SharedStory(handle) || SplitStory(handle));
     std::uint32_t params[2] = {0, 0xFFFFFFFFu};
     bool ok = false, suppressed = false;
     __try {
@@ -248,7 +262,7 @@ bool StartShared(void* inst) {
             LOG("[orders] unavailable instance during start rollback %016llX", static_cast<unsigned long long>(handle));
         }
     }
-    if (ok && with_cargo) AddShared(handle);
+    if (ok && with_cargo) AddShared(handle, SplitStory(handle));
     LOG("[orders] the host's %s order %016llX: %s here, %s", TypeName(TypeOf(handle)),
         static_cast<unsigned long long>(handle), ok ? "start requested" : "NOT started (refused or faulted)",
         with_cargo ? "WITH its own cargo (order_cargo=1)" : "the order only, no cargo (the cargo is the host's)");
@@ -256,6 +270,24 @@ bool StartShared(void* inst) {
 }
 
 bool OrderCargoOn() { return g_order_cargo; }
+
+void ShareFirstCargo(std::uint64_t handle) {
+    if (SplitStory(handle)) AddShared(handle, handle==orderlog::kSecondOrder && g_my_player.load()>0);
+}
+
+void ResetShared() {
+    if constexpr (!kSharedStory) return;
+    std::lock_guard<std::mutex> lock(g_shared_mu);
+    g_shared.clear();
+    g_replicas.clear();
+}
+void RestoreShared(std::uint64_t handle,bool guest) {
+    if (kSharedStory && g_order_cargo) AddShared(handle,guest && LinkedDelivery(handle));
+}
+bool Replica(std::uint64_t handle) {
+    std::lock_guard<std::mutex> lock(g_shared_mu);
+    return std::find(g_replicas.begin(),g_replicas.end(),handle)!=g_replicas.end();
+}
 
 bool IsShared(std::uint64_t handle) {
     std::lock_guard<std::mutex> l(g_shared_mu);

@@ -1,4 +1,5 @@
 #include "mod/puppet.hpp"
+#include "mod/places.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -16,10 +17,13 @@
 #include "mod/baggage.hpp"
 #include "mod/castload.hpp"
 #include "mod/backpack.hpp"
+#include "mod/backpack_rules.hpp"
 #include "mod/bodies_logic.hpp"
 #include "mod/dirt.hpp"
 #include "mod/cargo.hpp"
+#include "mod/creatures.hpp"
 #include "mod/floor.hpp"
+#include "mod/footprints.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
 #include "mod/teleport.hpp"
@@ -27,14 +31,18 @@
 #include "mod/log.hpp"
 #include "mod/mute.hpp"
 #include "mod/orders.hpp"
+#include "mod/edition.hpp"
 #include "mod/motion.hpp"
 #include "mod/outfit.hpp"
 #include "mod/solid.hpp"
+#include "mod/solo_area.hpp"
 #include "mod/mirror.hpp"
 #include "mod/probe.hpp"
 #include "mod/saves.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 #include "mod/vehicleprobe.hpp"
+#include "mod/visit.hpp"
 #include "mod/weapons.hpp"
 #include "net/interp.hpp"
 #include "net/pulses.hpp"
@@ -102,6 +110,8 @@ struct Body {
                   net::WornPart pin; net::ItemLook told; };  // told: the look its part was last given
     void* worn_body = nullptr;
     ULONGLONG worn_scan_ms = 0;
+    ULONGLONG worn_quiet_ms = 0;  // last seen hidden by a scene, or a load: no part is made, removed or loaded until 3 s later
+    bool worn_quiet = false;
     std::vector<Worn> worn;
     Worn canteen;             // the body's own canteen, and what it was last pinned with
     std::vector<Worn> held;   // the copies of the cargo in its hands, the same
@@ -124,11 +134,15 @@ struct Body {
     std::vector<HeldPulse> held_pulses;
     std::vector<net::QueuedPulse> pulse_due;
     game::TagWatch tags;
+    game::MeleeWatch melee;
+    game::WindWatch wind;
+    wind::MaskChange mask;
     PulseStats pulse_stats;
     unsigned pulse_logs = 0;  // fired / ended lines, per body
     Cost cost;
 
     std::vector<void*> hidden_parts;  // HideParts
+    bool belts_off = false;           // BeltsAsBackpack
     std::vector<void*> room_hidden;   // HideRoomGear
     bool in_room = false;             // its player is in the private room, since they put the room clothes on
     game::Look room_look;             // what they wore there: kept while the customization menu tries suits on
@@ -139,7 +153,7 @@ struct Body {
     std::deque<std::pair<ULONGLONG, game::AnimVars>> anim_history;  // the last ~2 s of partner_anim (room scenes)
     ULONGLONG room_checked_ms = 0;
     bool room_parts_logged = false;         // the parts the room keeps shown, logged once per visit
-    ULONGLONG parts_checked_ms = 0;
+    ULONGLONG parts_logged_ms = 0;
     double room[2] = {0, 0};  // MakeRoom
     bool walk_through = false;  // it sits in a vehicle: not solid
     ULONGLONG room_ms = 0;
@@ -224,6 +238,8 @@ void DropPulses(Body& b, bool end_held) {
     game::ForgetPulses(b.slot);
     b.pulse_queue.Clear();
     b.tags.Stop();
+    b.melee = {};
+    b.wind = {};
 }
 
 void ResetPlayback(Body& b) {
@@ -484,8 +500,9 @@ bool CollectChildren(void* entity, int depth, std::vector<void*>& out) {
 }
 
 // While the body is hidden (a cutscene), its mesh is hidden by ModelControl but its child entities (boots, backpack,
-// its attachments, equipment) are drawn on their own: each one is hidden too, and shown again after. Checked every half
-// second while hidden (a part made later is caught too). The hidden override (flag bit 2, game::SetEntityHidden) is
+// its attachments, equipment) are drawn on their own: each one is hidden too, and shown again after. Checked every frame
+// while hidden: a part made later, or shown again by the room, the floor's cargo, a character or a power, stood in the air
+// without the body for up to half a second (public #16). The hidden override (flag bit 2, game::SetEntityHidden) is
 // used when found: the game's per-frame equipment update sets the visible bit of the backpack and its options again
 // every frame (the backpack stayed on screen in cutscenes, 2026-12-10), but never touches bit 2. Without it, the
 // visible bit (the old way, which the game undoes for those parts).
@@ -508,10 +525,9 @@ void HideParts(Body& b, bool hidden, ULONGLONG now) {
             if (std::find(now_parts.begin(), now_parts.end(), p) != now_parts.end() && HidePart(p, false)) ++shown;
         LOG("[puppet] body %d's parts shown again: %d of %zu", b.slot, shown, b.hidden_parts.size());
         b.hidden_parts.clear();
+        b.room_checked_ms = 0;  // in the room: its gear goes again in this same frame (HideRoomGear)
         return;
     }
-    if (now - b.parts_checked_ms < 500) return;
-    b.parts_checked_ms = now;
     std::vector<void*> parts;
     CollectChildren(b.body, 0, parts);
     int hid = 0, again = 0;
@@ -522,10 +538,11 @@ void HideParts(Body& b, bool hidden, ULONGLONG now) {
             else
                 ++again;  // shown again by the game: should stay 0 with the hidden override
         }
-    if (hid || again)
-        LOG("[puppet] body %d is hidden: %d of its %zu part(s) hidden too%s (%s)", b.slot, hid, parts.size(),
-            again ? ", and some the game had shown again" : "",
-            game::Get().entity_set_hidden ? "hidden override" : "visible bit");
+    if (!hid && (!again || now - b.parts_logged_ms < 500)) return;
+    b.parts_logged_ms = now;
+    LOG("[puppet] body %d is hidden: %d of its %zu part(s) hidden too%s (%s)", b.slot, hid, parts.size(),
+        again ? ", and some the game had shown again" : "",
+        game::Get().entity_set_hidden ? "hidden override" : "visible bit");
 }
 
 // The private room (2026-12-10): a player there wears suit 2 (EDSPlayerModelType PrivateRoom), or 5 (Naked) in the
@@ -641,6 +658,27 @@ void CordAsPod(Body& b) {
         static int s_logs = 0;
         if (s_logs++ < 40) LOG("[equip] body %d: the BB pod's cord %p %s, as the pod", b.slot, p, want ? "shown" : "hidden");
     }
+}
+
+// The belts between a backpack and its player: one part spans both (DSPlayerBackpackBeltComponent, down to the legs), the other is what
+// hangs on the backpack itself. The game shows the second instead of the first while the backpack is off ([R], 2026-12-28 22:30:31.891);
+// on a copy the first was drawn out to where the backpack stood. Each frame while it is off, and once when it is on again. The first by
+// the hidden override: the game set its visible bit again every frame (22:52:30).
+void BeltsAsBackpack(Body& b, bool off) {
+    if (!b.body || (!off && !b.belts_off)) return;
+    std::vector<void*> parts;
+    CollectChildren(b.body, 0, parts);
+    for (void* p : parts) {
+        const bool belt = game::FindComponent(p, "DSPlayerBackpackBeltComponent") != nullptr;
+        if (!belt && !game::FindComponent(p, "DSPlayerBackpackHookComponent")) continue;
+        const bool want = belt != off;
+        if ((belt ? PartShown(p) : game::EntityVisible(p)) == want) continue;
+        if (!(belt ? HidePart(p, off) : game::SetEntityVisible(p, want))) continue;
+        static int s_logs = 0;
+        if (s_logs++ < 40) LOG("[backpack] body %d: its %s %p %s, its backpack is %s", b.slot, belt ? "belts" : "loose belts", p, want ? "shown" : "hidden", off ? "off" : "on");
+    }
+    b.belts_off = off;
+    if (!off) b.room_checked_ms = 0;  // on again in the room: hidden there with the backpack
 }
 
 // Each slot has its own PlayerGame (Player::SetEntity binds one entity; a second body on one Player would unbind
@@ -779,6 +817,7 @@ void Remove(Body& b) {
             children.size());
         return;
     }
+    if (floor::LetGoOfLoose(children)) children.clear(), CollectChildren(b.body, 0, children);  // cargo on the ground stays there
     LOG("[puppet] body %d has %zu child entities", b.slot, children.size());
     // The engine removes them with the body, in its own order, once they have bit 10 (most do not: they would stay in
     // the world). Not removed by us: the removal of one, run outside the body's guard, can clear the local player's
@@ -816,6 +855,7 @@ void Remove(Body& b) {
     }
     b.worn.clear();
     b.worn_body = nullptr;
+    b.mask = {};
     game::SetBodyMover(b.slot, nullptr);
     game::StopMirror(b.body, false);
     ResetPlayback(b);
@@ -974,13 +1014,20 @@ const char* g_join_last_why = nullptr;
 
 const char* PartnerName(int slot);
 
+bool InOwnPlace() {
+    const auto s = game::ReadGameState();
+    return solo::OwnPlace(game::CurrentArea()) || (s.known && solo::FromState(s.lo, s.hi) != solo::Mode::shared);
+}
+
 // The local player next to body slot `slot`'s player (their newest pose). `connected`: that player is connected now.
-bool GoToPartner(void* local_entity, int slot, bool connected, bool quiet = false) {
+// `side`: metres to their right.
+bool GoToPartner(void* local_entity, int slot, bool connected, bool quiet = false, double side = 1.5) {
     const Partner& pt = g_partners[bodies::ValidSlot(slot) ? slot : 1];  // a guest's slot 1: the host
     const char* why = !bodies::ValidSlot(slot) || !connected ? "no partner is connected"
                       : !pt.has_char && !pt.elsewhere         ? "the partner has no character (loading)"
                       : !local_entity || !g_ready || g_loading ? "this game is loading"
                       : g_cutscene                            ? "this game is in a cutscene"
+                      : InOwnPlace()                          ? "you are in training or a place of your own"
                       : pt.cutscene                           ? "the partner is in a cutscene"
                       : quiet && pt.elsewhere                 ? "the host is on the other continent (the Go to button takes you)"
                                                               : nullptr;
@@ -994,7 +1041,7 @@ bool GoToPartner(void* local_entity, int slot, bool connected, bool quiet = fals
     game::WorldTransform at{};
     const net::Pose& p = pt.last;
     for (int i = 0; i < 9; ++i) at.rot[i] = p.rot[i];
-    at.pos[0] = p.pos[0] + 1.5 * p.rot[0], at.pos[1] = p.pos[1] + 1.5 * p.rot[1], at.pos[2] = p.pos[2] + 0.2;
+    at.pos[0] = p.pos[0] + side * p.rot[0], at.pos[1] = p.pos[1] + side * p.rot[1], at.pos[2] = p.pos[2] + 0.2;
     game::WorldTransform was{};
     game::GetWorldTransform(local_entity, &was);
     const char* failed = teleport::Go(local_entity, at, p.area);
@@ -1060,6 +1107,7 @@ void AutoBody(int slot, ULONGLONG now, void* local_entity, const PartnerIn& pin)
     }
     if (partner) {
         pt.has_char = (partner->flags & net::Pose::kHasEntity) != 0;
+        if (!pt.has_char) pt.backpack.place = {};  // loading, or on another continent: where they put it down counts no more
         if (pt.elsewhere != ((partner->flags & net::Pose::kElsewhere) != 0)) {
             pt.elsewhere = !pt.elsewhere;
             LOG("[area] %s is %s (%u)", PartnerName(slot), pt.elsewhere ? "on another continent: no body here" : "on your continent again", partner->area);
@@ -1121,6 +1169,45 @@ void HandleGoTo(ULONGLONG now, void* local_entity, const PartnerIn (&partners)[b
             slot ? "" : " (nobody there)", len ? list : "none");
         g_join_pending = false;
         if (GoToPartner(local_entity, slot, slot && partners[slot].connected)) g_joined_once = true;
+    }
+    // The copy of the host's world puts you where the host stood when it was saved: inside them (the owner, 2026-12-28). Once per
+    // arrival, only while you share the spot: each guest gets a place of its own beside them.
+    static bool s_here = false;
+    static ULONGLONG s_aside_until = 0, s_aside_next = 0;
+    if (const bool here = visit::Here(); here != s_here) s_here = here, s_aside_until = here ? now + 60000 : 0;
+    if (s_aside_until && now >= s_aside_next) {
+        s_aside_next = now + 250;
+        const Partner& host = g_partners[1];
+        game::WorldTransform me{};
+        if (now > s_aside_until || game::PrivateRoom(game::ReadGameState())) {
+            s_aside_until = 0;
+        } else if (host.has_char && local_entity && game::GetWorldTransform(local_entity, &me)) {
+            if (!bodies::SameSpot(me.pos, host.last.pos) ||
+                GoToPartner(local_entity, 1, partners[1].connected, true, bodies::JoinSide(session::MyPlayer())))
+                s_aside_until = 0;
+        }
+    }
+    // The same after any load: every game puts its own player on the same spot.
+    static bool s_loading = false;
+    static ULONGLONG s_loaded_ms = 0, s_try_ms = 0, s_check_ms = 0;
+    static game::WorldTransform s_landed{};
+    static bool s_have_landed = false;
+    if (g_loading != s_loading) s_loading = g_loading, s_loaded_ms = g_loading ? 0 : now, s_have_landed = false;
+    game::WorldTransform me{};
+    const Partner& host = g_partners[1];
+    if ((s_loaded_ms || s_check_ms) && session::MyPlayer() > 0 && local_entity && !g_loading && !g_cutscene && host.has_char &&
+        game::GetWorldTransform(local_entity, &me)) {
+        const auto apart = [&](const auto& p) { return std::hypot(me.pos[0] - p[0], me.pos[1] - p[1], me.pos[2] - p[2]); };
+        if (!std::exchange(s_have_landed, true)) s_landed = me;
+        if (s_loaded_ms && !bodies::StillLanding(apart(s_landed.pos), now - s_loaded_ms)) s_loaded_ms = 0;
+        if (s_loaded_ms && now >= s_try_ms && bodies::SameSpot(me.pos, host.last.pos)) {
+            s_try_ms = now + 250;
+            if (GoToPartner(local_entity, 1, partners[1].connected, true, bodies::JoinSide(session::MyPlayer()))) s_loaded_ms = 0, s_check_ms = now + 1500;
+        }
+        if (s_check_ms && now >= s_check_ms) {
+            s_check_ms = 0;
+            selfcheck::Auto("load-beside", apart(host.last.pos) >= 1.0, "after a load on the host's spot: now %.1f m from them", apart(host.last.pos));
+        }
     }
     if (g_join_pending && now >= g_join_next_ms) {
         g_join_next_ms = now + 1000;
@@ -1428,7 +1515,12 @@ void WearSet(Body& b, const net::Worn& set, void* me) {
         for (Body::Worn& w : b.worn) w.pinned = false, w.told = {};
     }
     if (b.worn_body != b.body) b.worn.clear(), b.worn_body = b.body, b.worn_scan_ms = 0, b.worn_missing.clear();
-    if (now - b.worn_scan_ms >= 500 && now - b.made_ms >= 3000) {  // what the set has that the body lacks: made, or removed
+    // A scene that starts or ends holds Lou and the straps, the copies' too, and lets files go: a part removed and its file asked for as a scene
+    // was skipped crashed the game (public #66, 2026-12-30). The body is hidden meanwhile anyway.
+    const bool quiet = b.worn_quiet_ms && now - b.worn_quiet_ms < 3000;
+    if (b.worn_quiet && !quiet) selfcheck::Auto("scene-parts", true, "body %d: 3 s after a scene or load, its parts are looked at again", b.slot);
+    b.worn_quiet = quiet;
+    if (!quiet && now - b.worn_scan_ms >= 500 && now - b.made_ms >= 3000) {  // what the set has that the body lacks: made, or removed
         b.worn_scan_ms = now;
         std::vector<std::array<std::uint8_t, 16>> body_has;  // the body's own parts (not ours), by resource GUID
         {
@@ -1489,6 +1581,24 @@ void WearSet(Body& b, const net::Worn& set, void* me) {
                 LOG("[puppet] body %d wears part %s: %p, %s", b.slot, GuidText(p->guid).c_str(), w.part, hung ? "hung on the body" : "NOT hung");
             if (w.part) b.worn.push_back(w);
         }
+    }
+    if (static ULONGLONG s_lou_ms = 0; kDevTools && g_cutscene && now - s_lou_ms >= 5000) {  // a scene moved her differently in one game (2026-12-30)
+        constexpr std::array<std::uint8_t, 16> kLou{0x1F, 0x98, 0xC3, 0x1A, 0x3E, 0xF4, 0x4D, 0x15, 0x92, 0x56, 0xE9, 0x41, 0xE8, 0x77, 0x7F, 0x81};  // GuidText 154DF43E...
+        s_lou_ms = now;
+        const auto tell = [&](void* lou, const char* whose) {
+            game::WorldTransform t{};
+            std::uint64_t flags = 0;
+            if (!lou || !game::GetWorldTransform(lou, &t) || !game::ReadMemory(static_cast<char*>(lou) + 0x98, &flags, 8)) return;
+            void* on = Field(lou, 0x80);
+            LOG("[puppet] Lou in the scene, %s %p: at %.2f %.2f %.2f, on %s, flags %llX", whose, lou, t.pos[0], t.pos[1], t.pos[2],
+                on == me ? "you" : on == b.body ? "the body" : on ? "something else" : "nothing", static_cast<unsigned long long>(flags));
+        };
+        std::vector<void*> mine;
+        CollectChildren(me, 0, mine);
+        for (void* p : mine)
+            if (std::array<std::uint8_t, 16> g{}; ResourceGuid(PartResource(p), &g) && g == kLou) tell(p, "yours");
+        for (const Body::Worn& w : b.worn)
+            if (w.guid == kLou) tell(w.part, "the body's");
     }
     for (Body::Worn& w : b.worn) {  // every frame: pinned where theirs is, shown when theirs is, glowing as theirs does
         const net::WornPart* p = nullptr;
@@ -1716,6 +1826,23 @@ bool SitBody(Body& b, const net::Pose& shown, void* local, game::WorldTransform*
     return vehicle != nullptr;
 }
 
+bool NearYou(const game::WorldTransform& at, void* local_entity) {
+    game::WorldTransform me{};
+    return local_entity && game::GetWorldTransform(local_entity, &me) &&
+           std::hypot(at.pos[0] - me.pos[0], at.pos[1] - me.pos[1], at.pos[2] - me.pos[2]) < 20.0;
+}
+
+// The oxygen mask (public #28; log only): what the player wears against what the body's own ModelControl shows a moment later.
+void CheckMask(Body& b, int want, void* local_entity, ULONGLONG now) {
+    if (!b.mask.Step(want, now)) return;
+    constexpr const char* kLook[] = {"off", "on, shield closed", "on, shield open"};
+    const int shown = game::ShownMask(b.body);
+    LOG("[mask] body %d: worn: %s; shown: %s", b.slot, kLook[want], shown < 0 ? "changing or not known" : kLook[shown]);
+    selfcheck::Auto("mask-shown", shown == want, "body %d: %s", b.slot, kLook[want]);
+    if (want && shown == want && !castload::WornOver(b.body, local_entity))  // a worn character covers it
+        selfcheck::Ask("mask-shown", "The other player wears the oxygen mask: do you see it on their face?");
+}
+
 void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pulses_in) {
     game::SeatBody(b.slot, nullptr, nullptr, {});
     const ULONGLONG now = in.now;
@@ -1740,6 +1867,14 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
     // went to the whole suit and back. Once in the room clothes it keeps them until its player has left the room.
     if (fed && !follow && pt.have_suit) {
         const bool room_suit = pt.suit.suit == kRoomSuit || pt.suit.suit == kShowerSuit;
+        if (room_suit && !b.in_room) {
+            game::WorldTransform me{};
+            const bool have = local_entity && game::GetWorldTransform(local_entity, &me);
+            b.room_logged = false;  // MakeRoom says again how close you two are
+            LOG("[puppet] body %d enters the private room (suit %u, their scene %d): %.1f m from you, you are %s a private room", b.slot,
+                pt.suit.suit, pt.cutscene, have ? std::hypot(pt.last.pos[0] - me.pos[0], pt.last.pos[1] - me.pos[1], pt.last.pos[2] - me.pos[2]) : -1.0,
+                game::PrivateRoom(game::ReadGameState()) ? "in" : "not in");
+        }
         if (room_suit) b.in_room = true, b.room_look = pt.suit;
         else if (!pt.have_gear || !(pt.look.equip_shown & net::Gear::kInRoom)) b.in_room = false;
     } else {
@@ -1750,21 +1885,26 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
         game::Look mine;
         in_room = game::ReadLook(local_entity, &mine) && (mine.suit == kRoomSuit || mine.suit == kShowerSuit);
     }
+    // A bath is no room action: should the game play a scene in it, the body goes, it does not stand in the water.
+    const bool hidden = bodies::BodyHidden(g_cutscene, pt.cutscene, in_room && !places::Bathing(pt.player));
+    if (hidden || g_loading) b.worn_quiet_ms = now;
     // Its player's worn parts (issue #36): the partner's message, or yours for a test copy following you.
     if (connected && !follow ? pt.have_worn : follow && g_have_my_worn)
         WearSet(b, connected && !follow ? pt.worn : g_my_worn, local_entity);
     if (follow && !connected) SyncMeshSwitches(b, local_entity, now);
     if (connected && !follow && !g_cutscene && !pt.cutscene) ApplyPartnerMeshes(b, pt.meshes, now);
-    const bool their_scene = pt.cutscene && !in_room;
-    game::HideBody(b.body, g_cutscene || their_scene);
-    HideParts(b, g_cutscene || their_scene, now);
+    game::HideBody(b.body, hidden);
+    // The body's own state has the last word: leaving the room shows its gear again, also in the scene that plays then.
+    if (!hidden) HideParts(b, false, now);
     HideRoomGear(b, in_room, now);
+    if (hidden) HideParts(b, true, now);
     // Your cutscene, or theirs: the body is hidden where it stands, not dragged along (theirs would play the scene's
     // moves and positions in your world). Their poses meanwhile are not kept.
-    if (g_cutscene || their_scene) {
+    if (hidden) {
         DropPulses(b, true);           // hidden: nothing to play
         game::ForgetWeapons(true);     // its guns, made for the copies: out of the world too
         game::ForgetShownCargo(true);  // its cargo copies are entities of their own: off while it is hidden
+        game::ApplyFlashlight(b.body, false);  // or its light went on without it
         game::TrackBodyMotion(b.slot, nullptr);
         game::StopMirror(b.body, false);
         return;
@@ -1903,6 +2043,9 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
         const bool theirs = pt.have_backpack && connected && !follow;
         if (theirs || g_have_my_backpack)
             game::ApplyBackpack(b.body, theirs ? pt.backpack : g_my_backpack, now);
+        const bool down = backpack::PutDown(pt.backpack, theirs, in_room);
+        game::PlaceBackpack(b.body, pt.backpack.place, down, now);
+        BeltsAsBackpack(b, down);
         if (const auto* dirt = game::DirtForBody(in_room, connected, follow, pt.have_dirt ? &pt.dirt : nullptr,
                                                  g_have_my_dirt ? &g_my_dirt : nullptr))
             game::ApplyDirt(b.body, *dirt, now);
@@ -1953,6 +2096,8 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
         std::uint8_t type = pt.look.hood_type;
         if (!hood) game::ReadHood(b.body, &own_up, &type);  // not sent (an older mod): down, its own type
         game::ApplyHood(b.body, hood && pt.look.hood_up, type);
+        if constexpr (kDevTools)
+            CheckMask(b, wind::MaskLook(hood && pt.look.hood_up && type == 1, pt.look.mask_open), local_entity, now);
         if (pt.look.flags & net::Gear::kHasOdradek)
             game::ApplyScans(b.body, pt.look.scans, pt.look.flags & net::Gear::kHasScanDir ? pt.look.scan_yaw : -1);
         const bool light = (pt.look.equip_shown & net::Gear::kFlashlight) != 0;
@@ -1961,6 +2106,9 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
         bool up = false;
         std::uint8_t type = 0;
         if (game::ReadHood(local_entity, &up, &type)) game::ApplyHood(b.body, up, type);
+        game::EquipLights mine;
+        if constexpr (kDevTools)
+            if (game::ReadEquipLights(local_entity, &mine)) CheckMask(b, wind::MaskLook(up && type == 1, mine.mask_open), local_entity, now);
         std::uint8_t scans = 0;
         std::int32_t yaw = -1;
         if (game::CountScans(local_entity, &scans, &yaw)) game::ApplyScans(b.body, scans, yaw);
@@ -2002,9 +2150,18 @@ void TickBody(Body& b, FrameIn& in, const std::vector<session::PartnerPulse>& pu
             for (int i = 0; i < 3; ++i) b.drawn[i] = at.pos[i];
             b.drawn_frame = g_frame;
             game::TrackBodyMotion(b.slot, seated ? nullptr : at.pos);
+            if constexpr (kDevTools) footprints::NoteBody(b.slot, b.body, at.pos, !seated && !b.in_room, now);
             QueryPerformanceCounter(&t1);
             if (anim) game::ApplyAnimVars(b.body, *anim);
             if (anim && !following) FirePulses(b, shown_seq, now);  // after the pose's own values (Pickup_Type, ...)
+            if constexpr (kDevTools) {
+                const bool pulsed = std::any_of(b.held_pulses.begin(), b.held_pulses.end(), [](const HeldPulse& h) {
+                    return h.index == melee::kRewind && h.frames == 0;
+                });
+                if (anim) b.melee.Tick(b.slot == 1 ? "body 1" : b.slot == 2 ? "body 2" : "body 3", b.body, *anim, pulsed, now);
+                if (anim && b.wind.Tick(b.slot == 1 ? "body 1" : b.slot == 2 ? "body 2" : "body 3", b.body, *anim, now) && NearYou(at, local_entity))
+                    selfcheck::Ask("wind-shown", "There is strong wind: does the other player lean into it, the way you do?");
+            }
             if (following) game::CopyChildAnims(b.body, local_entity);
             b.tags.Tick(b.slot == 1 ? "body" : b.slot == 2 ? "body 2" : "body 3", b.body, now);
             QueryPerformanceCounter(&t2);
@@ -2412,6 +2569,7 @@ bool ReadWorn(void* me, net::Worn* out, net::MeshSet* meshes) {
             }
         }
     };
+    const bool room = game::PrivateRoom(game::ReadGameState());
     std::vector<std::pair<std::uint8_t, void*>> held;
     game::HeldEntities(me, false, &held);
     std::uint8_t n[2] = {};
@@ -2423,6 +2581,11 @@ bool ReadWorn(void* me, net::Worn* out, net::MeshSet* meshes) {
     for (void* p : parts) {
         if (out->parts.size() >= net::kMaxWornParts) break;
         if (Field(p, 0x80) != me || IsWornPart(p) || !WornCandidate(p)) continue;
+        if (game::FindComponent(p, "DSPlayerChiralCreatureComponent")) continue;  // creatures.cpp tells them
+        // The private room hangs a cap and two pairs of glasses on its player to choose from; only what is in its slot is worn (2026-12-30: the
+        // copy wore the others).
+        if (room && ((p != game::EquipmentEntity(me, 11) && game::FindComponent(p, "DSPlayerCapComponent")) ||
+                     (p != game::EquipmentEntity(me, 12) && game::FindComponent(p, "DSPlayerGlassesComponent")))) continue;
         net::WornPart w;
         if (!ResourceGuid(PartResource(p), &w.guid)) continue;
         LogStreamEntry(p, w.guid);
@@ -2472,6 +2635,32 @@ bodies::SuitColour ColourInSlot(int slot) { return bodies::ValidSlot(slot) ? g_b
 
 bool InRoom(int slot) { return bodies::ValidSlot(slot) && g_bodies[slot].body && g_bodies[slot].in_room; }
 
+Dress DressOf(int slot) {
+    Dress d;
+    if (!bodies::ValidSlot(slot) || !g_bodies[slot].body) return d;
+    const Body& b = g_bodies[slot];
+    const Partner& pt = g_partners[slot];
+    d.body = true, d.shown = g_frame - b.drawn_frame <= 1;
+    game::Look look;
+    if (game::ReadLook(b.body, &look)) d.suit = look.suit;
+    if (pt.have_suit) d.told = pt.suit.suit;
+    for (int i = 0; i <= 18; ++i) {
+        if (std::find(std::begin(kRoomKept), std::end(kRoomKept), i) != std::end(kRoomKept)) continue;
+        void* e = game::EquipmentEntity(b.body, i);
+        if (!e) continue;
+        if (game::EntityHiddenOverride(e)) ++d.hidden;
+        else d.drawn += game::EntityVisible(e);
+    }
+    game::WorldTransform t{};
+    if (game::GetWorldTransform(b.body, &t)) d.apart = std::hypot(t.pos[0] - pt.last.pos[0], t.pos[1] - pt.last.pos[1], t.pos[2] - pt.last.pos[2]);
+    const game::BodySlotScope scope(slot);
+    std::vector<std::pair<void*, net::CargoPiece>> pieces;
+    game::ShownPieces(&pieces);
+    d.cargo = static_cast<int>(pieces.size());
+    if (pt.have_cargo) d.cargo_told = static_cast<int>(pt.cargo.pieces.size());
+    return d;
+}
+
 bool WornCharacter(int slot, std::uint8_t (&key)[16], bool* scene, std::uint8_t* pieces) {
     if (!bodies::ValidSlot(slot) || !g_bodies[slot].body) return false;
     const Body& b = g_bodies[slot];
@@ -2479,9 +2668,10 @@ bool WornCharacter(int slot, std::uint8_t (&key)[16], bool* scene, std::uint8_t*
     const bool follow = Follows(b);
     if (!(follow ? g_have_my_worn : pt.have_worn)) return false;
     for (const net::WornPart& p : (follow ? g_my_worn : pt.worn).parts) {
-        if (!p.Character()) continue;
+        const bool in_room = b.in_room && !places::Bathing(pt.player);  // in a hot spring the player's own game keeps the character on
+        if (!bodies::CharacterOn(p.Character(), in_room)) continue;
         std::memcpy(key, p.guid.data(), 16);
-        *scene = g_cutscene || (!follow && pt.cutscene);
+        *scene = bodies::BodyHidden(g_cutscene, !follow && pt.cutscene, in_room);
         *pieces = p.pieces;
         return true;
     }
@@ -2490,8 +2680,11 @@ bool WornCharacter(int slot, std::uint8_t (&key)[16], bool* scene, std::uint8_t*
 
 void ChildEntities(void* entity, std::vector<void*>& out) { CollectChildren(entity, 0, out); }
 
+bool FollowsYou(int slot) { return bodies::ValidSlot(slot) && g_bodies[slot].body && Follows(g_bodies[slot]); }
+
 bool IsWornPart(const void* p) {
     if (!p) return false;
+    if (creatures::IsOurs(p)) return true;
     for (int s = 1; s <= kMaxBodies; ++s)
         for (const Body::Worn& w : g_bodies[s].worn)
             if (w.part == p) return true;

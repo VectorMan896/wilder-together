@@ -7,8 +7,15 @@
 #include "mod/config.hpp"
 #include "mod/motion.hpp"
 #include "net/boss.hpp"
+#include "net/creatures.hpp"
+#include "net/truckguns.hpp"
+#include "net/hookline.hpp"
+#include "net/hits.hpp"
+#include "net/decoys.hpp"
+#include "net/watchers.hpp"
 #include "net/mules.hpp"
 #include "net/party.hpp"
+#include "net/rescue.hpp"
 #include "net/markers.hpp"
 #include "net/ordercargo.hpp"
 #include "net/anim.hpp"
@@ -22,6 +29,7 @@
 #include "net/qpid.hpp"
 #include "net/shots.hpp"
 #include "net/throws.hpp"
+#include "net/specials.hpp"
 #include "net/posts.hpp"
 #include "net/events.hpp"
 #include "net/enemies.hpp"
@@ -29,6 +37,8 @@
 #include "net/floor.hpp"
 #include "net/orders.hpp"
 #include "net/scenesteps.hpp"
+#include "net/stock.hpp"
+#include "net/wheel.hpp"
 #include "net/score.hpp"
 #include "net/pickups.hpp"
 #include "net/pulses.hpp"
@@ -134,6 +144,22 @@ void TakeTables(std::vector<std::vector<std::uint8_t>>* out);
 // The host's cargo on its way (net/flight.hpp). Host, game thread: to every guest, once. Guest: what came.
 void QueueFlight(std::vector<std::uint8_t> msg);
 void TakeFlights(std::vector<net::Flight>* out);
+// The stations' materials (net/stock.hpp), checked. Guest: an order to the host, once. Host: a message to one guest, once; what came.
+void SendStock(int player, std::vector<std::uint8_t> msg);
+struct StockMail {
+    std::vector<std::pair<int, net::StockOrder>> orders;  // host
+    std::vector<net::StockAnswer> answers;                // guest
+    std::vector<net::Stocks> stocks;                      // guest
+    std::vector<net::StockBoxes> boxes;                   // guest
+};
+StockMail TakeStock();
+// Who drives which truck (net/wheel.hpp), checked: a message to one player, once; what came since the last call, oldest first.
+void SendWheel(int player, std::vector<std::uint8_t> msg);
+struct WheelMail {
+    std::vector<std::pair<int, net::WheelSay>> said;  // host
+    std::vector<net::WheelWord> words;                // guest
+};
+WheelMail TakeWheels();
 // Order pieces picked up in the host's world (net/picks.hpp). Host, game thread: the list to send. Guest: the newest one;
 // false when none came since the last call.
 void SetHostPicks(std::vector<net::Pick> picks);
@@ -198,6 +224,24 @@ bool TakePartnerEnemies(int player, net::Enemies* out);
 // Game thread: the MULEs this game runs (net/mules.hpp), sent once per call; player `player`'s newest since the last call.
 void PublishMules(std::vector<net::MulePos> mules);
 bool TakeMules(int player, net::Mules* out);
+// Game thread: the holograms of your thrown devices (net/decoys.hpp), sent once per call; player `player`'s newest since the last call.
+void PublishHolograms(net::Holograms holograms);
+bool TakeHolograms(int player, net::Holograms* out);
+// Game thread: you are knocked out and wait for a partner (net/rescue.hpp), sent once per call; player `player`'s newest since the last call.
+void PublishRescue(const net::Rescue& rescue);
+bool TakeRescue(int player, net::Rescue* out);
+// The same for the chiral creatures on a player (net/creatures.hpp).
+void PublishCreatures(net::Creatures creatures);
+bool TakeCreatures(int player, net::Creatures* out);
+// The same for the weapons on the truck a player drives (net/truckguns.hpp).
+void PublishTruckGuns(net::TruckGuns guns);
+bool TakeTruckGuns(int player, net::TruckGuns* out);
+// The same for the hooks of a player's sticky guns that are out (net/hookline.hpp).
+void PublishHooks(net::Hooks hooks);
+bool TakeHooks(int player, net::Hooks* out);
+// Game thread: the Watchers near you and those that died (net/watchers.hpp), sent once per call; player `player`'s newest since the last call.
+void PublishWatchers(net::Watchers watchers);
+bool TakeWatchers(int player, net::Watchers* out);
 
 // Game thread: what the local player carries now (seq is set by the session). Sent when it changes, at most every
 // net::kCargoMinMs, and again every net::kCargoRepeatMs.
@@ -303,6 +347,13 @@ void TakeLikes(std::vector<PartnerLike>* out);
 // sent to every other player while connected.
 void QueueShot(const net::Shot& s);
 // Any thread: the other players' bullets received since the last call, each once, with the shooter's player number.
+// The effect of a hit on you, for the others (net/hits.hpp), and theirs.
+struct PartnerHit {
+    int player = -1;
+    net::Hit hit;
+};
+void QueueHit(const net::Hit& h);
+void TakePartnerHits(std::vector<PartnerHit>* out);
 struct PartnerShot {
     int player = -1;
     net::Shot shot;
@@ -318,6 +369,15 @@ struct PartnerThrow {
 };
 // Any thread: the other players' throws received since the last call, each once.
 void TakePartnerThrows(std::vector<PartnerThrow>* out);
+
+// Special weapons (net/specials.hpp, public issue 48). Game thread: one of yours (id set by the session), sent `sends` times; the others',
+// each once.
+void QueueSpecial(const net::Special& s, unsigned sends);
+struct PartnerSpecial {
+    int player;
+    net::Special s;
+};
+void TakePartnerSpecials(std::vector<PartnerSpecial>* out);
 
 // World events (net/events.hpp): earthquakes, structures. Any thread: one of this game's (id set by the session), to
 // every other player, `sends` times (the vehicle updates: once).

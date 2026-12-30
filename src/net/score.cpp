@@ -27,6 +27,8 @@ std::vector<std::uint8_t> EncodeScore(const Score& s) {
     std::memcpy(&m[64], s.numbers.data(), 16);
     std::memcpy(&m[92], &s.connection, 4);
     std::memcpy(&m[96], &s.world, 4);
+    for (std::size_t i=0;i<m[63];++i)
+        if (ValidLine(s.values[i])) std::memcpy(&m[100+i*16],s.values[i].data(),16);
     if (!rows.empty()) std::memcpy(&m[kScoreHeader], rows.data(), rows.size() * sizeof(ScoreRow));
     return m;
 }
@@ -53,6 +55,10 @@ bool DecodeScore(std::span<const std::uint8_t> in, Score* out) {
         return false;
     for (const std::uint32_t l : s.likes)
         if (l > kMaxScoreLikes) return false;
+    for (std::size_t i=0;i<kMaxRanks;++i) {
+        std::memcpy(s.values[i].data(),&in[100+i*16],16);
+        if (!ValidLine(s.values[i]) || (i>=in[63] && s.values[i][0])) return false;
+    }
     s.ranks.resize(in[63]);
     for (std::size_t i = 0; i < s.ranks.size(); ++i) {
         std::memcpy(s.ranks[i].data(), &in[80 + i * 2], 2);
@@ -73,7 +79,7 @@ bool BetterPage(const Score& theirs, const Score& mine) {
 
 Score RaiseScore(Score* mine, const Score& theirs, bool* page) {
     *page = !theirs.rows.empty() && BetterPage(theirs, *mine);
-    if (*page) mine->grade = theirs.grade, mine->damage = theirs.damage, mine->numbers = theirs.numbers, mine->rows = theirs.rows, mine->ranks = theirs.ranks;
+    if (*page) mine->grade = theirs.grade, mine->damage = theirs.damage, mine->numbers = theirs.numbers, mine->rows = theirs.rows, mine->ranks = theirs.ranks, mine->values=theirs.values;
     Score missing;
     for (std::size_t c = 0; c < mine->likes.size(); ++c) {
         const std::uint32_t best = std::max(mine->likes[c], theirs.likes[c]);

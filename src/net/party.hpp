@@ -66,36 +66,31 @@ inline Ballot Tally(const std::array<Party, 4>& party, unsigned connected, unsig
     }
     return b;
 }
-// Host repeats the receipt even after leaving the scene. A player watching
-// alone can proceed after a longer grace period for late arrivals. One whose
-// scene is not known (another scene, the private room) holds a vote for 10 s.
+// Host repeats a receipt for 2 s, even after others have left the scene, and gives it
+// again while the vote stands (a lost link). A player watching alone can proceed after
+// a longer grace period for late arrivals. One whose scene is not known (another scene,
+// the private room) holds a vote for 10 s. Each voter has a round of their own: four
+// players can be in two scenes, and an approved vote that is not used yet (another
+// window in front) must not keep the others' scene waiting.
 struct VoteRound {
-    Tickets pending{}, approved{};
-    std::uint64_t since = 0, until = 0;
+    struct Voter {
+        Tickets pending{};  // the unanimous votes this one is part of
+        std::uint64_t ticket = 0, since = 0, until = 0;
+    };
+    std::array<Voter, 4> voters{};
     Tickets Update(const std::array<Party, 4>& peers, unsigned connected, unsigned fresh, std::uint64_t now) {
-        if (now < until) return approved;
-        Tickets candidate{};
-        unsigned unknown = 0;
-        for (const auto& p : peers) {
-            if (!p.vote) continue;
-            auto b = Tally(peers, connected, fresh, p.scene);
-            if (b.yes && b.yes + b.unknown == b.members) {
-                candidate = b.votes;
-                unknown = b.unknown;
-                break;
-            }
+        Tickets out{};
+        for (std::size_t i = 0; i < peers.size(); ++i) {
+            Voter& v = voters[i];
+            const auto b = peers[i].vote ? Tally(peers, connected, fresh, peers[i].scene) : Ballot{};
+            const bool all = b.yes && b.yes + b.unknown == b.members;
+            const Tickets votes = all ? b.votes : Tickets{};
+            if (!all || votes != v.pending) v.pending = votes, v.since = now;
+            else if (now >= v.until && now - v.since >= (b.unknown ? 10000u : b.yes == 1 ? 2000u : 600u))
+                v.ticket = peers[i].vote, v.until = now + 2000;
+            if (now < v.until) out[i] = v.ticket;
         }
-        unsigned voters = 0;
-        for (auto ticket : candidate) voters += ticket != 0;
-        if (!voters || candidate != pending) {
-            pending = candidate;
-            since = now;
-        } else if (now - since >= (unknown ? 10000u : voters == 1 ? 2000u : 600u) && candidate != approved) {
-            approved = candidate;
-            until = now + 2000;
-            return approved;
-        }
-        return {};
+        return out;
     }
 };
 // Consume only an explicit, still-pending local request, once. A scene

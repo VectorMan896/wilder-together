@@ -22,7 +22,11 @@
 Play over Steam, your home network, a VPN such as Tailscale, or direct IP. (`ds2coop` is the mod's code name: the settings file and the logs keep that name.)
 
 **Status (December 2026): a test build. Expect bugs, and use a spare save.** Two and three players have played it together; four is not tested.
-Newest published build: `c5ac6ed`, a test build (in the launcher: Settings, Test builds).
+
+> **Your save can be damaged.** Many features are new and were tested by a few people only, mostly with two games on one PC; some not at all. Cargo may vanish or double, a mission may fail
+> or get stuck, scenes may not play for everyone, and the game may crash. Story co-op is tested up to the fourth order only. Keep a copy of your save.
+
+Newest published build: `c29a3f5`, a test build (in the launcher: Settings, Test builds).
 
 This is a fan project. It is not made, approved or supported by Kojima Productions, Sony or any other owner of the game. You need your own copy of the game,
 and nothing of the game's files is in here.
@@ -31,7 +35,7 @@ and nothing of the game's files is in here.
 
 - **See each other:** body, animations, suit, gear, backpack, cargo, trucks and bikes, with name tags and an outline in each player's colour. Scan a teammate and they glow through walls.
 - **One world, the host's:** a guest loads a copy of the host's world, and their own save is not touched. Weather, time of day, connected areas, signs, buildings and the cargo on the floor. Knock out a MULE or put down a floating BT, and it is gone for everyone.
-- **Orders together:** a guest can deliver the host's cargo. When a delivery connects an area, the players nearby see the scene too.
+- **Orders together:** a guest can deliver the host's cargo. In the first four story orders everyone has the order's cargo, its markers and the same grade. When a delivery connects an area, the players nearby see the scene too.
 - **Drive together:** ride along in a partner's truck (**R**), or take the wheel when they get out. The truck keeps its cargo.
 - **The others on your map,** with their markers and routes.
 - **Play as Fragile, Tomorrow, Rainy, Higgs and more,** wearing your own gear. On foot, some have a power on **F** (or another key you choose):
@@ -41,11 +45,11 @@ and nothing of the game's files is in here.
   - **Tomorrow, Fragile and Higgs** sense BTs from far away, outlined in red.
 - **Listen together:** a song one player starts plays for the others who have it switched on (Settings, Music).
 
-**New, little tested:** loading the host's world when the two play on different PCs, joining over Steam, story orders that start for everyone, shared materials for roads and the monorail, going to a partner on the other continent.
+**New, little tested:** loading the host's world when the two play on different PCs, joining over Steam, story orders that start for everyone, shared materials for roads and the monorail, going to a partner on the other continent, fast travel together, private lockers, mines, hot springs, caught animals, Watchers and mechs, warnings of slides, floods and fires.
 
-**Still separate in each world:** Watchers, mechs, animals, sandstorms, floods and fires, mines, most boss fights, and the materials kept in a station.
+**Still separate in each world:** sandstorms, the floods and fires themselves, most boss fights, and the materials kept in a station.
 
-**Being worked on, not in a published build yet:** one boss for all players, a partner's climbing rope while they hold it, and all attachments on a partner's backpack.
+**Being worked on, not in a published build yet:** one boss for all players, helping a knocked-out partner up, and a partner's climbing rope while they hold it.
 
 What is broken or missing right now is in the [open issues](https://github.com/VectorMan896/wilder-together/issues).
 

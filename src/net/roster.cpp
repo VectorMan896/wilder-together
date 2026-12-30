@@ -1,6 +1,14 @@
 #include "net/roster.hpp"
+#include "net/creatures.hpp"
+#include "net/truckguns.hpp"
+#include "net/hookline.hpp"
+#include "net/hits.hpp"
+#include "net/decoys.hpp"
+#include "net/watchers.hpp"
+#include "net/specials.hpp"
 #include "net/mules.hpp"
 #include "net/party.hpp"
+#include "net/rescue.hpp"
 #include "net/shots.hpp"
 #include "net/throws.hpp"
 #include "net/markers.hpp"
@@ -82,10 +90,18 @@ bool Relayed(std::uint8_t type) {
         case kMsgPickups:
         case kMsgPulses:
         case kMsgShots:
+        case kMsgHit:
         case kMsgThrow:
         case kMsgEvents:
         case kMsgParty:
         case kMsgMules:
+        case kMsgHolograms:
+        case kMsgRescue:
+        case kMsgCreatures:
+        case kMsgTruckGuns:
+        case kMsgHooks:
+        case kMsgWatchers:
+        case kMsgSpecial:
         case kMsgMarkers:
         case kMsgOrderCargo:
         case kMsgOrders:

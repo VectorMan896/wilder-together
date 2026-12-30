@@ -100,6 +100,8 @@ struct Addresses {
     void* sandstorm_query = nullptr;             // DSWeatherManager_sIsInSandStormWeather () -> bool: 0x1EFB8F0 (#44)
     void* decoy_holo_ctor = nullptr;             // DSThrowableDecoyHologramDeviceBehaviorComponent ctor (?, obj): 0x2021FC0 (#50)
     void* stealth_holo_ctor = nullptr;           // DSThrowableStealthHologramDeviceBehaviorComponent ctor (?, obj): 0x1FCADD0 (#50)
+    void* hologram_project = nullptr;            // hologram device component: makes its hologram (component*): 0x20339C0 (docs/re/decoy-sync.md)
+    void* object_by_guid = nullptr;              // the loaded object with this GUID, or null (unused, const GUID*): 0x26DB800
     // Player action states: each state's own entry function (vtable slot 11, set-up of the state; docs/re/player-actions.md).
     void* act_strike = nullptr;                  // DSPlayerMartialArtsStrikeState (vtable 0x324DDD0): 0x108A0E0 (#55)
     void* act_kick = nullptr;                    // DSPlayerMartialArtsKickState (0x324DFA0): 0x1088F00 (#55)
@@ -108,8 +110,26 @@ struct Addresses {
     void* act_aed_revive = nullptr;              // DSPlayerAedReviveState (0x324FDC0): 0x10AF4A0 (#57)
     void* act_rescue = nullptr;                  // DSPlayerInteractiveRescueState (0x324B080): 0x1031890 (#57)
     void* act_death = nullptr;                   // DSPlayerDeathState (0x324F4A0): 0x10BAE00 (#57)
+    void* knockout_update = nullptr;             // DSPlayerUnConsciousState (vtable 0x3264908) slot 14, (state*, f32 dt): 0x10C5A40 (rescue-window.md)
+    void* knockout_taken = nullptr;              // (damage plugin*, u8* kind, int* sub) -> bool, takes a knocked-out player away here: 0xFC5BD0
+    void* life_set = nullptr;                    // (life component*, f32 health, int, int, u16 cause, u64* attacker): 0xE6B970 (rescue-window.md)
+    void* death_update = nullptr;                // DSPlayerDeathState (vtable 0x3263F00) slot 14, (state*, f32 dt): 0x10C7CF0
+    void* death_ends = nullptr;                  // the same, slot 15, (state*): 0x10C8000
     void* act_drag = nullptr;                    // DSPlayerInteractiveDragState (0x3252740): 0x10E14F0 (#57)
     void* blood_explosive_ctor = nullptr;        // DSBloodExplosiveBehaviorComponent ctor (?, obj): 0x1FBE990 (#56)
+    void* water_step = nullptr;
+    void* fire_step = nullptr;
+    void* hazard_condition = nullptr;
+    void* fire_start_return = nullptr;
+    void* fire_second_return = nullptr;
+    void* water_return = nullptr;
+    void* water_manager = nullptr;
+    void* native_wear = nullptr;
+    void* flood_wear_return = nullptr;
+    void* slide_step = nullptr;
+    void* slide_velocity = nullptr;
+    void* fire_cycle = nullptr;
+    void* fire_cycle_return = nullptr;
     void* flooding_check = nullptr;              // builds MsgDSConstructionFlooding (twice): 0x12749F0 (#52)
     void* damage_area_deal = nullptr;            // sends MsgDamageAreaDealtDamage: 0x9DA2C0 (#51)
     void* burning_shader_ctor = nullptr;         // DSGimmickBurningShaderComponent ctor (?, obj): 0x1E24C20 (#51)
@@ -306,7 +326,11 @@ struct Addresses {
     void* marker_manager = nullptr;              // the global holding DSMarkerManager* (0x619C330)
     void* marker_remove = nullptr;               // DSMarkerManager: (manager, marker) removes the marker's category block, frees it (0xC2BA30)
     void* baggage_manager = nullptr;             // the global holding DSBaggageManager* (0x619C6D0)
-    void* raw_material_system = nullptr;         // the global holding DSRawMaterialSystem* (0x619C220), log only (docs/re/stations-sync.md)
+    void* raw_material_system = nullptr;         // the global holding DSRawMaterialSystem* (0x619C220), docs/re/stations-sync.md
+    void* station_add = nullptr;                 // (its record, u64[6]): adds materials, without the locked ones, up to the limit (0xB5FE80)
+    void* menu_commands = nullptr;               // the global holding DSGameMenuCommandManager* (0x623DF98): the menus' picks (stationstock.cpp)
+    void* menu_commands_fix = nullptr;           // (manager, request) -> done: makes every pick final, called again until done (0x398E90)
+    void* menu_commands_undo = nullptr;          // (manager, i32 how many stay) -> done: takes the picks back, newest first (0x399160)
     void* baggage_node_qualifies = nullptr;      // DSBaggageManager: (mgr, root node, flags) -> may a carrier search take it (0x11CE0C0)
     void* baggage_register = nullptr;            // DSBaggageManager: (?, BaggageNode*) adds the node and links it by id (0x11CD040)
     void* baggage_release = nullptr;             // (DSBaggageManager*, baggage): puts it in the world's spatial index (0x11CD730)
@@ -337,6 +361,11 @@ struct Addresses {
                                                  // worn part on its owner (0x12FB30; docs/re/backpack-cover.md)
     void* entity_place = nullptr;                // Entity::PlaceOnWorldTransform(Entity*, const WorldTransform*, bool adjust, u8)
     void* human_is_falling = nullptr;            // IsFalling (Entity*)
+    void* boring_points_global = nullptr;        // the places where a spring can be dug, and those dug (0x623EAC8 in 1.10.89, a pointer)
+    void* guid_set_add = nullptr;                // (hash set, hash, GUID*) (0x269D90 in 1.10.89)
+    void* boring_point_cover = nullptr;          // (manager, DSBoringPointLocator*, dug): what covers it goes or comes (0x124F2B0 in 1.10.89)
+    void* fast_travel_start = nullptr;           // DSFastTravelState +8: (state machine, message): starts a trip (0x13C1440 in 1.10.89)
+    void* ship_anchor = nullptr;                 // () -> the DSMagellanAnchorPoint row the ship lies at, or null (0xBBDF30 in 1.10.89)
     void* change_area = nullptr;                 // the game's own move to another map: (?, u16 area, u8 reason, const WorldTransform*, u32 -1, u8 0) -> bool (0x709CC0)
     void* area_manager_global = nullptr;         // the global holding the area manager: +0x50 u16 the map you are on, +0xA8 u8 ready
     void* entity_remove = nullptr;               // Entity.Remove script export: (Entity*, bool immediate)
@@ -397,6 +426,7 @@ struct Addresses {
     void* play_record_global = nullptr;          // the global holding DSPlayRecordManager* (0x619C2E0)
     void* play_record_key32 = nullptr;           // its u32 records' key table (0x3D6CA60, filled at start)
     void* play_record_key64 = nullptr;           // its u64 records' key table (0x3D6FAB0)
+    void* result_menu = nullptr;  // 144A830, before the persistent record is copied
     void* order_record = nullptr;                // (map, u64 handle): a finished order's record, for the grading page (0x13AEC20)
     void* order_rows_assign = nullptr;           // (list*, {rows*, count}*): copies its likes rows (0x13BEE40)
     void* facility_add = nullptr;                // (_, facility, instance, result): a delivery's connection points (0xB32C20)
@@ -416,6 +446,11 @@ struct Addresses {
     void* voice_start = nullptr;      // void* (voice job, u8 out[2]): makes and starts a voice line's sound (0x3877B0)
     void* animation_sound = nullptr;  // void (SoundComponent*, MsgAnimationSoundEvent*) (0x1EEBE0)
     void* footstep_event = nullptr;   // void (DSPlayerFootstepImpactComponentRep*, MsgAnimationTextEvent*) (0xE80050)
+    void* step_mark = nullptr;          // void (DSPlayerFootstepImpactComponentRep*, mark, entity, u8 part, material) (0xE8EE40)
+    void* trail_update = nullptr;       // void (DSRoadDecalManager*): lays the footprints of its paths, one piece a frame (0x1ECA7C0)
+    void* trail_path_add = nullptr;     // void (_, u32 id, {i32 count, i32 room, point*}*, u32 seed, i32 type) (0x1ECBA50)
+    void* trail_path_remove = nullptr;  // void (_, u32 id) (0x1ECC2C0)
+    void* decal_make = nullptr;         // DecalSystem* (13 arguments, footprints.cpp) (0x2254750)
     void* vehicle_wheel_poses = nullptr;  // void (physics instance, positions, rotations): the wheels as drawn (0x246A470)
     void* mover_attach_step = nullptr;       // void (player mover, dt, ctx): works out its place on what it is attached to (0xED2EA0)
     void* vehicle_driving_update = nullptr;  // void (driving object, dt): what the driver's buttons ask, vehicle +0x30 (0x1F4E8B0)
@@ -441,8 +476,22 @@ struct Addresses {
     void* rails_global = nullptr;        // holds the monorails' manager (0x623F9C8)
     void* rail_add_condition = nullptr;  // void (unused, u32 section, float by, 1 all of it): kept within 0..100, and shown (0x1E6DEF0)
     void* vehicle_truck_sound = nullptr;  // void (DSVehicleTruckSound*, dt, vehicle, driving object, truck instance), each frame (0x1F943F0)
+    void* truck_weapon_may = nullptr;     // bool (DSVehicleWeaponParts*): the weapon on a truck may work now, asked each frame (0x1F548A0)
+    void* truck_weapon_search = nullptr;  // bool (DSVehicleWeaponParts*): it looks for a target and writes it to +0x148, each frame while idle (0x1F55840)
+    void* weapon_resource = nullptr;      // EntityResource* (weapon definition*): a weapon's model, null if not loaded (0x1FC8620)
+    void* ammo_resource = nullptr;        // EntityResource* (ammo definition*): what is fired, null if not loaded (0x1FC71B0)
+    void* hook_update = nullptr;          // void (DSStickyGunBulletEntity*, message): flies, catches, pulls, lays its line (0x1FE4F80)
+    void* hook_move = nullptr;            // void (DSStickyGunBulletMover*, float dt): moves it and looks for what it hits (0x1FA05E0)
+    void* hook_points = nullptr;          // in its launch: mov edx, 20; lea rcx, [its line]; call: room for the line's points (0x1FE4AC6)
+    void* bullet_damage = nullptr;          // void (bullet record*, target, hit, float): a bullet's damage and "hit" messages (0x1FBB350)
+    void* bullet_damage_through = nullptr;  // the same in the bullet system's other hit loop (0x1FB8B40)
+    void* life_impact = nullptr;  // DSPlayerLifeComponent.MsgAdjustImpactProperties (component, message): may a hit on this player draw its effect (0xE7A610)
+    void* impact_make = nullptr;  // effect* (the effect system, description*): makes the effect of what hit and what was hit, with its sound (0x3BEA60)
+    void* swarm_ai_update = nullptr;  // void (DSChiralCreatureAiComponent*, float dt): the target's place first, then the state (0x1B5CF10)
+    void* object_of_id = nullptr;     // record* (service*, const u64* content id): 0 is the local player; +0x10 its place, +0x50 / +0x68 its box (0x1CBBAE0)
     void* vehicle_lights = nullptr;       // void (vehicle +0xCF0, dt): headlights and battery lights, each frame (0x1F151A0)
     void* vehicle_manager_global = nullptr;  // -> DSVehicleManager: +0x30 records of 0x110 (+8 id, +0xA0 the vehicle), +0x7950 their count (0x619D690)
+    void* animal_manager_global = nullptr;   // -> DSAnimalManager: the living animals and the states kept by content id (0x623F350, docs/re/animals.md)
     void* locate_socket = nullptr;    // (Entity*, 0, const {GUID, float[16]}*, WorldTransform* out) (0x13F280)
     void* facial_play = nullptr;      // bool (ArtPartsDataComponent*, DSFacialAnimationResource*, float blend, float weight): plays a
                                       // facial clip on the entity's face model; 0 if the clip's skeleton is not the face's (0x33A9B0)
@@ -451,6 +500,8 @@ struct Addresses {
     void* dollman_link_global = nullptr;         // the global holding the object whose +0x88 / +0xA8 weak links are "the
                                                  // player's Dollman" and its belt (0x619C620)
     void* placement_preview_update = nullptr;  // imaginary mesh update, shared vtable slot +0x88 (0x12D26C0)
+    void* strap_removal = nullptr;               // DSDakkoHimoControllerComponent's MsgPrepareForRemoval (0xF32730)
+    void* lou_removal = nullptr;                 // DSElevenMonthBBControllerComponent's MsgPrepareForRemoval (0xF32290)
     void* map_board_update = nullptr;            // (board): the map's entries, each entry's object called (0x14E3B20)
     void* pod_visibility = nullptr;              // (component, message): a BB pod part copies the visible bit of the
                                                  // entity at [dollman_link_global]+0x48 (0xF03090)
@@ -464,6 +515,7 @@ struct Addresses {
     void* mission_by_handle = nullptr;      // an order of this game by its number (missions, u64) (0x1395520)
     void* lost_order_dtor = nullptr;        // only read: its lea at +6 holds DSOfflineLostMissionResource's vtable (0x1371EF0)
     void* label_menu_text = nullptr;        // the menu's other cargo text builder (this, node, r8, r9) (0x155BF20)
+    void* cargo_icon = nullptr;             // the logo of a cargo record in the lists (B) (1.10.89: 0x156B980)
     void* label_holo_names = nullptr;       // DSUIHoloName3DHUDLogic vtable slot 10 (this, rdx) (0x1681610)
     // Porter names on the floating cargo labels (porters.cpp; docs/re/cargo-labels.md "The owner row")
     void* net_user_manager = nullptr;       // the global holding DSNetUserManager* (0x619C370)
@@ -497,15 +549,24 @@ struct Addresses {
     void* gesture_start = nullptr;               // DSNpcGestureComponent: starts an NPC's move: void (comp*, set*, gesture*) (0x18940D0)
     void* npc_defeat = nullptr;                  // DSNpcDamageComponent vfunc +0x308: void (comp*, DSDamageInfo*) (0x18A1640)
     void* gazer_manager = nullptr;               // the global holding the pool of gazers (0x619CCE0): +0x20 count, +0x28 live records
+    void* npc_receive_hit = nullptr;            // void(DSNpcDamageComponent*, DSDamageInfo*): 0x18B34D0 (docs/re/special-weapons.md)
+    void* bola_launch = nullptr;                // void(DSBolaGunBehaviorComponent*, const WorldTransform*): 0x2007520 (the same note)
+    void* hunter_manager = nullptr;             // the global holding the hunters' manager: 0x623F530 (docs/re/watchers.md)
     void* catcher_manager = nullptr;             // the same for catchers (0x619CCA8): +0x88 count, +0x90 live records
     void* entity_from_id = nullptr;              // (const u64* id) -> Entity* or null: 0x1774D0
     void* bandit_manager = nullptr;              // the global holding DSBanditManager* (0x619CFC0)
+    // How an NPC walks (docs/re/mule-walk.md): its ground mover reads one movement command in these two updates.
+    void* npc_mover_update = nullptr;            // DSNpcGroundMover vfunc +0x230: void (mover*, MsgEntityUpdate*) (0x1CA3320)
+    void* npc_mover_animated = nullptr;          // DSNpcGroundMover vfunc +0x238: void (mover*, MsgPostAnimationUpdate*) (0x1CA3AB0)
+    void* npc_mover_graph = nullptr;             // its animation graph controller's vfunc +0x30 (0x1CABCC0): only compared, never called
+    void* npc_mover_matching = nullptr;          // the same of its motion matching controller, the one MULEs have (0x1CB29E0): only compared
     void* ghostmech_manager = nullptr;           // the global holding DSGhostMechManager* (0x619CF90)
     void* collectible_collect = nullptr;         // DSCollectibleManager Collect: float (record*): marks it picked, no item (0x1CFA9C0)
     void* collectible_manager = nullptr;         // the global holding DSCollectibleManager* (0x619D5D0)
     void* collectible_post_update = nullptr;     // its per-frame post-update (0x1D02E60)
     void* collectible_kind = nullptr;            // u8 (record*): cryptobiote kind 0..4, 5 = not one (0x1CFC0D0)
     void* baggage_save_record = nullptr;         // (out 0x1D0, const Baggage*): one record into the save (0x1178570)
+    void* baggage_fits = nullptr;                // u8 (list*, slot*, list* going out): 0 it may go in, 3 not that kind, 4 no room (0x12372C0)
     void* baggage_slot_by_type = nullptr;        // slot* (BaggageNode*, u8 slot type): the node and its children, or null (0x118CEF0)
     // The backpack's look (DSBackpackComponent +0x360 applied, +0x2638 wanted; docs, "The backpack")
     void* backpack_init_look = nullptr;          // (block): defaults (0xB3D940)
@@ -515,6 +576,9 @@ struct Addresses {
     void* backpack_option_param = nullptr;       // DSBackpackOptionParameter* (?, u8 type), null if none (0xBAA470)
     void* backpack_set_life = nullptr;           // (comp, float life): its timefall wear, rust shown from it (0xF35580)
     void* backpack_option_resource = nullptr;    // (param): its resource if loaded, else null (0xB419A0)
+    // The mover its entity gets (docs/re/backpack-drop.md, 1.10.89 RVAs)
+    void* backpack_fixed_mover = nullptr;        // (comp): the fixed mover, where the entity is now (0xF3DD50)
+    void* backpack_attach_mover = nullptr;       // (comp): the one that hangs it on its parent's back (0xF3DA10)
     void* hood_request = nullptr;                // ModelControl (mc, u32 id, u8 add, u8 instant): hood request list (0xEB9780)
 };
 
@@ -550,6 +614,8 @@ int TakeNewNpcs(void** out, int max);
 void* EntityFromId(std::uint64_t id);
 // Game thread: the first entity in the world of this class (RTTI name, derived classes too), or null. Looks at all of them.
 void* FindEntityOfClass(const char* decorated);
+// How far the game has counted the vehicles of each kind (0x0D to 0x10): the number that the next one gets.
+bool NextVehicleNumbers(std::array<std::uint64_t, 4>* out);
 // Game thread: `entity` stays visible whatever the game asks, one per slot (0, 1). Null lets go: it is then as the game last asked.
 void KeepVisible(int slot, void* entity);
 
@@ -619,6 +685,7 @@ bool SetArtControllerShadowOnly(void* controller, bool on);
 // Hangs `child` on `parent` the way the game hangs covers and worn parts (0x12FB30(child, parent, 1)), under the
 // parent's lock. Game thread only.
 bool SetEntityParent(void* child, void* parent);
+bool ClearEntityParent(void* child);  // it hangs on nothing then, and stays where it is
 // Pins a rigid part to a helper of `parent` (equip_attach_helper 0x1DD6E20, as the weapons use), under the parent's
 // lock. helper and helper2 are 16-byte helper ids, offset a 4x4 matrix. Game thread only.
 bool AttachToHelper(void* part, const void* helper, void* parent, const void* helper2, const float* offset);
@@ -670,6 +737,7 @@ void* CreateEntity(void* resource, const WorldTransform& at);  // a new entity f
 bool PlaceEntity(void* entity, const WorldTransform& at);
 // The map you are on (net::kAreaMexico...), or net::kAreaUnknown.
 std::uint16_t CurrentArea();
+std::uint8_t AreaReason();  // why you are on it (EDSAreaChangeReason, docs/re/separate-fights.md), 0 when not known
 // Asks the game to load map `area` and put you at `at`, as its Plate Gates do (cargo stays on you). Null when the game took it,
 // else why not. Game thread, out of loads and scenes.
 const char* ChangeArea(std::uint16_t area, const WorldTransform& at);
@@ -788,7 +856,7 @@ struct RemovalScope {
 void RestorePlayerSlots(const PlayerSlots& saved, const char* when);
 // Game thread, each frame: a copy's BB pod part, some frames after it is made, takes YOUR equipment manager's held
 // item (+0xBB8/+0xBC8/+0xBD0/+0xC10/+0xC18, the global +0x2265A8) and appends item links; removing the copy then
-// leaves them dead (#80). While +0xBC8 is not a copy's part (is_copy_part) yours are saved; when it is, they are put
+// leaves them dead (#80). While neither +0xBC8 nor +0xBD0 is a copy's part (is_copy_part) yours are saved; when one is, they are put
 // back and the appended links unlinked. Then the null entries are taken out (DropDeadEquipmentLinks).
 void GuardEquipment(bool (*is_copy_part)(const void*));
 // Takes the null entries (item deleted) out of your equipment manager's item list (#80). Cheap when none.

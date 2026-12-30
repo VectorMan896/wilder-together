@@ -12,6 +12,7 @@
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/mute.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 #include "net/music.hpp"
 
@@ -174,6 +175,22 @@ void Together(void* player, const Now& now, const Song& song, ULONGLONG t) {
         feed::Post(step.locked ? "%s plays %s (you do not have this song)" : "%s plays %s", session::DisplayName(step.tell).c_str(),
                    l.title.empty() ? "a song" : l.title.c_str());
         LOG("[listen] player %d plays song %d \"%s\": %s", step.tell + 1, l.number, l.title.c_str(), step.locked ? "NOT in this game's list" : "yours too");
+    }
+    // Following somebody: the same song here within 8 s.
+    static ULONGLONG s_judged = 0;
+    static int s_song = 0, s_same = -1;
+    if (step.leader >= 0 && step.leader != me && theirs[step.leader].state == net::MusicState::playing && mine.allowed && now.state != State::paused &&
+        std::any_of(g_songs.begin(), g_songs.end(), [&](const Song& x) { return x.number == theirs[step.leader].number; })) {
+        const net::Music& l = theirs[step.leader];
+        const int same = now.state == State::playing && now.number == l.number;
+        if (s_song != l.number || s_same != same) s_song = l.number, s_same = same, s_judged = t + 8000;
+        if (s_judged && t >= s_judged) {
+            s_judged = 0;
+            selfcheck::Auto("jukebox-same", same, "%s plays song %d at %d s, you song %d at %d s", session::DisplayName(step.leader).c_str(), l.number, l.seconds, now.number, now.seconds);
+            if (same) selfcheck::Ask("jukebox-same", "Do you hear the same song as %s, at about the same place?", session::DisplayName(step.leader).c_str());
+        }
+    } else {
+        s_song = 0, s_same = -1, s_judged = 0;
     }
     using Act = net::ListenTogether::Do;
     static constexpr Ask kAsk[] = {Ask::none, Ask::play, Ask::pause, Ask::resume, Ask::stop};

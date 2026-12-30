@@ -34,6 +34,10 @@ void KeepHoodDown(void* player, bool down);
 // its own ModelControl plays the hood going up or down), the type, and the hood part bits from its own hood state.
 // Logs changes.
 void ApplyHood(void* body, bool up, std::uint8_t type);
+// The oxygen mask as this character's own ModelControl shows it now (wind::MaskLook; -1: going on or off, or not known).
+int ShownMask(void* player);
+// Game thread, every frame, log only: "[mask] you: ..." when yours changes.
+void NoteOwnMask(void* player);
 // Game thread, every frame: how many scans the player's Odradek has started (wraps at 256): its arm's state
 // (arm+0x120) turning 2. For the local player only (one player is counted; a new one starts from its count). Calling
 // it twice in a frame counts nothing twice. False while its arm is not found.

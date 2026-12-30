@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -16,6 +17,8 @@
 #include "mod/log.hpp"
 #include "mod/prompts.hpp"
 #include "mod/resthands.hpp"
+#include "mod/vehicleprobe.hpp"
+#include "mod/weapons.hpp"
 #include "mod/worldslot.hpp"
 
 namespace ds2coop::passenger {
@@ -69,6 +72,11 @@ void __fastcall DrivingDetour(void* driving, float dt) {
     void* const carried = g_carried.load(std::memory_order_acquire);
     if (!carried || *reinterpret_cast<void**>(static_cast<char*>(driving) + 0x30) != carried || OutRefused()) return g_driving(driving, dt);
     reinterpret_cast<void(__fastcall*)(void*)>(game::Get().vehicle_driving_reset)(driving);
+    // Its glow, sound and camera while the driver boosts (docs/re/vehicles.md, "The boost"). The throttle stays 0: no push.
+    const bool boost = vehicleprobe::Boosts(carried);
+    if (boost) *reinterpret_cast<float*>(static_cast<char*>(driving) + 0x14) = 1.5f;
+    static std::atomic<bool> s_boost{false};
+    if (s_boost.exchange(boost) != boost) LOG("[passenger] the driver's boost: %s", boost ? "on" : "off");
 }
 
 // The side you get in from. The way in on the left ends on the passenger's seat without the driver's seat coming down.
@@ -157,6 +165,8 @@ struct Ride {
     float moved = 0;                         // to the right, in the last frame
     bool seated = false;                     // was where it should be
     bool held = false, lost = false;         // said
+    unsigned long long hands = 0;            // the last look at the hands
+    float armed = 0;                         // 0 to 1, in 250 ms: something is in them
 } g_ride;
 
 }  // namespace
@@ -242,7 +252,13 @@ void Tick(void* local_entity, unsigned long long now) {
         const unsigned long long out = g_off_ms.load();
         const float weight = vehicle != g_carried.load() ? 0 : out ? 1 - resthands::Eased(static_cast<float>(now > out ? now - out : 0), 0, 300)
                                                                    : resthands::Eased(static_cast<float>(now - r.in), 1500, 2300);
-        game::SetRestHands(local_entity, weight);
+        // The game's own arms while they hold something: on the thighs the gun went along (2026-12-28).
+        const bool holds = game::HeldWeaponId(local_entity) || game::ToolsInHand(local_entity);
+        const float step = r.hands ? static_cast<float>(now - r.hands) / 250 : 1;
+        r.hands = now;
+        if (vehicle == g_carried.load() && holds != (r.armed > 0) && (r.armed == 0 || r.armed == 1)) LOG("[passenger] hands %s", holds ? "off the thighs: they hold something" : "back on the thighs");
+        r.armed = std::clamp(r.armed + (holds ? step : -step), 0.f, 1.f);
+        game::SetRestHands(local_entity, weight * (1 - resthands::Eased(r.armed, 0, 1)));
     }
     float right = g_shift[0], forward = g_shift[1], up = g_shift[2];
     const auto helper = Rd<game::WorldTransform>(mover, kHelper);

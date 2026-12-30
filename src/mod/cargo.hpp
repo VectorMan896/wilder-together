@@ -12,7 +12,7 @@
 namespace ds2coop::game {
 
 // Game thread: every piece the player carries except its worn and spare boots (the gear message has those), in tree
-// order. Reads only (guarded). False if the carrier tree is not found.
+// order, then what is in a backpack they took off. Reads only (guarded). False if the carrier tree is not found.
 bool ReadCarried(void* player, net::Cargo* out);
 // One Corefall pulse on this player's carried cases. Returns the number actually repaired.
 int ApplyCorefall(void* player);

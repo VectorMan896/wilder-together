@@ -40,6 +40,7 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/session.hpp"
+#include "mod/selfcheck.hpp"
 
 namespace ds2coop::throws {
 namespace {
@@ -80,7 +81,40 @@ std::atomic<bool> g_on{false};
 std::atomic<long long> g_harmless{0}, g_blasts{0}, g_clouds{0}, g_children{0};
 thread_local bool t_making = false, t_bang = false;  // a copy is being made, one goes off, on this thread
 
+struct Effect { const char* type; const char* name; const char* test; };
+constexpr Effect effects[] = {
+    {"DSBloodExplosiveBehaviorComponent","blood","throw-audit-blood"},
+    {"DSSmokeExplosiveBehaviorComponent","smoke","throw-audit-smoke"},
+    {"DSSlipExplosiveBehaviorComponent","slip","throw-audit-slip"},
+    {"DSTranquilizerExplosiveBehaviorComponent","tranquilizer","throw-audit-tranquilizer"},
+    {"DSHazyGasExplosiveBehaviorComponent","hazy-gas","throw-audit-hazy-gas"},
+    {"DSMultiExplosiveBehaviorComponent","multi","throw-audit-multi"},
+    {"DSElectricExplosiveBehaviorComponent","electric","throw-audit-electric"},
+    {"DSFreezeExplosiveBehaviorComponent","freeze","throw-audit-freeze"},
+    {"DSDarkParticleExplosiveBehaviorComponent","dark-particle","throw-audit-dark-particle"},
+    {"DSExGrenadeExplosiveBehaviorComponent","ex","throw-audit-ex"},
+    {"DSThrowableDecoyHologramDeviceBehaviorComponent","decoy",nullptr},
+    {"DSThrowableStealthHologramDeviceBehaviorComponent","stealth",nullptr},
+    {"DSThrowableHologramDeviceBehaviorComponent","hologram",nullptr},
+    {"DSHandGrenadeBehaviorComponent","hand","throw-audit-hand"},
+    {"DSProjectileExplosiveBehaviorComponent","projectile","throw-audit-projectile"},
+    {"DSThrowableExplosiveBehaviorComponent","throwable","throw-audit-throwable"},
+};
+constexpr Effect unknown{nullptr,"unknown",nullptr};
+const Effect* Classify(void* entity) {
+    if (entity) for (const auto& effect:effects)
+        if (game::FindComponent(entity,effect.type)) return &effect;
+    return &unknown;
+}
+void Audit(const char* action,int player,const net::Throw& t,const Effect* effect) {
+    static std::atomic<unsigned> lines{};
+    if (lines.fetch_add(1)>=1024) return;
+    LOG("[throw-check] %s player=%d seq=%u variant=%s weapon=%u ammo=%u projectile=%u",
+        action,player,unsigned(t.seq),effect->name,unsigned(t.weapon),unsigned(t.ammo),unsigned(t.projectile));
+}
+
 struct Seen {
+    const Effect* effect=&unknown;
     Guid id;
     net::Throw t;
 };
@@ -260,7 +294,15 @@ struct Copy {
     std::uint16_t seq;
     Guid id;
     unsigned long long ms;
+    net::Throw launch;
+    const Effect* effect;
 };
+void Outcome(const Copy& c,void* e) {
+    const auto state=Read<std::uint32_t>(e,kState);
+    Audit(state==1?"exploded":state==2?"reset":"lost",c.player,c.launch,c.effect);
+    if (state==1 && c.effect->test)
+        selfcheck::Ask(c.effect->test,"Did the partner's %s effect show correctly?",c.effect->name);
+}
 std::vector<Sent> g_sent;
 std::vector<Copy> g_copies;
 std::uint16_t g_seq = 0;
@@ -324,6 +366,7 @@ void Make(const session::PartnerThrow& p, unsigned long long now) {
     const net::Throw& t = p.t;
     void* thrower = nullptr;
     if (const char* why = Refuse(p, thrower)) {
+        Audit("refused",p.player,t,&unknown);
         ++g_count_refused;
         TLOG("[throws] refused player %d's launch %u (weapon %u ammo %u projectile %u): %s", p.player, t.seq, t.weapon,
              t.ammo, t.projectile, why);
@@ -332,6 +375,7 @@ void Make(const session::PartnerThrow& p, unsigned long long now) {
     alignas(16) U8 params[kParams + 12] = {};
     if (!Fill(params, thrower, t.weapon, t.ammo)) return TurnOff("filling a throw's parameters");
     if (!Read<void*>(params, 0) || !Read<void*>(params, 0x10) || !Read<void*>(params, 0x18)) {
+        Audit("refused",p.player,t,&unknown);
         ++g_count_refused;
         TLOG("[throws] refused player %d's launch %u: the game did not fill its ids", p.player, t.seq);
         return;
@@ -350,12 +394,15 @@ void Make(const session::PartnerThrow& p, unsigned long long now) {
     void* e = nullptr;
     if (!MakeMissile(params, &e)) return TurnOff("making a copy");
     if (!e) {
+        Audit("refused",p.player,t,&unknown);
         ++g_count_refused;
         TLOG("[throws] refused player %d's launch %u: the game made none (no room)", p.player, t.seq);
         return;
     }
     if (!IsCopy(e)) Remember(e);
-    g_copies.push_back({p.player, t.seq, GuidOf(e), now});
+    auto* effect=Classify(e);
+    g_copies.push_back({p.player, t.seq, GuidOf(e), now,t,effect});
+    Audit("received",p.player,t,effect);
     ++g_count_made;
     TLOG("[throws] made player %d's launch %u: weapon %u ammo %u projectile %u at %.0f m/s from their copy", p.player,
          t.seq, t.weapon, t.ammo, t.projectile, Speed(t.v));
@@ -369,9 +416,11 @@ void End(const session::PartnerThrow& p) {
         TLOG("[throws] player %d's throw %u ended; none here", p.player, t.seq);
         return;
     }
+    const Copy copy=*it;
     void* e = Find(it->id);
     g_copies.erase(it);
     if (!e || Read<std::uint32_t>(e, kState) != 0) {
+        Outcome(copy,e);
         TLOG("[throws] player %d's throw %u ended; it was already over here", p.player, t.seq);
         return;
     }
@@ -379,6 +428,7 @@ void End(const session::PartnerThrow& p) {
     ++g_count_ended;
     if (!t.bang) {
         if (!Call(g.throw_reset, e)) return TurnOff("taking a copy away");
+        Outcome(copy,Find(copy.id));
         TLOG("[throws] ended player %d's throw %u: taken away, as theirs was", p.player, t.seq);
         return;
     }
@@ -389,6 +439,7 @@ void End(const session::PartnerThrow& p) {
     std::memcpy(at.rot, t.rot, sizeof at.rot);
     if (have && !Place(e, &at)) return TurnOff("placing a copy where it went off");
     if (!Call(g.throw_explode, e)) return TurnOff("setting a copy off");  // through OnExplode: harmless
+    Outcome(copy,Find(copy.id));
     TLOG("[throws] ended player %d's throw %u: went off where theirs did (%.2f m from where it was here)", p.player,
          t.seq, off);
 }
@@ -397,8 +448,9 @@ void End(const session::PartnerThrow& p) {
 void Tidy(unsigned long long now) {
     std::erase_if(g_copies, [&](const Copy& c) {
         void* e = Find(c.id);
-        if (!e || Read<std::uint32_t>(e, kState) != 0) return true;
+        if (!e || Read<std::uint32_t>(e, kState) != 0) { Outcome(c,e); return true; }
         if (now - c.ms < kCopyLifeMs && session::PlayerConnected(c.player)) return false;
+        Audit("timeout",c.player,c.launch,c.effect);
         if (g_ready && !Call(game::Get().throw_reset, e)) TurnOff("taking a silent copy away");
         TLOG("[throws] player %d's throw %u: no end came, taken away", c.player, c.seq);
         return true;
@@ -427,6 +479,7 @@ void SendOwn() {
     for (Seen& s : seen) {
         net::Throw& t = s.t;
         t.seq = ++g_seq;
+        Audit(net::ThrowSane(t)?"sent":"excluded",session::MyPlayer(),t,s.effect);
         if (!net::ThrowSane(t)) {
             TLOG("[throws] not sent: your launch (weapon %u ammo %u projectile %u) is not one that is shared", t.weapon,
                  t.ammo, t.projectile);
@@ -505,7 +558,10 @@ void* OnCreate(void* params, void* (*original)(void*)) {
     std::memcpy(&t.abc[1], p + 0x98, 4);
     std::memcpy(&t.abc[2], p + 0xA0, 4);
     void* e = original(params);
-    if (e && !Read<U8>(e, kPlaced)) {
+    s.effect=Classify(e);
+    if (!e || Read<U8>(e,kPlaced)) {
+        Audit(e?"placed":"failed",session::MyPlayer(),t,s.effect);
+    } else {
         s.id = GuidOf(e);
         std::lock_guard<std::mutex> l(g_mutex);
         if (g_seen.size() < 64) g_seen.push_back(s);

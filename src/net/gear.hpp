@@ -14,7 +14,8 @@
 //   [42] suit (0..8)  [43] camouflage (0..15)  [44] hair colour  [45] skeleton look
 //   [46] the suit lights: bits 0..1 the suit strips, bits 2..3 the battery lights (each 0 normal, 1 yellow, 2 red,
 //        3 green; 0 without the lights flag)  [47] zero
-//   [48] the worn exoskeleton (EDSItemId, 0 = none)  [49] bit 0 the exoskeleton's light on, bit 1 the mask's light on
+//   [48] the worn exoskeleton (EDSItemId, 0 = none)  [49] bit 0 the exoskeleton's light on, bit 1 the mask's light on,
+//        bit 2 the mask's face shield open
 //   [50] the exoskeleton's wear, [51] the mask's wear (of 255)   (48..51 are 0 without the equipment flag)
 //   [52..53] the newest scan's direction: u16 yaw, atan2(y, x) in 1/65536 turns (0 without the scan direction flag)
 //   [54..57] the equipment shown (Gear::equip_shown)  [58..59] the weapon id (EDSWeaponId, +0x20 of its definition) of
@@ -74,7 +75,7 @@ struct Gear {
     std::uint8_t skeleton = 0;   // the skeleton look (30 or 31; 0 = none)
     std::uint8_t suit_light = kNormal, battery_light = kNormal;  // Light
     std::uint8_t exo = 0;                                        // EDSItemId of the worn exoskeleton, 0 = none
-    bool exo_light = false, mask_light = false;
+    bool exo_light = false, mask_light = false, mask_open = false;
     std::uint8_t exo_wear = 0, mask_wear = 0;                    // of 255
     std::int8_t light_pitch = 0;                                 // degrees up (+) / down, with kFlashlight and kHasScanDir
     std::uint16_t scan_yaw = 0;  // where the newest scan went: atan2(y, x) in 1/65536 turns
@@ -92,7 +93,7 @@ struct Gear {
         return flags == o.flags && boots == o.boots && shoe_hide == o.shoe_hide && hood_up == o.hood_up &&
                hood_type == o.hood_type && scans == o.scans && suit == o.suit && camo == o.camo && hair == o.hair &&
                skeleton == o.skeleton && suit_light == o.suit_light && battery_light == o.battery_light && exo == o.exo &&
-               exo_light == o.exo_light && mask_light == o.mask_light && exo_wear == o.exo_wear && mask_wear == o.mask_wear &&
+               exo_light == o.exo_light && mask_light == o.mask_light && mask_open == o.mask_open && exo_wear == o.exo_wear && mask_wear == o.mask_wear &&
                scan_yaw == o.scan_yaw && equip_shown == o.equip_shown && held_weapon == o.held_weapon && colour == o.colour;
     }
 };

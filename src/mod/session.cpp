@@ -1,4 +1,6 @@
 #include "mod/session.hpp"
+#include "mod/party-jukebox.hpp"
+#include "mod/solo_area.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -91,6 +93,18 @@ net::Enemies g_local_enemies;  // this game's enemy report (newest; enemies.cpp,
 bool g_have_local_enemies = false;
 std::vector<net::MulePos> g_local_mules;  // to send once (enemies.cpp)
 bool g_local_mules_new = false;
+net::Holograms g_local_holograms;  // to send once (decoys.cpp)
+bool g_local_holograms_new = false;
+net::Rescue g_local_rescue;  // to send once (rescue.cpp)
+bool g_local_rescue_new = false;
+net::Creatures g_local_creatures;  // to send once (creatures.cpp)
+bool g_local_creatures_new = false;
+net::TruckGuns g_local_truckguns;  // to send once (truckguns.cpp)
+bool g_local_truckguns_new = false;
+net::Hooks g_local_hooks;  // to send once (hookline.cpp)
+bool g_local_hooks_new = false;
+net::Watchers g_local_watchers;  // to send once (watchers.cpp)
+bool g_local_watchers_new = false;
 net::Cargo g_local_cargo;
 bool g_have_local_cargo = false;
 net::Backpack g_local_backpack;
@@ -143,6 +157,7 @@ struct Mailbox {
     net::Likes likes;
     bool have_likes = false;
     net::Music music;
+    std::uint64_t music_received_ms = 0;
     bool have_music = false;
     net::Markers markers;
     bool markers_new = false;
@@ -152,6 +167,18 @@ struct Mailbox {
     bool enemies_new = false;
     net::Mules mules;
     bool mules_new = false, have_mules = false;
+    net::Holograms holograms;
+    bool holograms_new = false, have_holograms = false;
+    net::Rescue rescue;
+    bool rescue_new = false, have_rescue = false;
+    net::Creatures creatures;
+    bool creatures_new = false, have_creatures = false;
+    net::TruckGuns truckguns;
+    bool truckguns_new = false, have_truckguns = false;
+    net::Hooks hooks;
+    bool hooks_new = false, have_hooks = false;
+    net::Watchers watchers;
+    bool watchers_new = false, have_watchers = false;
     std::vector<PartnerPulse> pulses;  // received, not taken by the game thread yet (at most kMaxPartnerPulses)
 };
 Mailbox g_mail[kPlayers];
@@ -195,6 +222,13 @@ struct ShotOut {
 std::vector<ShotOut> g_shots_out;                // your bullets still to be (re)sent (under g_pose_mutex)
 std::uint16_t g_shot_id = 0;
 std::vector<PartnerShot> g_partner_shots;        // received, not taken yet (under g_pose_mutex)
+struct HitOut {
+    net::Hit hit;
+    unsigned left;
+};
+std::vector<HitOut> g_hits_out;  // the same for the hits on you
+std::uint16_t g_hit_id = 0;
+std::vector<PartnerHit> g_partner_hits;
 struct ThrowOut {
     net::Throw t;
     unsigned left;
@@ -202,6 +236,13 @@ struct ThrowOut {
 std::vector<ThrowOut> g_throws_out;              // your throws still to be (re)sent (under g_pose_mutex)
 std::uint16_t g_throw_id = 0;
 std::vector<PartnerThrow> g_partner_throws;      // received, not taken yet (under g_pose_mutex)
+struct SpecialOut {
+    net::Special s;
+    unsigned left;
+};
+std::vector<SpecialOut> g_specials_out;          // the special weapons' events (under g_pose_mutex), as the throws
+std::uint16_t g_special_id = 0;
+std::vector<PartnerSpecial> g_partner_specials;
 // Posts (issue #29), all under g_pose_mutex: the host's outbox per guest slot; the guest's received posts and key list;
 // the guest's ops still to (re)send; the host's received ops per guest slot.
 std::vector<std::vector<std::uint8_t>> g_posts_out[kPlayers];
@@ -238,6 +279,10 @@ bool g_picks_in_new = false;
 std::vector<net::QpidArea> g_qpid_in;              // guest: the host's, not taken yet (under g_pose_mutex)
 std::vector<std::vector<std::uint8_t>> g_flights_out;  // the same way
 std::vector<net::Flight> g_flights_in;
+std::vector<std::pair<int, std::vector<std::uint8_t>>> g_stock_out;  // the stations' materials: to send once (under g_pose_mutex)
+StockMail g_stock_in;
+std::vector<std::pair<int, std::vector<std::uint8_t>>> g_wheel_out;  // who drives which truck: to send once (under g_pose_mutex)
+WheelMail g_wheel_in;
 std::vector<std::vector<std::uint8_t>> g_tables_out, g_tables_in;  // host: to send once; guest: not taken yet (under g_pose_mutex)
 // The host's boss fight (type 34; under g_pose_mutex). Host: the newest status and when it was published (sent every
 // net::kBossEveryMs while it is newer than 1 s). Guest: the host's newest, not taken yet.
@@ -386,7 +431,9 @@ private:
         net::PickupDedup likes;    // likes given (the same rule)
         net::PulseDedup pulses;
         net::PulseDedup shots;  // shot ids (u16, the same window rule)
+        net::PulseDedup hits;
         net::PulseDedup throws;  // throw message ids (the same rule)
+        net::PulseDedup specials;  // special weapons' (the same rule)
         net::PulseDedup post_ops;
         net::PulseDedup events;  // world event ids  // a guest's post op ids (u16, the same window rule)
         std::uint64_t pulses_received = 0, pulse_dupes = 0;
@@ -417,6 +464,7 @@ private:
     std::uint64_t worn_sent_ms_ = 0;
     std::uint32_t party_seq_ = 0;
     std::uint64_t party_ms_ = 0;
+    net::SceneKey party_scene_{};
     std::uint32_t markers_seq_ = 0;
     bool have_markers_sent_ = false;
     net::Markers markers_sent_;
@@ -434,6 +482,12 @@ private:
     std::uint64_t enemies_sent_ms_ = 0;
     std::uint32_t enemies_seq_ = 0;
     std::uint32_t mules_seq_ = 0;
+    std::uint32_t holograms_seq_ = 0;
+    std::uint32_t rescue_seq_ = 0;
+    std::uint32_t creatures_seq_ = 0;
+    std::uint32_t truckguns_seq_ = 0;
+    std::uint32_t hooks_seq_ = 0;
+    std::uint32_t watchers_seq_ = 0;
     net::Cargo cargo_sent_;
     net::Backpack backpack_sent_;
     net::Dirt dirt_sent_;
@@ -805,6 +859,58 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (!m.have_mules || net::SeqAccept(x.seq, m.mules.seq)) m.mules = std::move(x), m.mules_new = m.have_mules = true;
         }
+    } else if (type == net::kMsgHolograms) {
+        net::Holograms x;
+        if (!net::DecodeHolograms(data, &x)) {
+            Bad("holograms", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_holograms || net::SeqAccept(x.seq, m.holograms.seq))
+                m.holograms = std::move(x), m.holograms_new = m.have_holograms = true;
+        }
+    } else if (type == net::kMsgRescue) {
+        net::Rescue x;
+        if (!net::DecodeRescue(data, &x)) {
+            Bad("rescue", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_rescue || net::SeqAccept(x.seq, m.rescue.seq)) m.rescue = x, m.rescue_new = m.have_rescue = true;
+        }
+    } else if (type == net::kMsgCreatures) {
+        net::Creatures x;
+        if (!net::DecodeCreatures(data, &x)) {
+            Bad("creatures", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_creatures || net::SeqAccept(x.seq, m.creatures.seq))
+                m.creatures = std::move(x), m.creatures_new = m.have_creatures = true;
+        }
+    } else if (type == net::kMsgTruckGuns) {
+        net::TruckGuns x;
+        if (!net::DecodeTruckGuns(data, &x)) {
+            Bad("truck guns", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_truckguns || net::SeqAccept(x.seq, m.truckguns.seq))
+                m.truckguns = std::move(x), m.truckguns_new = m.have_truckguns = true;
+        }
+    } else if (type == net::kMsgHooks) {
+        net::Hooks x;
+        if (!net::DecodeHooks(data, &x)) {
+            Bad("hooks", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_hooks || net::SeqAccept(x.seq, m.hooks.seq)) m.hooks = std::move(x), m.hooks_new = m.have_hooks = true;
+        }
+    } else if (type == net::kMsgWatchers) {
+        net::Watchers x;
+        if (!net::DecodeWatchers(data, &x)) {
+            Bad("Watchers", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_watchers || net::SeqAccept(x.seq, m.watchers.seq))
+                m.watchers = std::move(x), m.watchers_new = m.have_watchers = true;
+        }
     } else if (type == net::kMsgGear) {
         net::Gear g;
         if (!net::DecodeGear(data, &g)) {
@@ -927,6 +1033,14 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             for (const net::Shot& s : shots)
                 if (r.shots.First(s.id) && g_partner_shots.size() < 256) g_partner_shots.push_back({origin, s});
         }
+    } else if (type == net::kMsgHit) {
+        net::Hit h;
+        if (!net::DecodeHit(data, &h)) {
+            Bad("hit", data.size(), origin);
+        } else if (r.hits.First(h.id)) {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (g_partner_hits.size() < 64) g_partner_hits.push_back({origin, h});
+        }
     } else if (type == net::kMsgThrow) {
         net::Throw t;
         if (!net::DecodeThrow(data, &t)) {
@@ -934,6 +1048,14 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
         } else if (r.throws.First(t.id)) {
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_partner_throws.size() < 128) g_partner_throws.push_back({origin, t});
+        }
+    } else if (type == net::kMsgSpecial) {
+        net::Special s;
+        if (!net::DecodeSpecial(data, &s)) {
+            Bad("special weapon", data.size(), origin);
+        } else if (r.specials.First(s.id)) {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (g_partner_specials.size() < 128) g_partner_specials.push_back({origin, s});
         }
     } else if (type == net::kMsgEvents) {
         std::vector<net::WorldEvent> ev;
@@ -1021,6 +1143,35 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_tables_in.size() < 64) g_tables_in.push_back(data);
         }
+    } else if (type == net::kMsgStock) {
+        net::StockOrder o;
+        net::StockAnswer a;
+        net::Stocks s;
+        net::StockBoxes boxes;
+        const bool order = host() && net::DecodeStockOrder(data, &o), answer = !host() && origin == 0 && net::DecodeStockAnswer(data, &a),
+                   boxed = !host() && origin == 0 && net::DecodeStockBoxes(data, &boxes);
+        if (!order && !answer && !boxed && (host() || origin != 0 || !net::DecodeStocks(data, &s))) {
+            Bad("station stock", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (order && g_stock_in.orders.size() < 64) g_stock_in.orders.push_back({origin, o});
+            if (answer && g_stock_in.answers.size() < 64) g_stock_in.answers.push_back(a);
+            if (boxed && g_stock_in.boxes.size() < 64) g_stock_in.boxes.push_back(std::move(boxes));
+            if (!order && !answer && !boxed && g_stock_in.stocks.size() < 64) g_stock_in.stocks.push_back(std::move(s));
+        }
+    } else if (type == net::kMsgWheel) {
+        net::WheelSay s;
+        net::WheelWord w;
+        const bool said = host() && net::DecodeWheelSay(data, &s);
+        if (!said && (host() || origin != 0 || !net::DecodeWheelWord(data, &w))) {
+            Bad("truck driver", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (g_wheel_in.said.size() >= 64) g_wheel_in.said.erase(g_wheel_in.said.begin());  // the newest count
+            if (g_wheel_in.words.size() >= 64) g_wheel_in.words.erase(g_wheel_in.words.begin());
+            if (said) g_wheel_in.said.push_back({origin, s});
+            else g_wheel_in.words.push_back(w);
+        }
     } else if (type == net::kMsgFlight) {
         net::Flight f;
         if (!net::DecodeFlight(data, &f)) {
@@ -1052,7 +1203,11 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             Bad("music", data.size(), origin);
         } else {
             std::lock_guard<std::mutex> lock(g_pose_mutex);
-            if (!m.have_music || net::PoseNewer(mu.seq, m.music.seq)) m.music = std::move(mu), m.have_music = true;
+            if (!m.have_music || net::PoseNewer(mu.seq, m.music.seq)) {
+                m.music = std::move(mu);
+                m.have_music = true;
+                m.music_received_ms = GetTickCount64();
+            }
         }
     } else if (type == net::kMsgLike) {
         std::uint8_t target = 0;
@@ -1162,7 +1317,7 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             p.player = static_cast<std::uint8_t>(origin);
             {  // on another continent: no body, name, floor or marker of theirs here
                 std::lock_guard<std::mutex> l(g_pose_mutex);
-                if ((p.flags & net::Pose::kHasEntity) && net::OtherMap(p.area, g_local_pose.area))
+                if ((p.flags & net::Pose::kHasEntity) && solo::Apart(p.area, g_local_pose.area))
                     p.flags = static_cast<std::uint8_t>((p.flags & ~net::Pose::kHasEntity) | net::Pose::kElsewhere);
             }
             if (r.have_pose && (p.flags & net::Pose::kHasEntity) != (r.pose_flags & net::Pose::kHasEntity))
@@ -1419,6 +1574,16 @@ void Net::SendLocal(std::uint64_t now) {
                 }
                 if (!batch.empty()) link_.Send(net::EncodeShots(batch));
             }
+            {  // the hits on you, the same way
+                std::vector<net::Hit> hits;
+                {
+                    std::lock_guard<std::mutex> l(g_pose_mutex);
+                    for (HitOut& o : g_hits_out)
+                        if (hits.size() < 4) hits.push_back(o.hit), --o.left;
+                    std::erase_if(g_hits_out, [](const HitOut& o) { return o.left == 0; });
+                }
+                for (const net::Hit& h : hits) link_.Send(net::EncodeHit(h));
+            }
             // on schedule, not "33 ms after the last one": Sleep wakes in ~16 ms steps, which would give ~21 a second
             next_pose_ms_ = next_pose_ms_ + kPoseIntervalMs < now ? now : next_pose_ms_ + kPoseIntervalMs;
         }
@@ -1463,6 +1628,66 @@ void Net::SendLocal(std::uint64_t now) {
             if (have) x.list = std::move(g_local_mules);
         }
         if (have) x.seq = ++mules_seq_, link_.Send(net::EncodeMules(x));
+    }
+    {
+        net::Holograms x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_holograms_new, false);
+            if (have) x = std::move(g_local_holograms);
+        }
+        if (have) x.seq = ++holograms_seq_, link_.Send(net::EncodeHolograms(x));
+    }
+    {
+        net::Rescue x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_rescue_new, false);
+            x = g_local_rescue;
+        }
+        if (have) x.seq = ++rescue_seq_, link_.Send(net::EncodeRescue(x));
+    }
+    {
+        net::Creatures x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_creatures_new, false);
+            if (have) x = std::move(g_local_creatures);
+        }
+        if (have) x.seq = ++creatures_seq_, link_.Send(net::EncodeCreatures(x));
+    }
+    {
+        net::TruckGuns x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_truckguns_new, false);
+            if (have) x = std::move(g_local_truckguns);
+        }
+        if (have) x.seq = ++truckguns_seq_, link_.Send(net::EncodeTruckGuns(x));
+    }
+    {
+        net::Hooks x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_hooks_new, false);
+            if (have) x = std::move(g_local_hooks);
+        }
+        if (have) x.seq = ++hooks_seq_, link_.Send(net::EncodeHooks(x));
+    }
+    {
+        net::Watchers x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_watchers_new, false);
+            if (have) x = std::move(g_local_watchers);
+        }
+        if (have) x.seq = ++watchers_seq_, link_.Send(net::EncodeWatchers(x));
     }
     {  // the enemy report (log only): on a change (not too often), and again now and then; relayed by the host
         net::Enemies e;
@@ -1544,6 +1769,16 @@ void Net::SendLocal(std::uint64_t now) {
         }
         for (const net::Throw& t : out) link_.Send(net::EncodeThrow(t));
     }
+    {  // special weapons (public issue 48), as the throws
+        std::vector<net::Special> out;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            for (SpecialOut& o : g_specials_out)
+                if (out.size() < 8) out.push_back(o.s), --o.left;
+            std::erase_if(g_specials_out, [](const SpecialOut& o) { return o.left == 0; });
+        }
+        for (const net::Special& s : out) link_.Send(net::EncodeSpecial(s));
+    }
     {  // posts (issue #29): the host's per guest, the guest's ops
         std::vector<std::vector<std::uint8_t>> out[kPlayers];
         std::vector<net::PostOp> ops;
@@ -1567,6 +1802,24 @@ void Net::SendLocal(std::uint64_t now) {
         }
         for (const ListMessage& m : out)
             if (link_.peer_connected(m.player)) link_.SendTo(m.player, m.bytes);
+    }
+    {  // the stations' materials: an order is asked again until answered (stationstock.cpp)
+        std::vector<std::pair<int, std::vector<std::uint8_t>>> out;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            out.swap(g_stock_out);
+        }
+        for (const auto& [player, m] : out)
+            if (link_.peer_connected(player)) link_.SendTo(player, m);
+    }
+    {  // who drives which truck: said again every 250 ms (truckowner.cpp)
+        std::vector<std::pair<int, std::vector<std::uint8_t>>> out;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            out.swap(g_wheel_out);
+        }
+        for (const auto& [player, m] : out)
+            if (link_.peer_connected(player)) link_.SendTo(player, m);
     }
     {  // world pick-ups: each resent for net::kPickupResendMs, to every peer
         std::lock_guard<std::mutex> l(g_pose_mutex);
@@ -1742,15 +1995,15 @@ void Net::SendLocal(std::uint64_t now) {
         link_.Send(net::EncodeDirt(d));
         dirt_sent_ = d, have_dirt_sent_ = true, dirt_sent_ms_ = now;
     }
-    if (now - party_ms_ >= 150) {
-        party_ms_ = now;
-        net::Party p;
-        std::uint64_t updated;
-        {
-            std::lock_guard lock(g_pose_mutex);
-            p = g_local_party;
-            updated = g_party_updated;
-        }
+    net::Party p;
+    std::uint64_t updated;
+    {
+        std::lock_guard lock(g_pose_mutex);
+        p = g_local_party;
+        updated = g_party_updated;
+    }
+    if (now - party_ms_ >= (p.scene == party_scene_ ? 150 : 10)) {  // a new scene at once: one that waits for all starts on it
+        party_ms_ = now, party_scene_ = p.scene;
         // A stalled simulation must not renew its last vote indefinitely.
         if (updated && updated <= now && now - updated < 750) {
             p.seq = ++party_seq_;
@@ -2160,7 +2413,7 @@ bool Start(const Config& in, const std::wstring& mod_dir) {
     {
         std::lock_guard<std::mutex> l(g_pose_mutex);  // nothing from an earlier session
         g_local_new = g_have_local_gear = false;
-        g_have_local_enemies = g_local_mules_new = false;
+        g_have_local_enemies = g_local_mules_new = g_local_holograms_new = g_local_rescue_new = g_local_truckguns_new = g_local_hooks_new = g_local_creatures_new = g_local_watchers_new = false;
         g_boss_out_ms = 0, g_boss_in_new = g_have_boss_in = false;
         g_have_local_cargo = false;
         g_have_local_backpack = false;
@@ -2179,6 +2432,8 @@ bool Start(const Config& in, const std::wstring& mod_dir) {
         g_new_repairs.clear(), g_my_repairs.clear();
         g_new_likes.clear(), g_my_likes.clear(), g_have_local_likes = false;
         g_have_local_music = false;
+        g_stock_out.clear(), g_stock_in = {};
+        g_wheel_out.clear(), g_wheel_in = {};
         g_local_rises.fill(0);
     }
     g_floor_guests = 0;
@@ -2262,6 +2517,96 @@ bool TakeMules(int player, net::Mules* out) {
     Mailbox& m = g_mail[player];
     if (!std::exchange(m.mules_new, false)) return false;
     *out = m.mules;
+    return true;
+}
+
+void PublishWatchers(net::Watchers watchers) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_watchers = std::move(watchers);
+    g_local_watchers_new = true;
+}
+
+bool TakeWatchers(int player, net::Watchers* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.watchers_new, false)) return false;
+    *out = m.watchers;
+    return true;
+}
+
+void PublishHolograms(net::Holograms holograms) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_holograms = std::move(holograms);
+    g_local_holograms_new = true;
+}
+
+void PublishRescue(const net::Rescue& rescue) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_rescue = rescue;
+    g_local_rescue_new = true;
+}
+
+bool TakeRescue(int player, net::Rescue* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.rescue_new, false)) return false;
+    *out = m.rescue;
+    return true;
+}
+
+void PublishCreatures(net::Creatures creatures) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_creatures = std::move(creatures);
+    g_local_creatures_new = true;
+}
+
+bool TakeCreatures(int player, net::Creatures* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.creatures_new, false)) return false;
+    *out = m.creatures;
+    return true;
+}
+
+void PublishTruckGuns(net::TruckGuns truckguns) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_truckguns = std::move(truckguns);
+    g_local_truckguns_new = true;
+}
+
+bool TakeTruckGuns(int player, net::TruckGuns* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.truckguns_new, false)) return false;
+    *out = m.truckguns;
+    return true;
+}
+
+void PublishHooks(net::Hooks hooks) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_hooks = std::move(hooks);
+    g_local_hooks_new = true;
+}
+
+bool TakeHooks(int player, net::Hooks* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.hooks_new, false)) return false;
+    *out = m.hooks;
+    return true;
+}
+
+bool TakeHolograms(int player, net::Holograms* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.holograms_new, false)) return false;
+    *out = m.holograms;
     return true;
 }
 
@@ -2454,6 +2799,21 @@ void TakePartnerShots(std::vector<PartnerShot>* out) {
     g_partner_shots.clear();
 }
 
+void QueueHit(const net::Hit& h) {
+    if (!g_connected.load()) return;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (!g_hit_id) g_hit_id = static_cast<std::uint16_t>(GetTickCount64() * 40503u ^ GetCurrentProcessId()) | 1;
+    if (g_hits_out.size() >= 16) return;  // more than can be seen
+    g_hits_out.push_back({h, net::kHitSends});
+    g_hits_out.back().hit.id = g_hit_id++;
+}
+
+void TakePartnerHits(std::vector<PartnerHit>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    out->insert(out->end(), g_partner_hits.begin(), g_partner_hits.end());
+    g_partner_hits.clear();
+}
+
 void QueueThrow(const net::Throw& t) {
     if (!g_connected.load()) return;
     std::lock_guard<std::mutex> l(g_pose_mutex);
@@ -2468,6 +2828,22 @@ void TakePartnerThrows(std::vector<PartnerThrow>* out) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
     out->insert(out->end(), g_partner_throws.begin(), g_partner_throws.end());
     g_partner_throws.clear();
+}
+
+void QueueSpecial(const net::Special& s, unsigned sends) {
+    if (!g_connected.load()) return;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (!g_special_id) g_special_id = static_cast<std::uint16_t>(GetTickCount64() * 2654435761u ^ GetCurrentProcessId()) | 1;
+    if (g_specials_out.size() >= 64) g_specials_out.erase(g_specials_out.begin());
+    net::Special x = s;
+    x.id = g_special_id++;
+    g_specials_out.push_back({x, sends});
+}
+
+void TakePartnerSpecials(std::vector<PartnerSpecial>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    out->insert(out->end(), g_partner_specials.begin(), g_partner_specials.end());
+    g_partner_specials.clear();
 }
 
 void QueueEvent(const net::WorldEvent& e, unsigned sends) {
@@ -2569,6 +2945,26 @@ void TakeFlights(std::vector<net::Flight>* out) {
     g_flights_in.clear();
 }
 
+void SendStock(int player, std::vector<std::uint8_t> msg) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (g_stock_out.size() < 64) g_stock_out.push_back({player, std::move(msg)});
+}
+
+StockMail TakeStock() {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    return std::exchange(g_stock_in, {});
+}
+
+void SendWheel(int player, std::vector<std::uint8_t> msg) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (g_wheel_out.size() < 64) g_wheel_out.push_back({player, std::move(msg)});
+}
+
+WheelMail TakeWheels() {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    return std::exchange(g_wheel_in, {});
+}
+
 void SetHostPicks(std::vector<net::Pick> picks) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
     g_picks_out = std::move(picks);
@@ -2631,8 +3027,10 @@ void PublishMusic(const net::Music& music) {
 bool ReadMusic(int player, net::Music* out) {
     if (player < 0 || player >= kPlayers) return false;
     std::lock_guard<std::mutex> l(g_pose_mutex);
-    if (g_mail[player].have_music) *out = g_mail[player].music;
-    return g_mail[player].have_music;
+    const auto& m = g_mail[player];
+    if (!m.have_music || !jukebox::Fresh(GetTickCount64(),m.music_received_ms)) return false;
+    *out = m.music;
+    return true;
 }
 
 void QueueLike(int target) {

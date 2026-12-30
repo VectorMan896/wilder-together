@@ -37,4 +37,20 @@ public:
     }
 };
 
+// The story orders finished here in the last 30 s, whoever handed them in.
+class RecentFinishes {
+    struct Entry {
+        std::uint64_t handle, time;
+    };
+    std::vector<Entry> entries;
+public:
+    void Add(std::uint64_t handle, std::uint64_t now) {
+        std::erase_if(entries, [&](const Entry& e) { return e.handle == handle || (now > e.time && now - e.time >= 30000); });
+        entries.push_back({handle, now});
+    }
+    bool Has(std::uint64_t handle, std::uint64_t now) const {
+        return std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.handle == handle && (now < e.time || now - e.time < 30000); });
+    }
+};
+
 }  // namespace ds2coop::orderlog

@@ -19,6 +19,8 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/passenger.hpp"
+#include "mod/hazards.hpp"
+#include "mod/vehicleprobe.hpp"
 
 namespace ds2coop::game {
 
@@ -133,7 +135,15 @@ const char* const kKeep[] = {
 // DSPlayerState is not prepared (0xE03EB0), which on the body (its logic muted) is never: the entity update 0x1B3550 then
 // sets byte 0x619B9CF, and a load's final step (0x70BED5) waits for it to be 0: the endless loading screens (2026-12-09).
 const char* const kMuteAlso[] = {"DSPlayerMover.MsgEntityTeleported", "HumanoidMover.MsgEntityTeleported",
-                                 "DSPlayerEntity.MsgEntityPreparing"};
+                                 "DSPlayerEntity.MsgEntityPreparing",
+                                 // Parts that attack when the animation says so (docs/re/melee.md): the partner's own
+                                 // game makes their hits, the copy shows the move only.
+                                 "AnimationAttackEventComponent.MsgAnimationTextEvent",
+                                 "DSAnimationAttackTriggerComponent.MsgAnimationEventEnds",
+                                 "DSAnimationAttackTriggerComponent.MsgAnimationEventStarts",
+                                 "DamageOnAnimationComponent.MsgAnimationTextEvent",
+                                 "MeleeDamageComponent.MsgAnimationTextEvent",
+                                 "MeleeWeaponComponent.MsgAnimationTextEvent"};
 
 // A handler slot often holds a 5-byte jmp to the real function: followed (up to 3 jumps).
 const void* FollowJumps(const void* fn) {
@@ -717,7 +727,8 @@ namespace {
 // Where the game puts its sound objects while you are silent. Written and read without a lock: a torn entry costs one sound.
 struct Placed {
     std::atomic<std::uint64_t> object{0};
-    std::atomic<double> x{0}, y{0};
+    std::atomic<double> x{0}, y{0}, z{0};
+    std::atomic<std::uint64_t> placed{0};
 };
 Placed g_placed[4096];
 Placed& PlacedOf(std::uint64_t object) { return g_placed[(object * 0x9E3779B97F4A7C15ull) >> 52]; }
@@ -727,11 +738,14 @@ std::map<std::uint32_t, int> g_events[2];  // the events the game started while 
 using PlaceFn = int(__cdecl*)(std::uint64_t object, const void* transform, int flags);
 PlaceFn g_place = nullptr;
 int __cdecl PlaceDetour(std::uint64_t object, const void* transform, int flags) {
-    if (g_silent[0].load(std::memory_order_relaxed) && transform) {
+    if ((hazards::Listening() || g_silent[0].load(std::memory_order_relaxed)) && transform) {
         double at[3];  // Wwise's: two vectors of floats, then x, z, y
         std::memcpy(at, static_cast<const char*>(transform) + 24, sizeof(at));
         Placed& p = PlacedOf(object);
+        p.placed.store(0);
         p.object.store(object), p.x.store(at[0]), p.y.store(at[2]);
+        p.z.store(at[1]);
+        p.placed.store(GetTickCount64());
     }
     return g_place(object, transform, flags);
 }
@@ -759,6 +773,13 @@ unsigned __cdecl PostDetour(unsigned event, std::uint64_t object, unsigned flags
         if (here) return 0;  // not playing
     }
     const unsigned made = g_post(event, object, flags, callback, cookie, externals, external, playing);
+    if (made && hazards::Listening() && hazards::Event(event)) {
+        const auto& p=PlacedOf(object);
+        auto stamp=p.placed.load();
+        const hazards::Point xyz{p.x.load(),p.y.load(),p.z.load()};
+        if (p.object.load()!=object || stamp!=p.placed.load()) stamp=0;
+        hazards::Heard(event,object,xyz,stamp);
+    }
     if (made) {
         std::lock_guard<std::mutex> l(g_posted_lock);
         g_posted[made % std::size(g_posted)] = {made, event, object};
@@ -832,6 +853,7 @@ bool SeatPlace(int slot, WorldTransform* at) {
     if (passenger::Sits(local, &v, &sway) == vehicle)
         for (int k = 0; k < 3; ++k) seat.at[k] += sway[k];
     else if (!GetWorldTransform(vehicle, &v)) return false;
+    else seat.at[2] += vehicleprobe::CabinUp(vehicle);
     passenger::FromTruck(v.pos, v.rot, seat, at->pos, at->rot);
     return true;
 }

@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "mod/melee_rules.hpp"
+#include "mod/wind_rules.hpp"
 #include "net/pulses.hpp"
 
 namespace ds2coop::game {
@@ -110,6 +112,33 @@ private:
     int seen_ = 0;  // bit k: tag k was on during this watch
     bool first_ = false;
     bool ids_logged_ = false;
+};
+
+// Whether a character plays a melee move (public #29, docs/re/melee.md; log only): from each start on, for kWatchMs or
+// until the next, the melee tags its own graph raises. One line per move. Game thread. `pulsed`: the starting pulse
+// fired this frame (`vars` may hold it too).
+class MeleeWatch {
+public:
+    static constexpr unsigned long long kWatchMs = 1500;
+    void Tick(const char* who, void* entity, const AnimVars& vars, bool pulsed, unsigned long long now);
+
+private:
+    void Report(const char* who, unsigned long long now);
+    melee::Starts starts_;
+    float kind_ = 0, variant_ = 0;
+    unsigned long long since_ = 0;  // 0: no move watched
+    unsigned long long first_ms_ = 0;
+    std::uint32_t seen_ = 0;  // bit k: melee::kTags[k] was on
+};
+
+// Whether a character leans into strong wind (public #28, docs/re/wind-and-mask.md; log only): its values ask for the pose,
+// its own graph says whether an upper body pose plays. One line per stretch of wind. Game thread. True when a body passed.
+class WindWatch {
+public:
+    bool Tick(const char* who, void* entity, const AnimVars& vars, unsigned long long now);
+
+private:
+    wind::Gust gust_;
 };
 
 }  // namespace ds2coop::game

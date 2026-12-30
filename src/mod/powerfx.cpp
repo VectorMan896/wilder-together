@@ -53,7 +53,7 @@ struct Emitter {
 std::array<Emitter, 16> emitters;
 const Engine* engine{};
 
-void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time now, bool quiet) {
+void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time now, bool quiet,const char* hazard=nullptr) {
     static Engine api;
     if (!api.ready || !api.ready()) return;
     engine = &api;
@@ -67,7 +67,7 @@ void Sound(int source, std::uint8_t step, const double pos[3], float gain, Time 
         }
         const auto placed = api.place(id, EmitterTransform(pos), 3);
         const auto volume = api.volume(id, 0, gain);  // DS2's default listener
-        const Cue cue = SoundFor(step);
+        const Cue cue = hazard ? Cue{hazard,nullptr} : SoundFor(step);
         if (placed == kSuccess && volume == kSuccess) {
             for (const char* name : {cue.name, cue.alternate, cue.last}) {
                 if (!name) continue;
@@ -105,6 +105,10 @@ void Play(int source, std::uint8_t step, const double pos[3], bool quiet) {
     if (!gain) return;
     const Time now = GetTickCount64();
     Sound(source, step, pos, gain, now, quiet);
+}
+
+void HazardSound(const char* event,const double* pos,double distance,Time now) {
+    if (const auto gain=Gain(distance); event && gain>0) Sound(0,0,pos,gain,now,false,event);
 }
 
 void Tick(Time now) {

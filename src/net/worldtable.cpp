@@ -27,7 +27,7 @@ std::vector<std::vector<std::uint8_t>> EncodeTable(Table kind, std::uint32_t wor
 
 bool TableInbox::Add(std::span<const std::uint8_t> in, std::optional<WholeTable>* out) {
     out->reset();
-    if (in.size() < kTableHeader || in[0] != kMsgTable || in[1] < 1 || in[1] > 4) return false;
+    if (in.size() < kTableHeader || in[0] != kMsgTable || in[1] < 1 || in[1] > 5) return false;
     const std::size_t page = in[2], pages = in[3], n = in[4];
     if (!pages || page >= pages || n > kTableRows || (!n && pages > 1) || in.size() != kTableHeader + n * kTableRow) return false;
     std::uint32_t world = 0;
@@ -40,6 +40,7 @@ bool TableInbox::Add(std::span<const std::uint8_t> in, std::optional<WholeTable>
         const Table kind = static_cast<Table>(in[1]);
         const bool ok = kind == Table::orders   ? r.value > 0 && r.value <= (kInProgress | kDone) && !r.level
                         : kind == Table::corpus ? !r.level && r.key <= 1u << 27
+                        : kind == Table::lost ? LostKey(r.key) && r.value != 0 && r.value != -1 && !r.level
                         : kind == Table::tracks ? r.value >= 0 && r.value <= 10000 && !r.level
                                                 : r.value >= 0 && r.level <= 5;
         if (!r.key || !ok) return false;
@@ -51,6 +52,11 @@ bool TableInbox::Add(std::span<const std::uint8_t> in, std::optional<WholeTable>
     WholeTable t{static_cast<Table>(in[1]), world, {}};
     for (const auto& p : r.pages) t.rows.insert(t.rows.end(), p->begin(), p->end());
     r = {};
+    if (t.kind == Table::lost) {
+        std::sort(t.rows.begin(), t.rows.end(), [](auto a, auto b) { return a.key < b.key; });
+        for (std::size_t i = 1; i < t.rows.size(); ++i)
+            if (t.rows[i - 1].key == t.rows[i].key) return false;
+    }
     *out = std::move(t);
     return true;
 }

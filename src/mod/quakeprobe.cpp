@@ -1,5 +1,6 @@
 #include "mod/quakeprobe.hpp"
 
+#include <map>
 #include <windows.h>
 #include <intrin.h>
 
@@ -11,6 +12,7 @@
 #include "mod/handprobe.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 
 namespace ds2coop::quakeprobe {
@@ -52,8 +54,11 @@ void __fastcall QuakeDetour(const void* guid, bool flag) {
 }
 thread_local bool t_applying = false;  // starting the host's quake here
 thread_local bool t_guests = false;    // on the host: starting a guest's quake
-RepeatFilter g_recent;  // the host's: game thread
-MainShock g_main;       // the same
+ShockQueue g_shocks;  // game thread, current host world only
+// A guest: the host's warnings whose main shock has not come yet, and what came already.
+std::map<Resource, std::uint64_t> g_warned;
+RepeatFilter g_came;
+constexpr std::uint64_t kBothMs = 50 * 1000;  // the host plays a missing main shock after at most 30 s
 
 bool Connected() { return session::Active() && session::PartnerConnected() && session::MyPlayer() >= 0; }
 
@@ -73,12 +78,12 @@ void __fastcall PlayDetour(void* self, const void* guid, bool flag) {
             LOG("[quake] a guest's own quake while connected: not played here, sent to the host");
             return;
         }
-        if (!g_recent.Allow(e.guid, e.flag, GetTickCount64())) {
+        g_shocks.SetWorld(session::World());
+        if (!g_shocks.Played(e.guid, e.flag, t_guests, GetTickCount64())) {
             LOG("[quake] dropped: the same quake played less than %llu s ago",
                 static_cast<unsigned long long>(kQuakeRepeatMs / 1000));
             return;
         }
-        g_main.Played(e.guid, e.flag, t_guests, GetTickCount64());
         session::QueueEvent(e);
         LOG("[quake] sent to the guests");
     }
@@ -101,10 +106,19 @@ void Start(const void* guid, bool flag) {
 }  // namespace
 
 void Tick(std::uint64_t now) {
+    g_shocks.SetWorld(Connected() && session::MyPlayer() == 0 ? session::World() : 0);
+    if (!Connected()) g_warned.clear(), g_came = {};
+    std::erase_if(g_warned, [&](const auto& w) {
+        if (now - w.second < kBothMs) return false;
+        selfcheck::Auto("quake-both", false, "a warning, and no main shock within %llu s", static_cast<unsigned long long>(kBothMs / 1000));
+        return true;
+    });
+    if (!g_shocks.world) return;
     const auto state = game::ReadGameState();
-    if (state.loading || state.cutscene || !g_main.Due(now) || !Connected() || session::MyPlayer() != 0) return;
-    LOG("[quake] no main shock 15 s after a guest's warning: played now");
-    Start(g_main.guid.data(), false);
+    Resource guid{};
+    if (!state.known || state.loading || state.cutscene || !g_shocks.Due(now, guid)) return;
+    Note("requesting missing main shock", guid.data(), 0);
+    Start(guid.data(), false);
 }
 
 void Apply(int player, const net::WorldEvent& e) {
@@ -119,6 +133,7 @@ void Apply(int player, const net::WorldEvent& e) {
     }
     if (game::ReadGameState().cutscene) {
         LOG("[quake] %s quake came during a cutscene here: not played", whose);
+        g_warned.erase(e.guid);
         return;
     }
     if (host) LOG("[quake] guest %d's quake: played here and sent to everyone, unless a repeat", player);
@@ -127,6 +142,11 @@ void Apply(int player, const net::WorldEvent& e) {
     Start(e.guid.data(), e.flag != 0);
     t_applying = t_guests = false;
     Note(host ? "a guest's quake started here" : "the host's quake played here", e.guid.data(), e.flag);
+    if (host) return;
+    const std::uint64_t now = GetTickCount64();
+    if (!g_came.Allow(e.guid, e.flag, now)) selfcheck::Auto("quake-both", false, "the same %s came twice", e.flag ? "warning" : "main shock");
+    else if (e.flag) g_warned[e.guid] = now;
+    else if (g_warned.erase(e.guid)) selfcheck::Auto("quake-both", true, "one warning, then one main shock");
 }
 
 void Install() {

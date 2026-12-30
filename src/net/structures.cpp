@@ -149,6 +149,7 @@ bool WearChanged(float known, float now, bool hosting) {
 
 namespace {
 constexpr std::uint8_t kHasRest = 2;  // in the points' flag, on the wire and in the file; the game's own is 0 or 1
+constexpr std::uint8_t kHeld = 4;     // the same, on the wire only; a build before it takes no notice
 // The points as they are sent and kept: with the rest as two more.
 std::vector<RopePoint> SentPoints(const Structure& s) {
     std::vector<RopePoint> all = s.points;
@@ -158,7 +159,7 @@ std::vector<RopePoint> SentPoints(const Structure& s) {
 std::uint8_t SentFlag(const Structure& s) { return static_cast<std::uint8_t>((s.points_flag ? 1 : 0) | (s.rest ? kHasRest : 0)); }
 // `s->points` and the flag as they came in. False: a rest without its two.
 bool TakeRest(Structure* s, std::uint8_t flag) {
-    s->points_flag = flag & 1;
+    s->points_flag = flag & 1, s->held = (flag & kHeld) != 0;
     if (!(flag & kHasRest)) return true;
     if (s->points.size() < 2) return false;
     s->rest = RopeRest{s->points[s->points.size() - 2], s->points.back()};
@@ -270,22 +271,44 @@ bool ReadSignLikes(const WorldEvent& e, std::int32_t* likes) {
 }
 
 bool MapStation(std::uint8_t kind) { return kind == kSafehouse || kind == kPostBox; }
-bool MapRoad(std::uint8_t kind) { return kind == kRoad || kind == kMonorail; }
+bool Mine(std::uint8_t kind) { return kind == kMine || kind == kMineStation; }
+bool MapRoad(std::uint8_t kind) { return kind == kRoad || kind == kMonorail || Mine(kind); }
+
+bool Any(const MineFuel& f) { return Any(f.paid) || f.used != 0; }
+void AddFuel(MineFuel* to, const MineFuel& add) {
+    AddMaterials(&to->paid, add.paid);
+    to->used = std::min(to->used + add.used, kMostMaterial);
+}
+void RaiseFuel(MineFuel* to, const MineFuel& at_least) {
+    RaiseMaterials(&to->paid, at_least.paid);
+    to->used = std::max(to->used, at_least.used);
+}
+MineFuel CountFuel(const MineFuel& here, MineFuel* total, MineFuel* had, bool* counted, MineFuel* gained) {
+    bool twice = *counted;
+    MineFuel put;
+    put.used = CountLikes(here.used, &total->used, &had->used, &twice, &gained->used);
+    put.paid = CountMaterials(here.paid, &total->paid, &had->paid, counted, &gained->paid);
+    return put;
+}
 
 WorldEvent StationEvent(const StationPay& s) {
     WorldEvent e;
-    e.kind = EventKind::station, e.flag = s.flag, e.guid[0] = s.kind;
+    e.kind = EventKind::station, e.flag = s.flag, e.guid[0] = s.kind, e.guid[1] = s.fuel, e.guid[2] = s.level;
     std::memcpy(e.guid.data() + 4, &s.id, 4);
+    std::memcpy(e.guid.data() + 8, &s.used, 4);
     std::memcpy(e.state.data(), s.amounts.data(), sizeof(s.amounts));
     return e;
 }
 
 bool ParseStation(const WorldEvent& e, StationPay* out) {
     StationPay s;
-    s.kind = e.guid[0], s.flag = e.flag;
+    s.kind = e.guid[0], s.flag = e.flag, s.fuel = e.guid[1] != 0, s.level = e.guid[2];
     std::memcpy(&s.id, e.guid.data() + 4, 4);
+    std::memcpy(&s.used, e.guid.data() + 8, 4);
     std::memcpy(s.amounts.data(), e.state.data(), sizeof(s.amounts));
-    if (e.kind != EventKind::station || s.flag > 2 || !(MapStation(s.kind) || MapRoad(s.kind)) || !ValidMaterials(s.amounts)) return false;
+    if (e.kind != EventKind::station || s.flag > 2 || !ValidMaterials(s.amounts)) return false;
+    if (!MapStation(s.kind) && !MapRoad(s.kind) && !(s.kind == kMineShelf && s.flag < 2)) return false;
+    if (e.guid[1] > 1 || (s.fuel && !Mine(s.kind)) || s.level > 5 || s.used < 0 || s.used > kMostMaterial || (s.used && !s.fuel)) return false;
     *out = s;
     return true;
 }
@@ -315,7 +338,7 @@ std::vector<WorldEvent> ToEvents(const Structure& s) {
     std::vector<WorldEvent> out{ToEvent(s, false)};
     WorldEvent& head = out[0];
     const std::vector<RopePoint> points = SentPoints(s);
-    head.guid[2] = PointsSum(points), head.guid[3] = SentFlag(s), head.guid[9] = static_cast<std::uint8_t>(s.points.size());
+    head.guid[2] = PointsSum(points), head.guid[3] = static_cast<std::uint8_t>(SentFlag(s) | (s.held ? kHeld : 0)), head.guid[9] = static_cast<std::uint8_t>(s.points.size());
     for (std::size_t at = 0; at < points.size(); at += kPerEvent) {
         WorldEvent e = out[0];
         e.flag = 2, e.guid[8] = static_cast<std::uint8_t>(at / kPerEvent + 1);

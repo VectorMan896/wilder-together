@@ -12,6 +12,25 @@ inline bool PairMulePost(net::PostKey local, net::PostKey host, std::size_t loca
 inline bool SameMuleFamily(net::PostKey a, net::PostKey b) {
     return a.id == b.id && (a.node >> 32) && (a.node >> 32) == (b.node >> 32);
 }
+// A box (a postbox, a station) has two lockers the players share, each with a key of its own: the Private one's `node` has this bit too.
+inline constexpr std::uint8_t kSlotPrivate = 0x1B, kSlotPublic = 0x1C;
+inline constexpr std::uint64_t kPrivateLocker = 0x100;
+inline constexpr std::uint8_t kLockers[] = {kSlotPublic, kSlotPrivate};
+inline net::PostKey LockerKey(net::PostKey box, std::uint8_t slot_type) {
+    if (slot_type == kSlotPrivate) box.node |= kPrivateLocker;
+    return box;
+}
+// Whether this is a locker of a box a player built: `built` is what the box's `node` says (posts.cpp).
+inline bool BuiltLocker(net::PostKey key, std::uint64_t built) { return (key.node & ~kPrivateLocker) == built; }
+
+// A piece in a guest's box that mirrors no host piece, in the copy of the host's world. One that came with the copy is the host's: it is
+// never free to take, and goes once two complete views of the host's box do not have it (order cargo stays: its order would fail).
+// Any other was put or made in here since: the host gets it.
+enum class BoxPiece { keep, check_gone, send };
+inline BoxPiece Unmatched(bool copied, bool ordered) {
+    return !copied ? BoxPiece::send : ordered ? BoxPiece::keep : BoxPiece::check_gone;
+}
+
 inline bool MatchStock(std::uint32_t name, float amount, const net::PostPiece& h,
                        bool mule, bool personal, bool stored) {
     return name && name == h.name && !stored && (!mule || (!personal && amount == h.amount));

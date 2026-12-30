@@ -7,6 +7,7 @@ namespace ds2coop::abilities::fx {
 // Game thread. A negative source is the local player.
 void Play(int source, std::uint8_t step, const double pos[3], bool quiet = false);  // quiet: not logged
 void Tick(Time now);
+void HazardSound(const char* event,const double* pos,double distance,Time now);
 // Slot zero is local. Other slots correspond to partner bodies. The effect stands at `pos` in the world; the one of
 // `under` goes along with the body until `up`.
 void Transition(int slot, void* body, std::uint8_t step, const double pos[3], Time now);

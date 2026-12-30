@@ -20,6 +20,10 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/menucheck.hpp"
+#include "mod/orderlog.hpp"
+#include "mod/orders.hpp"
+#include "mod/selfcheck.hpp"
 
 // Trace lines are not flushed one by one (bursts while the world streams): Tick flushes once a frame.
 #define TLOG(...) ::ds2coop::log::WriteQuiet(__VA_ARGS__)
@@ -794,6 +798,7 @@ std::uint64_t __fastcall MenuCloseDetour(std::uint64_t ctl, std::uint64_t b, std
 // +0xC1 system pause, +0xC8 argument (+0x20 open type), +0xB8 skip condition.
 Pass6 g_open_page = nullptr;
 Counter c_open_page;
+std::atomic<std::uint64_t> g_ring_page_ms{0};
 std::uint64_t __fastcall OpenPageDetour(std::uint64_t node, std::uint64_t b, std::uint64_t c, std::uint64_t d,
                                         std::uint64_t e, std::uint64_t f) {
     const void* res = Read<const void*>(reinterpret_cast<void*>(node), 8);
@@ -805,6 +810,7 @@ std::uint64_t __fastcall OpenPageDetour(std::uint64_t node, std::uint64_t b, std
              Read<std::uint8_t>(res, 0xC1), Read<std::uint32_t>(Read<const void*>(res, 0xC8), 0x20),
              Read<const void*>(res, 0xB8), res, Caller(_ReturnAddress()));
     const std::uint64_t r = g_open_page(node, b, c, d, e, f);
+    if (Read<std::uint8_t>(reinterpret_cast<void*>(node), 0x36) == 11 && !Read<std::uint8_t>(reinterpret_cast<void*>(node), 0x32)) g_ring_page_ms = GetTickCount64();
     if (log)
         TLOG("[trace] TUTORIAL script opens a menu page #%d done: skipped %u, page %u", i,
              Read<std::uint8_t>(reinterpret_cast<void*>(node), 0x32), Read<std::uint8_t>(reinterpret_cast<void*>(node), 0x36));
@@ -866,6 +872,32 @@ std::uint64_t __fastcall FindTutorialDetour(std::uint64_t list, std::uint64_t ki
     return r;
 }
 
+// Did a script's menu let go of the player? flags +0x64: bit 1 (2) the lock; the byte +0x66 the page on the screen (+0x67 is something else).
+void CheckLock(std::uint32_t flags) {
+    static menucheck::Lock s_lock;
+    const game::GameState gs = game::ReadGameState();
+    const std::uint32_t page = flags >> 16 & 0xFF;
+    const std::uint64_t now = GetTickCount64();
+    const auto say = s_lock.Look(flags & 2, page, !gs.known || gs.loading || gs.cutscene, now);
+    if (say == menucheck::Lock::Say::nothing) return;
+    const unsigned long long s = s_lock.Held() / 1000;
+    if (say == menucheck::Lock::Say::let_go) {  // PASS only for the route tutorial: a terminal's pages lock and let go too
+        if (g_ring_page_ms && g_ring_page_ms + 1000 >= now - s_lock.Held()) {
+            selfcheck::Auto("menu-stuck", true, "the route tutorial let go after %llu s", s);
+            if (orders::IsShared(orderlog::kSecondOrder))
+                selfcheck::Ask("first-page", session::MyPlayer() > 0 ? "First delivery: did the cargo page show the extra gear, and NOT the order's cargo?"
+                                                                      : "First delivery: did the cargo page show the order's cargo and the extra gear?");
+        }
+    } else if (say == menucheck::Lock::Say::stuck)
+        selfcheck::Auto("menu-stuck", false, "a script's menu locks the input and none is on the screen, for 5 s; locked for %llu s, page flags %X, game state %llX %llX", s,
+                        flags, static_cast<unsigned long long>(gs.lo), static_cast<unsigned long long>(gs.hi));
+    else {
+        LOG("[trace] a script's menu is open for %llu s: page %u, page flags %X, game state %llX %llX", s, page, flags, static_cast<unsigned long long>(gs.lo),
+            static_cast<unsigned long long>(gs.hi));
+        selfcheck::Ask("menu-stuck", "Can you still use and close the menu that is open?");
+    }
+}
+
 // Every frame: the menu work's session flags and the UI page stack ([ui+0x1998], 0x19B8 in 1.10.89: +0x20, +0x7C counts, +0x64 flags).
 std::uint64_t g_ui_state = ~0ull;
 void WatchMenus() {
@@ -876,6 +908,7 @@ void WatchMenus() {
                               std::uint64_t{Read<std::uint8_t>(stack, 0x20)} << 16 |
                               std::uint64_t{Read<std::uint8_t>(stack, 0x7C)} << 24 |
                               std::uint64_t{Read<std::uint32_t>(stack, 0x64)} << 32;
+    CheckLock(static_cast<std::uint32_t>(now >> 32));
     if (now == g_ui_state) return;
     g_ui_state = now;
     TLOG("[trace] TUTORIAL menus: cargo session flags %u %u; UI pages %u / %u, page flags %X (2 = input locked by a "
@@ -954,6 +987,9 @@ void NoteFact(int kind, std::uint64_t context, std::uint64_t fact, std::uint64_t
     if (kind == 2) LogFact("int", context, fact, static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(value))), ret);
     if (kind == 3) LogFact("enum", context, fact, Read<std::uint64_t>(reinterpret_cast<void*>(value), 0), ret);
 }
+
+bool SeesScriptPages() { return g_open_page != nullptr; }
+std::uint64_t RingPageMs() { return g_ring_page_ms; }
 
 void Install(bool diagnostics) {
     const game::Addresses& a = Get();

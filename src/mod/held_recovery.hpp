@@ -20,10 +20,13 @@ struct Held {
     int body_tries = 0;  // moves onto the body that failed (3: given up, it stays hidden and follows the guest)
     std::uint64_t body_try_ms = 0;
     bool room_hidden = false;  // on the body, hidden: the guest is in the private room
-    std::uint64_t room_ms = 0;     // when that was last checked
     int slot_tried = -1;       // the slot type it was last moved to after the guest rearranged (once each)
     std::uint64_t since = 0;  // first seen by HostBodies (it waits up to 3 s for the guest's slot type)
     std::optional<net::FloorClaim> deferred_drop{};
+    bool off_bed = false;  // just taken off a truck: `on_slot` is the truck's, out of it next (HostBeds)
+    bool to_bed = false;   // its guest put it on a truck, near `bed_at`: onto yours next (HostBeds)
+    double bed_at[3] = {};
+    bool bed_bike = false;  // a bike, not a truck
     unsigned labels = ~0u;  // probe: the label lists holding it when last logged (baggage.hpp LabelListsHolding)
 };
 // Keep only logical state during a world transition. Neither the record nor

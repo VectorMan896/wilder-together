@@ -1,4 +1,5 @@
 #include "mod/shotprobe.hpp"
+#include "mod/vehicle-combat.hpp"
 
 #include <windows.h>
 
@@ -15,12 +16,14 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/shots.hpp"
+#include "mod/truckguns.hpp"
 
 namespace ds2coop::shotprobe {
 namespace {
 
 using FireFn = std::uint64_t(__fastcall*)(void* self, void* msg);
 FireFn g_fire = nullptr;
+std::atomic<unsigned> g_held{0};  // the weapon id the local player holds (frame.cpp)
 std::atomic<int> g_logged_other{0}, g_logged_yours{0};
 constexpr int kMaxOther = 10, kMaxYours = 30;  // enemies' guns go through the same handler: most lines for yours
 
@@ -51,6 +54,15 @@ void LogFire(void* self) {
 }
 
 std::uint64_t __fastcall FireDetour(void* self, void* msg) {
+    if (!shots::Replaying()) {
+        static std::atomic<unsigned> ride_requests{}, sticky_requests{};
+        auto seat=ridefire::parent.load();
+        bool candidate=g_held.load()==19;
+        auto& requests=candidate?sticky_requests:ride_requests;
+        if ((seat || candidate) && requests.load()<32 && requests.fetch_add(1)<32)
+            LOG("[ride-fire] request while seated=%d held=%u owner-is-seat=%d (origin unknown)",
+                int(seat!=nullptr),g_held.load(),int(seat && Rd<const void*>(self,0x30)==seat));
+    }
     if (g_logged_other.load() < kMaxOther || g_logged_yours.load() < kMaxYours) {
         __try {
             LogFire(self);
@@ -70,7 +82,7 @@ std::uint64_t __fastcall FireDetour(void* self, void* msg) {
 using AddFn = std::uint64_t(__fastcall*)(void* a1, const void* params);
 AddFn g_add = nullptr;
 SRWLOCK g_site_lock = SRWLOCK_INIT;
-std::atomic<unsigned> g_held{0};  // the weapon id the local player holds (frame.cpp)
+
 std::atomic<void*> g_me{nullptr};  // the local player entity, as the game thread saw it last
 struct Site {
     std::uintptr_t rva;
@@ -135,8 +147,19 @@ std::uint64_t __fastcall AddDetour(void* a1, const void* params) {
                        (now_held && (kind & 0xFFFF) == now_held &&
                         ((a1 && std::strcmp(game::ClassName(a1), ".?AVDSPlayerEntity@@") == 0) ||
                          (shooter && std::strcmp(game::ClassName(shooter), ".?AVDSPlayerEntity@@") == 0))));
+    const auto seat=ridefire::parent.load();
+    const auto source=ridefire::Classify(shots::Replaying(),seat,a1,shooter,yours,unsigned(kind&0xFFFF));
+    if (source!=ridefire::Source::ignore) {
+        static std::atomic<unsigned> seen[static_cast<unsigned>(ridefire::Source::count)]{};
+        auto& count=seen[static_cast<unsigned>(source)];
+        if (count.load()<48 && count.fetch_add(1)<48)
+            LOG("[ride-fire] bullet %s seat=%d seat-match=%d local=%d held=%u gun=%u ammo=%u/%u/%u caller=%llX",
+                ridefire::Label(source),int(seat!=nullptr),int(source==ridefire::Source::vehicle),
+                int(yours),now_held,unsigned(kind&65535),unsigned((kind>>16)&65535),unsigned((kind>>32)&65535),
+                unsigned(kind>>48),static_cast<unsigned long long>(rva));
+    }
     const unsigned held = yours ? now_held : 0;
-    if (yours) shots::OnYourBullet(params);  // to the other players (issue #7)
+    if (yours || (!shots::Replaying() && truckguns::OnBullet(shooter, unsigned(kind & 0xFFFF), params))) shots::OnYourBullet(params);  // to the other players (issue #7)
     AcquireSRWLockExclusive(&g_site_lock);
     Site* s = nullptr;
     for (unsigned i = 0; i < g_site_n; ++i)

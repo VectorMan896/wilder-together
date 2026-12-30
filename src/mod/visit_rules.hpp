@@ -42,7 +42,7 @@ struct Visit {
     int tries = 0;
 
     Action Step(const Seen& s) {
-        if (!s.want) left = false;
+        if (!s.want) left = false, tries = 0;
         if (s.linked) unlinked = 0;
         else if (!unlinked) unlinked = s.now;
         const bool over = !s.want || (unlinked && s.now - unlinked >= kLinkMs);
@@ -67,7 +67,8 @@ struct Visit {
                 return Action::none;
             case State::ready:
                 if (over) return Go(State::off, s), Action::none;
-                if (s.linked && s.host && s.host != s.copy) return Go(State::asking, s), Action::ask;  // the host went on to another
+                if (!s.linked || !s.host) return Action::none;
+                if (s.host != s.copy) return Go(State::asking, s), Action::ask;  // the host went on to another
                 if (s.busy) return Action::none;
                 if (!(s.world && s.free) && !(held && s.now - since >= kBeginMs)) return Action::none;  // dead on the ground: no world
                 held = true;
@@ -78,10 +79,18 @@ struct Visit {
                     if (s.now - since < kBeginMs) return Action::none;
                     if (loaded) return Leave(s, false);
                     held = false;  // nothing was loaded: their own world still stands
-                    return ++tries < kTries ? (Go(State::off, s), Action::release) : GiveUp(s);
+                    // Even the last attempt called KeepInMemory and switched receipts.
+                    // Release them exactly once before suppressing further retries.
+                    if (++tries >= kTries) tries = 0, left = true;
+                    return Go(State::off, s), Action::release;
                 }
                 if (s.busy || !s.world || s.now - since < kQuietMs) return Action::none;
-                loaded = s.copy, tries = 0;
+                // Even an obsolete copy is a foreign world. A later no-start must
+                // take the title path before restoring writes.
+                loaded = s.copy;
+                if (over) return Leave(s, false);
+                if (s.linked && s.host && s.host != s.copy) return Go(State::asking, s), Action::ask;
+                tries = 0;
                 return Go(State::here, s), Action::arrive;
             case State::here: return Action::none;
             case State::leaving: break;

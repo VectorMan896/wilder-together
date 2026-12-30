@@ -18,6 +18,8 @@ void ApplyWeapons(void* body, unsigned long long now_ms);
 void ForgetWeapons(bool remove);
 // The gun made for body `slot` (1..3) by weapon id, or null (shots.cpp plays a partner's shot on it).
 void* BodyGun(int slot, std::uint16_t id);
+// The weapon entity in your hand, or null.
+void* HeldWeapon(void* player);
 // The built-in tools (inventory weapon entries 1..7: the Strand first) the player holds in a hand: bit i - 1 for entry
 // i. The same test as a gun in the hand (its mover on the definition's hand helper), and the tool shown.
 std::uint32_t ToolsInHand(void* player);

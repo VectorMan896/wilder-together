@@ -1,10 +1,13 @@
 #include "mod/stationprobe.hpp"
+#include "mod/facility_stock.hpp"
+#include "mod/session.hpp"
 
 #include <windows.h>
 
 #include <nmmintrin.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -94,7 +97,7 @@ std::string Road(std::uint32_t road) {
     return Text(", road %X: not in the road manager", road);
 }
 
-// What the map wants built (#45, #111): roads 13, mines 17 and 18, monorail 25, boring machines 26.
+// What the map wants built (#45, #111): roads 13, mines 17 and 18, monorail 25, boring machines 26, and the mines' shelves 27.
 std::string MapBuild(const void* c, std::uint8_t kind) {
     std::string now = Text("level %u, you", Rd<std::uint8_t>(c, 0x3F5));
     for (std::size_t m = 0; m < 6; ++m) now += Text(" %d", Rd<std::int32_t>(c, 0x280 + m * 4));
@@ -114,13 +117,20 @@ std::string MapBuild(const void* c, std::uint8_t kind) {
     }
     if (state) now += Text(", rebuilt once %u, state %u", Rd<std::uint8_t>(state, 0x14) & 1, Rd<std::uint8_t>(state, 0x15));
     if (state && kind == 13) now += Road(Rd<std::uint32_t>(state, 0x60));
+    if (kind == 17 || kind == 18 || kind == 27) {
+        const void* node = Rd<void*>(c, 0x258);
+        now += Text(", carrier %u node %08X slots", Rd<std::uint8_t>(node, 0x10), Rd<std::uint32_t>(node, 0x20)) + Slots(node);
+    }
     return now;
 }
 
-void Structures() {
+char* Manager() {
     const auto* init = static_cast<const char*>(game::Get().construction_init);
-    if (!init) return;
-    char* mgr = Rd<char*>(init + 0x16 + Rd<std::int32_t>(init, 0x12), 0);
+    return init ? Rd<char*>(init + 0x16 + Rd<std::int32_t>(init, 0x12), 0) : nullptr;
+}
+
+void Structures() {
+    char* mgr = Manager();
     if (!mgr) return;
     std::vector<std::pair<std::string, std::string>> found, built;
     auto* lock = reinterpret_cast<PSRWLOCK>(mgr + 0x60);
@@ -130,11 +140,13 @@ void Structures() {
     for (std::int32_t i = 0; list && i < n; ++i) {
         const void* c = Rd<void*>(list, i * 8);
         const auto kind = Rd<std::uint8_t>(c, 0x28);
-        if (c && (kind == 13 || kind == 17 || kind == 18 || kind == 25 || kind == 26)) {
-            const char* what = kind == 13 ? "road" : kind == 25 ? "monorail" : kind == 26 ? "boring machine" : "mine";
+        if (c && (kind == 13 || kind == 17 || kind == 18 || kind == 25 || kind == 26 || kind == 27)) {
+            const char* what = kind == 13 ? "road" : kind == 25 ? "monorail" : kind == 26 ? "boring machine" : kind == 27 ? "mine shelf" : "mine";
             const std::string key = Text("%s id %X owner %u", what, Rd<std::uint32_t>(c, 0x70), Rd<std::uint8_t>(c, 0x30));
             if (!g_seen.count(key)) LOG("[mapbuild] %s is at %.1f %.1f", key.c_str(), Rd<double>(c, 0xF0), Rd<double>(c, 0xF8));
-            built.emplace_back(key, MapBuild(c, kind));
+            auto report = MapBuild(c, kind);
+            if (kind == 17 || kind == 18) report += ", mine box yours+others" + Box(c);
+            built.emplace_back(key, std::move(report));
         }
         if (!c || kind > 3) continue;  // delivery base, shelter, safe house, postbox
         const auto id = Rd<std::uint32_t>(c, 0x70);
@@ -163,6 +175,11 @@ void Structures() {
 // The system's two lists of 0x70-byte records: +0x28 the stations, +0x38 other structures. A record: six u64 amounts,
 // +0x60 construction id, +0x66 station level, +0x68 type.
 void Materials() {
+    static std::map<std::uint32_t, stock::Reading> prior;
+    static unsigned lines = 0;
+    static std::uint32_t world = 0;
+    const auto current = session::World();
+    if (world != current) { prior.clear(); lines = 0; world = current; }
     const auto* global = static_cast<void* const*>(game::Get().raw_material_system);
     const void* system = global ? Rd<void*>(global, 0) : nullptr;
     for (std::size_t at : {std::size_t{0x28}, std::size_t{0x38}}) {
@@ -170,15 +187,47 @@ void Materials() {
         const auto* list = Rd<const char*>(system, at + 8);
         for (std::int32_t i = 0; list && i < n; ++i) {
             const char* r = list + i * 0x70;
-            std::string now = Text("level %u, amounts", Rd<std::uint8_t>(r, 0x66));
-            for (std::size_t k = 0; k < 6; ++k) now += Text(" %llu", static_cast<unsigned long long>(Rd<std::uint64_t>(r, k * 8)));
-            Note(Text("materials of %s id %X type %X", at == 0x28 ? "station" : "structure", Rd<std::uint32_t>(r, 0x60),
-                      Rd<std::uint32_t>(r, 0x68)), now);
+            const auto id = Rd<std::uint32_t>(r, 0x60), type = Rd<std::uint32_t>(r, 0x68);
+            if (stock::Box(type)) continue; // read the actual box in Structures()
+            stock::Reading reading;
+            if (!game::ReadMemory(r, reading.amounts.data(), sizeof(reading.amounts)) ||
+                !game::ReadMemory(r + 0x30, reading.produced.data(), sizeof(reading.produced))) continue;
+            reading.level = Rd<std::uint8_t>(r, 0x66);
+            std::string now = Text("level %u, amounts", reading.level);
+            for (const auto n64 : reading.amounts) now += Text(" %llu", static_cast<unsigned long long>(n64));
+            Note(Text("materials of %s id %X type %X", at == 0x28 ? "station" : "structure", id, type), now);
+            if (!world || at != 0x28 || type || !id || id == 0xffffffffu || lines >= 500) continue;
+            const auto it = prior.find(id);
+            const auto change = stock::Changed(it == prior.end() ? nullptr : &it->second, reading);
+            if (change == stock::Change::unchanged) continue;
+            constexpr const char* names[]{"initial", "same", "cycle", "level", "decrease", "increase", "mixed"};
+            LOG("[stock] world %X station %X %s %s", world, id, names[static_cast<unsigned>(change)], now.c_str());
+            ++lines;
+            prior[id] = reading;
         }
     }
 }
 
 }  // namespace
+
+void* CargoNodeNear(const double pos[3], double metres) {
+    char* mgr = Manager();
+    if (!mgr) return nullptr;
+    auto* lock = reinterpret_cast<PSRWLOCK>(mgr + 0x60);
+    if (!TryAcquireSRWLockShared(lock)) return nullptr;
+    void* best = nullptr;
+    const auto n = std::clamp(Rd<std::int32_t>(mgr, 0xB8), 0, 4096);
+    void* const* list = Rd<void* const*>(mgr, 0xC0);
+    for (std::int32_t i = 0; list && i < n; ++i) {
+        const void* c = Rd<void*>(list, i * 8);
+        void* const node = c && Rd<std::uint8_t>(c, 0x28) <= 3 ? Rd<void*>(c, 0x258) : nullptr;
+        if (!node) continue;
+        const double d = std::hypot(Rd<double>(c, 0xF0) - pos[0], Rd<double>(c, 0xF8) - pos[1], Rd<double>(c, 0x100) - pos[2]);
+        if (d <= metres) best = node, metres = d;
+    }
+    ReleaseSRWLockShared(lock);
+    return best;
+}
 
 void Tick(void* local_entity, unsigned long long now_ms) {
     static unsigned long long s_next = 0;

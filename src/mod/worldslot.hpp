@@ -22,6 +22,9 @@ using Save = std::vector<std::uint8_t>;
 bool Works();        // every address and hook is there
 bool Busy();         // the game saves or loads
 bool Title();        // the title screen is up
+// Counted since the start: saves of the game that began (a copy for a guest is none), and loads of the save in memory (the same world, as it was then).
+std::uint32_t Saves();
+std::uint32_t Reloads();
 // A copy of the running world. The game may refuse; its own last save stays what it was.
 bool GoodMoment();   // no fight, fall, water, vehicle... (the game's own reasons not to save)
 bool StartCopy();

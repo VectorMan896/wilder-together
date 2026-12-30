@@ -8,6 +8,7 @@
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/session.hpp"
+#include "mod/solo_area.hpp"
 
 namespace ds2coop::clock {
 namespace {
@@ -69,7 +70,8 @@ void Tick(void* local_entity, unsigned long long now) {
     float hour = 0.0f;
     int day = 0;
     const game::GameState gs = game::ReadGameState();
-    const bool have = local_entity && !gs.loading && ReadHour(&hour, &day);
+    // In a fight of its own the story sets the hour: neither the host's from there nor a guest's there.
+    const bool have = local_entity && !gs.loading && !solo::OwnPlace(game::CurrentArea()) && ReadHour(&hour, &day);
     if (session::MyPlayer() == 0) {  // the host: its clock goes out with the roster
         session::SetHostHour(have ? hour : -1.0f);
         return;

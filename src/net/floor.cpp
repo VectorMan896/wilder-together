@@ -171,7 +171,7 @@ bool GroundAssembler::Add(std::span<const std::uint8_t> in) {
     for (int i = 0; i < count; ++i) {
         GroundEntry e;
         e.host_id = r.U64(), e.name = r.U32(), e.flags = r.U8(), e.guest_key = r.U32(), e.link = r.U64(), e.dest = r.U32();
-        if (((e.flags & kGroundStored) && !(e.flags & kGroundHeldByGuest)) || (!(e.flags & kGroundHasOwner) && (e.flags & 0x60))) return false;
+        if (!(e.flags & kGroundHasOwner) && (e.flags & 0x60)) return false;
         e.place = GetPlace(r);
         bool padding = false;
         for (std::size_t j = 0; j < kNameMax; ++j) {
@@ -246,7 +246,7 @@ bool DecodeFloorClaims(std::span<const std::uint8_t> in, FloorClaims* out) {
     for (int i = 0; i < n; ++i) {
         FloorClaim x;
         const std::uint8_t op = r.U8();
-        if (op < 1 || op > 8) return false;
+        if (op < 1 || op > 9) return false;
         x.op = static_cast<ClaimOp>(op);
         x.req = r.U32(), x.host_id = r.U64(), x.guest_key = r.U32(), x.name = r.U32();
         x.place = GetPlace(r);

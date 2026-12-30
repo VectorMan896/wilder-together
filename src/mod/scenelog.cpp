@@ -14,6 +14,7 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/party.hpp"
 #include "mod/sceneplay.hpp"
 #include "mod/motion.hpp"
 #include "mod/outfit.hpp"
@@ -212,6 +213,7 @@ std::uint64_t __fastcall SeqStartDetour(void* instance, void* arg) {
     std::uint8_t key[16] = {};
     game::ReadMemory(static_cast<char*>(instance) + 0x58, &res, sizeof(res));
     if (res) game::ReadMemory(static_cast<char*>(res) + 0x10, key, sizeof(key));
+    party::NoteSequence(std::to_array(key));
     char hex[33] = {};
     for (int i = 0; i < 16; ++i) std::snprintf(hex + i * 2, 3, "%02X", key[i]);
     void* const node = sceneplay::StartNode(instance, arg);

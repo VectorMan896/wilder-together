@@ -59,13 +59,8 @@ bool Mine(const void* b) {
     return mine;
 }
 
-// In a shared post slot: a MULE post, or a postbox's or station's Public slot 0x1C (its Private locker stays each player's; posts.cpp).
-bool InPost(const void* b) {
-    const void* slot = Rd<const void*>(b, kRecordSlot);
-    const void* node = Rd<const void*>(slot, kSlotNode);
-    if (!IsPost(node)) return false;
-    return Rd<std::uint8_t>(node, kNodeCarrier) == kCarrierMulePost || Rd<std::uint8_t>(slot, 0) == 0x1C;
-}
+// In a slot the players share: a MULE post, or a locker of a postbox or station (posts.cpp).
+bool InPost(const void* b) { return posts::Shared(Rd<const void*>(b, kRecordSlot)); }
 
 // The number of moving records (both sets) that leave a postbox and are not this player's own; the slot each set goes
 // to must not be a postbox's. *own: those that are its own (allowed).
@@ -75,7 +70,8 @@ int TakenFromPost(const char* ws, int player, int* own) {
     for (const auto& s : sets) {
         const int n = Rd<int>(ws, s.count);
         if (n <= 0 || n > 0x2000) continue;
-        const void* to_node = Rd<const void*>(Rd<const void*>(ws, s.to), kSlotNode);
+        const void* to_slot = Rd<const void*>(ws, s.to);
+        const void* to_node = Rd<const void*>(to_slot, kSlotNode);
         void* mgr = nullptr;
         game::ReadMemory(game::Get().baggage_manager, &mgr, sizeof(mgr));
         // Preview destinations include child stacks. Require ancestry back to
@@ -114,9 +110,10 @@ int TakenFromPost(const char* ws, int player, int* own) {
         }
         for (int i = 0; i < n; ++i)
             if (const void* b = Rd<const void*>(ws, s.list + 8 * static_cast<std::size_t>(i)); InPost(b)) {
-                const auto node = Rd<void*>(Rd<void*>(b, kRecordSlot), kSlotNode);
-                if (node == to_node) continue;
-                const net::PostKey post = posts::KeyOfNode(node);
+                const void* slot = Rd<const void*>(b, kRecordSlot);
+                // It stays in its locker. From one locker of a box to the other it goes by way of you, as between two boxes.
+                if (Rd<void*>(slot, kSlotNode) == to_node && Rd<std::uint8_t>(slot, 0) == Rd<std::uint8_t>(to_slot, 0)) continue;
+                const net::PostKey post = posts::KeyOfSlot(slot);
                 const bool mine = player > 0 && Mine(b);
                 if (!posts::CheckMove(player, post, Rd<std::uint64_t>(b, kRecordId), mine, to_player)) ++taken;
                 else if (mine) ++*own;

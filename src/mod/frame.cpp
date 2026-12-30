@@ -15,6 +15,7 @@
 #include "mod/backpack.hpp"
 #include "mod/dirt.hpp"
 #include "mod/floor.hpp"
+#include "mod/footprints.hpp"
 #include "mod/crashlog.hpp"
 #include "mod/clock.hpp"
 #include "mod/enemies.hpp"
@@ -22,11 +23,15 @@
 #include "mod/shotprobe.hpp"
 #include "mod/storage.hpp"
 #include "mod/weather.hpp"
+#include "mod/hazards.hpp"
+#include "mod/nativehaz.hpp"
+#include "mod/slidemotion.hpp"
 #include "mod/orderpicks.hpp"
 #include "mod/qpid.hpp"
 #include "mod/worldsync.hpp"
 #include "mod/constructprobe.hpp"
 #include "mod/quakeprobe.hpp"
+#include "mod/animals.hpp"
 #include "mod/visit.hpp"
 #include "mod/worldcheck.hpp"
 #include "mod/worldlog.hpp"
@@ -36,6 +41,8 @@
 #include "mod/vehicleprobe.hpp"
 #include "mod/featureprobe.hpp"
 #include "mod/teleport.hpp"
+#include "mod/travel.hpp"
+#include "mod/places.hpp"
 #include "mod/powers.hpp"
 #include "mod/perks.hpp"
 #include "mod/castload.hpp"
@@ -43,11 +50,21 @@
 #include "mod/handinprobe.hpp"
 #include "mod/characters.hpp"
 #include "mod/suits.hpp"
+#include "mod/swarmtargets.hpp"
 #include "mod/mute.hpp"
 #include "mod/scanprobe.hpp"
 #include "mod/shots.hpp"
+#include "mod/creatures.hpp"
+#include "mod/truckguns.hpp"
+#include "mod/hookline.hpp"
+#include "mod/partnerhits.hpp"
+#include "mod/decoys.hpp"
+#include "mod/watchers.hpp"
+#include "mod/edition.hpp"
+#include "mod/specials.hpp"
 #include "mod/throws.hpp"
 #include "mod/stationprobe.hpp"
+#include "mod/stationstock.hpp"
 #include "mod/abilities.hpp"
 #include "mod/fxprobe.hpp"
 #include "mod/posts.hpp"
@@ -75,8 +92,11 @@
 #include "mod/edition.hpp"
 #include "mod/mirror.hpp"
 #include "mod/motion.hpp"
+#include "mod/petcat.hpp"
 #include "mod/puppet.hpp"
 #include "mod/session.hpp"
+#include "mod/separate.hpp"
+#include "mod/solo_area.hpp"
 #include "mod/sharedcargo.hpp"
 #include "mod/threep_logic.hpp"
 #include "mod/trace.hpp"
@@ -265,8 +285,18 @@ void SyncPlayers(ULONGLONG now) {
         }
     }
     mine.area = game::CurrentArea();
+    const auto mode = solo::Rematch(mine.area, game::AreaReason()) ? solo::Mode::training
+                      : world.known                                ? solo::FromState(world.lo, world.hi)
+                                                                   : solo::Mode::shared;
+    if (mode != solo::Mode::shared) mine.area = mode == solo::Mode::training ? solo::kPrivate : solo::kEncounter;
+    if (static auto previous = solo::Mode::shared; previous != mode) {
+        previous = mode;
+        LOG("[solo] pose area %s", mode == solo::Mode::training ? "training" :
+            mode == solo::Mode::encounter ? "encounter" : "shared");
+    }
     if (static std::uint16_t s_area = net::kAreaUnknown; mine.flags && mine.area != s_area) {
-        LOG("[area] you are in %s (%u) at %.1f %.1f %.1f", net::AreaName(mine.area), mine.area, mine.pos[0], mine.pos[1], mine.pos[2]);
+        LOG("[area] you are in %s (%u) at %.1f %.1f %.1f; the game's reason %u, state bits %llX %llX", net::AreaName(mine.area), mine.area, mine.pos[0], mine.pos[1],
+            mine.pos[2], game::AreaReason(), static_cast<unsigned long long>(world.lo), static_cast<unsigned long long>(world.hi));
         s_area = mine.area;
     }
     party::Tick(entity, world, mine, now);
@@ -311,6 +341,12 @@ void SyncPlayers(ULONGLONG now) {
     if (session::Active()) session::NotePulseCapture(tick_rises, flush_pulses);
     if (flush_pulses && anim && session::PartnerConnected() && !s_my_tags.Active()) s_my_tags.Start(now);
     s_my_tags.Tick("you", entity, now);
+    static game::MeleeWatch s_my_melee;
+    if constexpr (kDevTools)
+        if (anim) s_my_melee.Tick("you", entity, *anim, net::PulseSetHas(rises, melee::kRewind), now);
+    static game::WindWatch s_my_wind;
+    if constexpr (kDevTools)
+        if (anim) s_my_wind.Tick("you", entity, *anim, now);
     if (anim) handprobe::NoteRises(rises, anim->hash, now);
     session::PublishLocalPose(mine, anim, &rises);
 
@@ -328,6 +364,8 @@ void SyncPlayers(ULONGLONG now) {
     std::int32_t scan_yaw = -1;
     const bool have_scans = entity && game::CountScans(entity, &scans, &scan_yaw);
     if (have_scans) scanprobe::NoteScans(scans);
+    if constexpr (kDevTools)
+        if (have_scans) footprints::NoteScans(scans);
     // What the local player wears, for the partner's copy of this body (not every frame: it rarely changes).
     static ULONGLONG s_gear_ms = 0;
     if (session::Active() && now - s_gear_ms >= 100) {
@@ -346,6 +384,7 @@ void SyncPlayers(ULONGLONG now) {
         if (entity && game::ReadHood(entity, &up, &type) && type < 128) {
             gear.flags |= net::Gear::kHasHood;
             gear.hood_up = up, gear.hood_type = type;
+            if constexpr (kDevTools) game::NoteOwnMask(entity);
         }
         if (have_scans) {
             gear.flags |= net::Gear::kHasOdradek;
@@ -384,6 +423,7 @@ void SyncPlayers(ULONGLONG now) {
         if (entity && game::ReadEquipLights(entity, &equip)) {
             gear.flags |= net::Gear::kHasEquip;
             gear.exo = equip.exo, gear.exo_light = equip.exo_light, gear.mask_light = equip.mask_light;
+            gear.mask_open = equip.mask_open;
             gear.exo_wear = equip.exo_wear, gear.mask_wear = equip.mask_wear;
         }
         session::PublishLocalGear(gear);
@@ -432,6 +472,7 @@ void SyncPlayers(ULONGLONG now) {
     Timed("worldsync", [&] { worldsync::Tick(now); });
     Timed("constructprobe", [&] { constructprobe::Tick(entity, now); });
     Timed("stationprobe", [&] { stationprobe::Tick(entity, now); });
+    if constexpr (kDevTools) Timed("stationstock", [&] { stationstock::Tick(entity && !game::ReadGameState().loading, now); });
     Timed("fxprobe", [&] { fxprobe::Tick(entity, now); });
     Timed("worldlog", [&] { worldlog::Tick(entity, now); });
     markers::Tick(now, entity && !game::ReadGameState().loading);  // the others, their markers and routes on the map
@@ -449,9 +490,18 @@ void SyncPlayers(ULONGLONG now) {
     {  // world events (net/events.hpp): earthquakes and vehicles
         static std::vector<session::PartnerEvent> events;
         events.clear();
+        hazards::Tick(ready && mine.flags==net::Pose::kHasEntity && !world.cutscene && !game::PrivateRoom(world),
+                      mine.pos,(world.hi&(1ull<<17))!=0,now);
         session::TakePartnerEvents(&events);
         for (const session::PartnerEvent& pe : events) {
-            if (pe.event.kind == net::EventKind::vehicle) {
+            if (pe.event.kind==net::EventKind::world && pe.event.flag==hazards::kFlag) {
+                hazards::Receive(pe.player,pe.event,now);
+            } else if (pe.event.kind==net::EventKind::world &&
+                       (pe.event.flag==nativehaz::fire || pe.event.flag==nativehaz::water)) {
+                nativehaz::Receive(pe.player,pe.event);
+            } else if (pe.event.kind==net::EventKind::world && pe.event.flag==slides::flag) {
+                slides::Receive(pe.player,pe.event);
+            } else if (pe.event.kind == net::EventKind::vehicle) {
                 vehicleprobe::Apply(pe.player, pe.event);
             } else if (pe.event.kind == net::EventKind::quake || pe.event.kind == net::EventKind::far_quake) {
                 quakeprobe::Apply(pe.player, pe.event);
@@ -459,16 +509,29 @@ void SyncPlayers(ULONGLONG now) {
                 gunbox::Apply(pe.player, pe.event, now);
             } else if (pe.event.kind == net::EventKind::power) {
                 abilities::Apply(pe.player, pe.event, now);
+            } else if (pe.event.kind == net::EventKind::travel) {
+                travel::Apply(pe.player, pe.event, now);
+            } else if (pe.event.kind == net::EventKind::animal) {
+                animals::Apply(pe.player, pe.event, now);
+            } else if (pe.event.kind == net::EventKind::place) {
+                places::Apply(pe.player, pe.event, now);
+            } else if (pe.event.kind == net::EventKind::swarm) {
+                creatures::Apply(pe.player, pe.event);
             }
         }
     }
     Timed("vehicleprobe", [&] { vehicleprobe::Tick(entity, now); });
+    Timed("truckguns", [&] { truckguns::Tick(now); });
     passenger::Tick(ready ? entity : nullptr, now);
     Timed("signprobe", [&] { signprobe::Tick(entity, now); });
     Timed("featureprobe", [&] { featureprobe::Tick(entity, now); });
     quakeprobe::Tick(now);
+    Timed("animals", [&] { animals::Tick(entity, game::ReadGameState().loading, now); });
     Timed("combatprobe", [&] { combatprobe::Tick(entity, now); });
     Timed("inspector", [&] { inspector::Tick(entity, now); });
+    if constexpr (kDevTools) separate::Tick(entity, world, now);
+    travel::Tick(entity, world, now);
+    Timed("places", [&] { places::Tick(entity, world, now); });
     Timed("teleport", [&] { teleport::Tick(entity); });
     Timed("powers", [&] { powers::Tick(entity); });
     Timed("characters", [&] { characters::Tick(entity); });
@@ -488,7 +551,16 @@ void SyncPlayers(ULONGLONG now) {
         LOG("[god] wrapping your player's damage handlers: %d slots", game::WrapPlayerDamage(entity));
     }
     Timed("shots", [&] { shots::Tick(now); });
+    Timed("hits", [&] { partnerhits::Tick(entity, now); });
     Timed("throws", [&] { throws::Tick(now); });
+    if constexpr (kDevTools) Timed("specials", [&] { specials::Tick(entity, now); });
+    Timed("decoys", [&] { decoys::Tick(entity, now); });
+    Timed("creatures", [&] { creatures::Tick(entity, game::ReadGameState().loading, now); });
+    Timed("hookline", [&] { hookline::Tick(entity, now); });
+    if constexpr (kDevTools) Timed("swarmtargets", [&] { swarmtargets::Tick(entity, now); });
+    if constexpr (kDevTools) Timed("footprints", [&] { footprints::Tick(entity, game::ReadGameState().loading, now); });
+    if constexpr (kDevTools) Timed("petcat", [&] { petcat::Tick(entity, game::ReadGameState().loading, now); });
+    Timed("watchers", [&] { watchers::Tick(entity, now); });
     Timed("gunbox", [&] { gunbox::Tick(now); });
     Timed("clock", [&] { clock::Tick(entity, now); });
     {  // other players' repair sprays on your cargo (issue #28)

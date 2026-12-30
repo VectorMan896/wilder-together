@@ -14,9 +14,12 @@ struct Truck {
     float steer{}, input{};
     bool has_steer{}, has_input{};
     bool detailed{}, lamps{}, headlights{};
+    bool boost{};
     std::uint8_t battery = 7; // 0..5 native colour state, 7 unavailable
     float angle[4]{}, travel[4]{};
     float speed{}; // mean rad/s, used only to disambiguate wrap between samples
+    float raise{}; // metres the cabin stands above its rest on the suspension
+    std::uint8_t stance{}; // how the arms stand for the ground, 0..3
 };
 
 using VehicleBytes = std::array<std::uint8_t, 24>;
@@ -46,15 +49,16 @@ inline void EncodeTruck(VehicleBytes& b, const Truck& t) {
         b[13+k] = static_cast<std::uint8_t>(128 + std::lround(t.angle[k] * (128 / kWheelPi)));
         b[18+k] = static_cast<std::uint8_t>(127 + std::lround(t.travel[k] * 127));
     }
+    b[12] = static_cast<std::uint8_t>(1 | (t.stance & 3) << 1 | std::lround(std::clamp(t.raise, 0.f, .31f) * 100) << 3);
     b[17] = static_cast<std::uint8_t>(0xA0 | (t.lamps ? 16 : 0) | (t.lamps && t.headlights ? 8 : 0) |
                                      (t.battery <= 5 ? t.battery : 7));
-    b[22] = static_cast<std::uint8_t>(127 + std::lround(t.input * 127));
+    b[22] = static_cast<std::uint8_t>((t.boost ? 128 : 0) | (63 + std::lround(t.input * 63)));  // never 255
     b[23] = static_cast<std::uint8_t>(127 + std::lround(t.speed));
 }
 
 inline Truck DecodeTruck(const VehicleBytes& b) {
     Truck t{};
-    if (b[12] == 1) {
+    if (b[12] & 1) {
         std::memcpy(&t.steer, b.data() + 8, 4);
         t.has_steer = InRange(t.steer, 1.5f);
         if (!t.has_steer) t.steer = 0;
@@ -67,6 +71,8 @@ inline Truck DecodeTruck(const VehicleBytes& b) {
     if (!t.has_steer || (b[17] & 0xE0) != 0xA0 || (b[17] & 7) == 6 ||
         (b[17] & 24) == 8 || std::find(b.begin()+18, b.end(), 255) != b.end()) return t;
     t.has_input = t.detailed = true;
+    t.stance = b[12] >> 1 & 3;
+    t.raise = (b[12] >> 3) / 100.f;
     t.lamps = (b[17] & 16) != 0;
     t.headlights = (b[17] & 8) != 0;
     t.battery = b[17] & 7;
@@ -74,9 +80,20 @@ inline Truck DecodeTruck(const VehicleBytes& b) {
         t.angle[k] = (int(b[13+k]) - 128) * (kWheelPi / 128);
         t.travel[k] = (int(b[18+k]) - 127) / 127.f;
     }
-    t.input = (int(b[22]) - 127) / 127.f;
+    t.boost = (b[22] & 128) != 0;
+    t.input = (int(b[22] & 127) - 63) / 63.f;
     t.speed = float(int(b[23]) - 127);
     return t;
+}
+
+// What kind of vehicle it is, for a game that does not have this very one: byte 13, while byte 12 (a truck's steering) and 17 are 0.
+enum class VehicleKind : std::uint8_t { unknown = 0, truck = 1, bike = 2 };
+inline void EncodeKind(VehicleBytes& b, VehicleKind kind) {
+    if (!b[12] && !b[17]) b[13] = static_cast<std::uint8_t>(kind);
+}
+inline VehicleKind DecodeKind(const VehicleBytes& b) {
+    if (b[12] & 1) return VehicleKind::truck;  // only a truck's steering is sent
+    return !b[12] && !b[17] && b[13] <= 2 ? static_cast<VehicleKind>(b[13]) : VehicleKind::unknown;
 }
 
 inline Truck BlendTruck(const Truck& a, const Truck& b, float t, double gap_ms) {
@@ -96,6 +113,7 @@ inline Truck BlendTruck(const Truck& a, const Truck& b, float t, double gap_ms) 
         out.travel[k] += (b.travel[k] - a.travel[k])*t;
     }
     out.speed += (b.speed - a.speed)*t;
+    out.raise += (b.raise - a.raise)*t;
     return out;
 }
 

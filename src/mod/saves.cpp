@@ -236,7 +236,8 @@ void Hold(bool on) {
     static std::map<fs::path, std::pair<std::uintmax_t, fs::file_time_type>> s_files;
     if (on == g_held.load()) return;
     if (on) s_files = SaveFiles();
-    else LOG("[save] the visit is over: %zu save file(s), %s", s_files.size(), SaveFiles() == s_files ? "all as they were" : "NOT all as they were");
+    else LOG("[save] the visit is over: %zu save file(s), %s", s_files.size(), SaveFiles() == s_files ? "all as they were"
+             : g_blocked.load() ? "changed by the other copy of the game on this PC (this one writes none)" : "NOT all as they were");
     g_held.store(on, std::memory_order_release);
     LOG("[save] save files are %s", on ? "closed: nothing is written until your own world stands again" : "written again");
 }

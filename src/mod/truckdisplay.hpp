@@ -33,13 +33,31 @@ inline bool WorldChanged(bool known, bool loading, const void* previous, const v
 }
 
 // A copy's engine as its sound wants it, from its driver's wheels (rad/s, their mean). The throttle is not sent: a truck that moves is
-// taken to be driven, harder the faster it goes. The engine turns as at 0x247A402: wheel speed x gear x 60 / 2 pi.
+// taken to be driven, harder the faster it goes. A copy has no gear, so the engine's speed is after logged rides (docs/re/vehicles.md).
 struct EngineSound { float speed, throttle, rpm; };
-inline EngineSound EngineOf(float wheels, float radius, float gear) {
+inline EngineSound EngineOf(float wheels, float radius) {
     const float speed = wheels * radius, fast = std::fabs(speed);
     const float push = fast < 0.5f ? 0.0f : std::min(1.0f, 0.3f + fast / 25.0f);
-    return {speed, speed < 0 ? -push : push, std::fabs(wheels * (gear != 0 ? gear : 1.0f)) * 9.5493f};
+    const float rpm = speed < 0 ? std::min(9000.0f, 1300 * fast) : std::min(5400.0f, 1100 * fast);
+    return {speed, speed < 0 ? -push : push, rpm};
 }
+
+// A driver for a truck nobody sits in here: what the game's sound asks of a vehicle's driving object (docs/re/vehicles.md, "The engine from
+// outside"). Lent only while the sound is worked out. The rest stays 0; big enough for any field of the game's own.
+struct LentDriving {
+    void* const* table = kTable;       // its functions: 3 whether it drives backwards, 4 how hard it brakes
+    float throttle = 0, unread[2] = {};  // +0x8
+    float boost = 1;                   // +0x14: above 1 while boosting
+    char rest[0x200 - 0x18] = {};
+
+private:
+    static void Nothing(void*) {}
+    static bool Backwards(const LentDriving* d) { return d->throttle < 0; }
+    static float Brakes(const LentDriving*) { return 0; }
+    static inline void* const kTable[8] = {
+        reinterpret_cast<void*>(&Nothing), reinterpret_cast<void*>(&Nothing), reinterpret_cast<void*>(&Nothing), reinterpret_cast<void*>(&Backwards),
+        reinterpret_cast<void*>(&Brakes),  reinterpret_cast<void*>(&Nothing), reinterpret_cast<void*>(&Nothing), reinterpret_cast<void*>(&Nothing)};
+};
 
 enum class CopyAction { keep_local, remove, display };
 inline CopyAction DecideCopy(bool occupiedHere, bool driverConnected, bool staleRide) {
