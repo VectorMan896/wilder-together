@@ -17,6 +17,7 @@ std::vector<std::uint8_t> EncodeEvents(std::span<const WorldEvent> events) {
         std::memcpy(e + 4, v.guid.data(), 16);
         std::memcpy(e + 20, v.pos, 24);
         std::memcpy(e + 44, v.rot, 36);
+        if (v.kind == EventKind::vehicle) std::memcpy(e + 68, &v.vehicle, 8), std::memset(e + 76, 0, 4);
         std::memcpy(e + 80, v.state.data(), 24);
     }
     return out;
@@ -36,6 +37,11 @@ bool DecodeEvents(std::span<const std::uint8_t> in, std::vector<WorldEvent>* out
         std::memcpy(w.guid.data(), e + 4, 16);
         std::memcpy(w.pos, e + 20, 24);
         std::memcpy(w.rot, e + 44, 36);
+        if (w.kind == EventKind::vehicle) {
+            std::memcpy(&w.vehicle, e + 68, 8);
+            const float* r = w.rot;
+            w.rot[6] = r[1] * r[5] - r[2] * r[4], w.rot[7] = r[2] * r[3] - r[0] * r[5], w.rot[8] = r[0] * r[4] - r[1] * r[3];
+        }
         std::memcpy(w.state.data(), e + 80, 24);
         for (int i = 0; i < 3; ++i)
             if (!std::isfinite(w.pos[i]) || std::fabs(w.pos[i]) > 1e7) return false;

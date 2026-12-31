@@ -18,7 +18,9 @@
 
 #include "mod/bodies_logic.hpp"
 #include "mod/edition.hpp"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
+#include "mod/history.hpp"
 #include "mod/hooks.hpp"
 #include "mod/likes.hpp"
 #include "mod/log.hpp"
@@ -1288,12 +1290,7 @@ bool CallRemove(std::uint32_t id) {
     }
 }
 
-std::wstring FilePath() {
-    wchar_t exe[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const std::wstring path(exe, n);
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-structures.txt";
-}
+std::wstring FilePath() { return files::Path(L"ds2coop-structures.txt"); }
 
 // The host's list of the others' structures. Caller holds g_share_lock.
 void ReadFileLocked() {
@@ -1314,6 +1311,12 @@ void ReadFileLocked() {
     }
     LOG("[construct] host: %zu structure(s) of other players in ds2coop-structures.txt, %d line(s) not understood",
         g_theirs.size(), bad);
+}
+
+std::string PlacedText(const net::Structure& s) {
+    char at[96];
+    std::snprintf(at, sizeof(at), "%s at %.1f %.1f %.1f", net::StructureName(s.kind), s.pos[0], s.pos[1], s.pos[2]);
+    return at;
 }
 
 // Written beside it first, then put in its place: a crash while writing keeps the old list.
@@ -1456,6 +1459,11 @@ void Apply(int player, const net::WorldEvent& e, bool add) {
         if (host && !removed) mine->s.held = t.s.held;  // CheckYours tells it again if the host has it otherwise
         if (host && !removed) net::RaiseMaterials(&mine->s.materials, t.s.materials), mine->s.likes = std::max(mine->s.likes, t.s.likes);
         return wear(*mine);
+    }
+    // Built just now where an older save had one: that line gave it the old one's owner, place and age, and it did not print (2026-12-30 19:36:56).
+    if (Hosting() && add && !removed) {
+        const auto old = std::erase_if(g_theirs, [&](const Shared& o) { return o.from_file && o.absent && same(o); });
+        if (old) LOG("[construct] player %d's new %s stands where another save has one: that line of the file goes", player, net::StructureName(t.s.kind));
     }
     const auto it = std::find_if(g_theirs.begin(), g_theirs.end(), same);
     if (it != g_theirs.end() && stays(*it)) return;
@@ -1648,6 +1656,7 @@ void CheckYours(const std::vector<Live>& world, const double* me, unsigned long 
             net::StructureName(live.kind), x.local, x.told ? " again" : "", x.since ? (now - x.since) / 1000.0 : 0.0, read,
             net::Settled(live), live.points.size(), live.pos[0], live.pos[1], live.pos[2], live.rot[0], live.rot[1],
             live.rot[2], live.kind == net::kRope ? RestText(live).c_str() : "");
+        if (!x.told) history::Note(session::MyPlayer(), "built", PlacedText(live));
     }
 }
 
@@ -1868,6 +1877,8 @@ void CheckWorld(const std::vector<Live>& world, const double* me, unsigned long 
         LOG("[construct] another player's %s %08X %s here (at %.1f %.1f %.1f), owner \"%s\" %08X%s", net::StructureName(s.kind), s.id,
             obj ? "made" : "NOT made", s.pos[0], s.pos[1], s.pos[2], s.owner.c_str(), Rd<std::uint32_t>(obj, 0xE8), obj ? "" : ": an address is missing or the game faulted");
         if (!obj) continue;
+        for (int pl = 1; fresh && pl < net::kMaxPlayers; ++pl)
+            if (session::PlayerConnected(pl) && session::PlayerName(pl) == s.owner) history::Note(pl, "built", PlacedText(s));
         const std::uint32_t id = Rd<std::uint32_t>(obj, 0x6C);
         if (s.kind == kWatchtower) {
             std::lock_guard<std::mutex> l(g_towers_lock);

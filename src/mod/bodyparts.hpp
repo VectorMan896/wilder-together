@@ -1,7 +1,7 @@
 #pragma once
 // "Sam's parts" menu tab (the owner, 2026-12-22: "list everything you have for the character with a toggle and box with
 // name next to it. ill check what each thing is"). Every entity hung on your player and every mesh switch inside each,
-// each with a shown box and a name the owner types. Names are saved in ds2coop-parts-names.txt beside the game, keyed by
+// each with a shown box and a name the owner types. Names are saved in ds2coop-parts-names.txt (files.hpp), keyed by
 // the part's resource GUID (and "#switch" for a mesh), so they carry over runs and can be read into
 // docs/re/player-parts.md.
 

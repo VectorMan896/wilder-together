@@ -105,6 +105,8 @@ net::Hooks g_local_hooks;  // to send once (hookline.cpp)
 bool g_local_hooks_new = false;
 net::Watchers g_local_watchers;  // to send once (watchers.cpp)
 bool g_local_watchers_new = false;
+net::Grabs g_local_grabs;  // to send once (grabhunters.cpp)
+bool g_local_grabs_new = false;
 net::Cargo g_local_cargo;
 bool g_have_local_cargo = false;
 net::Backpack g_local_backpack;
@@ -179,6 +181,8 @@ struct Mailbox {
     bool hooks_new = false, have_hooks = false;
     net::Watchers watchers;
     bool watchers_new = false, have_watchers = false;
+    net::Grabs grabs;
+    bool grabs_new = false, have_grabs = false;
     std::vector<PartnerPulse> pulses;  // received, not taken by the game thread yet (at most kMaxPartnerPulses)
 };
 Mailbox g_mail[kPlayers];
@@ -229,6 +233,13 @@ struct HitOut {
 std::vector<HitOut> g_hits_out;  // the same for the hits on you
 std::uint16_t g_hit_id = 0;
 std::vector<PartnerHit> g_partner_hits;
+struct LineOut {
+    net::Line line;
+    unsigned left;
+};
+std::vector<LineOut> g_lines_out;  // the same for the lines of your voice
+std::uint16_t g_line_id = 0;
+std::vector<PartnerLine> g_partner_lines;
 struct ThrowOut {
     net::Throw t;
     unsigned left;
@@ -285,11 +296,15 @@ std::vector<std::pair<int, std::vector<std::uint8_t>>> g_wheel_out;  // who driv
 WheelMail g_wheel_in;
 std::vector<std::vector<std::uint8_t>> g_tables_out, g_tables_in;  // host: to send once; guest: not taken yet (under g_pose_mutex)
 // The host's boss fight (type 34; under g_pose_mutex). Host: the newest status and when it was published (sent every
-// net::kBossEveryMs while it is newer than 1 s). Guest: the host's newest, not taken yet.
+// net::kBossEveryMs while it is newer than 1 s). Guest: the host's newest, not taken yet, and its own out, the same way.
+// In: by player, the host's own a guest has at 0.
 net::Boss g_boss_out;
 std::uint64_t g_boss_out_ms = 0;
-net::Boss g_boss_in;
-bool g_boss_in_new = false, g_have_boss_in = false;
+struct BossIn {
+    net::Boss b;
+    bool fresh = false, have = false;
+};
+BossIn g_boss_in[kMaxPlayers];
 net::Likes g_local_likes;                            // your totals for the others' boards (under g_pose_mutex)
 bool g_have_local_likes = false;
 net::Music g_local_music;                            // yours, for Listen together (the same)
@@ -432,6 +447,7 @@ private:
         net::PulseDedup pulses;
         net::PulseDedup shots;  // shot ids (u16, the same window rule)
         net::PulseDedup hits;
+        net::PulseDedup lines;
         net::PulseDedup throws;  // throw message ids (the same rule)
         net::PulseDedup specials;  // special weapons' (the same rule)
         net::PulseDedup post_ops;
@@ -488,6 +504,7 @@ private:
     std::uint32_t truckguns_seq_ = 0;
     std::uint32_t hooks_seq_ = 0;
     std::uint32_t watchers_seq_ = 0;
+    std::uint32_t grabs_seq_ = 0;
     net::Cargo cargo_sent_;
     net::Backpack backpack_sent_;
     net::Dirt dirt_sent_;
@@ -911,6 +928,15 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             if (!m.have_watchers || net::SeqAccept(x.seq, m.watchers.seq))
                 m.watchers = std::move(x), m.watchers_new = m.have_watchers = true;
         }
+    } else if (type == net::kMsgGrabs) {
+        net::Grabs x;
+        if (!net::DecodeGrabs(data, &x)) {
+            Bad("grabs", data.size(), origin);
+        } else {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            if (!m.have_grabs || net::SeqAccept(x.seq, m.grabs.seq))
+                m.grabs = std::move(x), m.grabs_new = m.have_grabs = true;
+        }
     } else if (type == net::kMsgGear) {
         net::Gear g;
         if (!net::DecodeGear(data, &g)) {
@@ -1041,6 +1067,14 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
             std::lock_guard<std::mutex> l(g_pose_mutex);
             if (g_partner_hits.size() < 64) g_partner_hits.push_back({origin, h});
         }
+    } else if (type == net::kMsgLine) {
+        net::Line l;
+        if (!net::DecodeLine(data, &l)) {
+            Bad("voice line", data.size(), origin);
+        } else if (r.lines.First(l.id)) {
+            std::lock_guard<std::mutex> lock(g_pose_mutex);
+            if (g_partner_lines.size() < 32) g_partner_lines.push_back({origin, l});
+        }
     } else if (type == net::kMsgThrow) {
         net::Throw t;
         if (!net::DecodeThrow(data, &t)) {
@@ -1118,9 +1152,10 @@ void Net::OnMessage(int origin, const std::vector<std::uint8_t>& data, std::uint
         net::Boss b;
         if (!net::DecodeBoss(data, &b)) {
             Bad("boss", data.size(), origin);
-        } else if (origin == 0 && !host()) {  // only the host's counts
+        } else if ((origin == 0) != host()) {  // the host's to a guest, a guest's to the host
             std::lock_guard<std::mutex> l(g_pose_mutex);
-            if (!g_have_boss_in || net::SeqAccept(b.seq, g_boss_in.seq)) g_boss_in = b, g_boss_in_new = g_have_boss_in = true;
+            BossIn& in = g_boss_in[origin];
+            if (!in.have || net::SeqAccept(b.seq, in.b.seq)) in = {b, true, true};
         }
     } else if (type == net::kMsgPicks) {
         std::vector<net::Pick> picks;
@@ -1584,6 +1619,15 @@ void Net::SendLocal(std::uint64_t now) {
                 }
                 for (const net::Hit& h : hits) link_.Send(net::EncodeHit(h));
             }
+            {  // the lines of your voice, the same way
+                std::vector<net::Line> lines;
+                {
+                    std::lock_guard<std::mutex> l(g_pose_mutex);
+                    for (LineOut& o : g_lines_out) lines.push_back(o.line), --o.left;
+                    std::erase_if(g_lines_out, [](const LineOut& o) { return o.left == 0; });
+                }
+                for (const net::Line& l : lines) link_.Send(net::EncodeLine(l));
+            }
             // on schedule, not "33 ms after the last one": Sleep wakes in ~16 ms steps, which would give ~21 a second
             next_pose_ms_ = next_pose_ms_ + kPoseIntervalMs < now ? now : next_pose_ms_ + kPoseIntervalMs;
         }
@@ -1688,6 +1732,16 @@ void Net::SendLocal(std::uint64_t now) {
             if (have) x = std::move(g_local_watchers);
         }
         if (have) x.seq = ++watchers_seq_, link_.Send(net::EncodeWatchers(x));
+    }
+    {
+        net::Grabs x;
+        bool have;
+        {
+            std::lock_guard<std::mutex> l(g_pose_mutex);
+            have = std::exchange(g_local_grabs_new, false);
+            if (have) x = std::move(g_local_grabs);
+        }
+        if (have) x.seq = ++grabs_seq_, link_.Send(net::EncodeGrabs(x));
     }
     {  // the enemy report (log only): on a change (not too often), and again now and then; relayed by the host
         net::Enemies e;
@@ -1866,7 +1920,7 @@ void Net::SendLocal(std::uint64_t now) {
             if (link_.peer_connected(peer))
                 for (const auto& m : w) link_.SendTo(peer, m);
     }
-    if (host() && now - boss_sent_ms_ >= net::kBossEveryMs) {  // the boss fight (log only on the guests)
+    if (now - boss_sent_ms_ >= net::kBossEveryMs) {  // the boss fight
         net::Boss b;
         bool fresh;
         {
@@ -2413,8 +2467,9 @@ bool Start(const Config& in, const std::wstring& mod_dir) {
     {
         std::lock_guard<std::mutex> l(g_pose_mutex);  // nothing from an earlier session
         g_local_new = g_have_local_gear = false;
-        g_have_local_enemies = g_local_mules_new = g_local_holograms_new = g_local_rescue_new = g_local_truckguns_new = g_local_hooks_new = g_local_creatures_new = g_local_watchers_new = false;
-        g_boss_out_ms = 0, g_boss_in_new = g_have_boss_in = false;
+        g_have_local_enemies = g_local_mules_new = g_local_holograms_new = g_local_rescue_new = g_local_truckguns_new = g_local_hooks_new = g_local_creatures_new = g_local_watchers_new = g_local_grabs_new = false;
+        g_boss_out_ms = 0;
+        for (BossIn& in : g_boss_in) in = {};
         g_have_local_cargo = false;
         g_have_local_backpack = false;
         g_have_local_dirt = false;
@@ -2532,6 +2587,21 @@ bool TakeWatchers(int player, net::Watchers* out) {
     Mailbox& m = g_mail[player];
     if (!std::exchange(m.watchers_new, false)) return false;
     *out = m.watchers;
+    return true;
+}
+
+void PublishGrabs(net::Grabs grabs) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    g_local_grabs = std::move(grabs);
+    g_local_grabs_new = true;
+}
+
+bool TakeGrabs(int player, net::Grabs* out) {
+    if (player < 0 || player >= kPlayers) return false;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    Mailbox& m = g_mail[player];
+    if (!std::exchange(m.grabs_new, false)) return false;
+    *out = m.grabs;
     return true;
 }
 
@@ -2814,6 +2884,21 @@ void TakePartnerHits(std::vector<PartnerHit>* out) {
     g_partner_hits.clear();
 }
 
+void QueueLine(const net::Line& line) {
+    if (!g_connected.load()) return;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    if (!g_line_id) g_line_id = static_cast<std::uint16_t>(GetTickCount64() * 40503u ^ GetCurrentProcessId()) | 1;
+    if (g_lines_out.size() >= 4) return;  // one voice says one thing at a time
+    g_lines_out.push_back({line, net::kLineSends});
+    g_lines_out.back().line.id = g_line_id++;
+}
+
+void TakePartnerLines(std::vector<PartnerLine>* out) {
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    out->insert(out->end(), g_partner_lines.begin(), g_partner_lines.end());
+    g_partner_lines.clear();
+}
+
 void QueueThrow(const net::Throw& t) {
     if (!g_connected.load()) return;
     std::lock_guard<std::mutex> l(g_pose_mutex);
@@ -2984,9 +3069,17 @@ void PublishBoss(const net::Boss& b) {
 
 bool TakeHostBoss(net::Boss* out) {
     std::lock_guard<std::mutex> l(g_pose_mutex);
-    if (!std::exchange(g_boss_in_new, false)) return false;
-    *out = g_boss_in;
+    if (!std::exchange(g_boss_in[0].fresh, false)) return false;
+    *out = g_boss_in[0].b;
     return true;
+}
+
+std::vector<net::Boss> TakeGuestBosses() {
+    std::vector<net::Boss> out;
+    std::lock_guard<std::mutex> l(g_pose_mutex);
+    for (int p = 1; p < kMaxPlayers; ++p)
+        if (std::exchange(g_boss_in[p].fresh, false)) out.push_back(g_boss_in[p].b);
+    return out;
 }
 
 void TakeHostQpid(std::vector<net::QpidArea>* out) {

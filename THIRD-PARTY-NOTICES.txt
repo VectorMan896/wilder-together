@@ -124,6 +124,9 @@ Used for Fragile's jump since 2026-12-27: which of the game's effects suit a tel
 ended (src/mod/powervisual.cpp), going back several jumps (src/mod/ability_rules.hpp), and where the game asks whether a fall is caught
 (src/mod/underground.cpp). Changed for this mod: loaded with this mod's own loader, shown on the other players too, and only for Fragile.
 
+Used for the powers on a controller since 2026-12-31: which buttons use them, from its readme (src/mod/pad_rules.hpp). Changed for this mod:
+the buttons are read in one place of the game found for this mod, and each power belongs to a character.
+
 ==== Stranded Together 2 (parts, changed; in version.dll) ====
 
 Includes code from Stranded Together 2 by TrollTaylor, https://github.com/TrollTaylor/stranded-together-2

@@ -67,16 +67,25 @@ public:
     }
     // It was in the world when this player's copy was made.
     bool Shared(int player, std::uint64_t id) const {
-        const auto kind = static_cast<std::size_t>(id >> 56) - kFirstKind;
-        return !player || (kind < 4 && (id & 0x1FFFFFFFFFFull) < copied_[player][kind]);
+        return !player || Before(copied_[player], id);
     }
+    static bool Before(const Next& copied, std::uint64_t id) {
+        const auto kind = static_cast<std::size_t>(id >> 56) - kFirstKind;
+        return kind < 4 && (id & 0x1FFFFFFFFFFull) < copied[kind];
+    }
+    // A guest's own, or one that this player's copy of the world does not have. Without a copy nothing is known.
+    bool New(int player, std::uint64_t name) const { return name >> 41 & 7 || (copied_[player] != Next{} && !Before(copied_[player], name)); }
+    static std::uint64_t MadeBy(int player, std::uint64_t id) { return id | std::uint64_t(player + 1) << 41; }
+    // Two vehicles for certain. A number is the same in every copy of a world (the check truck-key, 2026-12-31 00:55:57), so only names count.
+    static bool Another(std::uint64_t a, std::uint64_t b) { return a && b && a != b; }
     // 0 while it is not known. One that is only shown for another player is what that player drove last, as it was when this one got in:
     // that player may take another one meanwhile.
     std::uint64_t Of(int player, const net::WheelSay& s, std::uint64_t now) {
         Seat& seat = seats_[player];
         if (s.state == net::WheelState::none) return seat = {}, 0;
         if (!seat.since || seat.of != s.of || seat.id != s.id) seat = {s.of, s.id, 0, now ? now : 1};
-        if (!s.of) seat.name = Shared(player, s.id) ? s.id : s.id | std::uint64_t(player + 1) << 41;
+        if (s.of == net::kWheelNamed) seat.name = s.id;
+        else if (!s.of) seat.name = Shared(player, s.id) ? s.id : MadeBy(player, s.id);
         else if (!seat.name && s.of != player + 1 && now - seat.since <= kFindMs) seat.name = last_[s.of - 1].At(now);
         if (Last& last = last_[player]; seat.name && s.state == net::WheelState::drives && last.name != seat.name) last = {seat.name, last.name, now};
         return seat.name;
@@ -111,6 +120,16 @@ void Copied(int player, const Names::Next& next);
 // Game thread, each frame while the world stands. `mine`: the vehicle you are in (world and seq are filled in here). `check`: host: a guest
 // got into a vehicle of its own copy of the world; `shared`: this world has it too. Returns who drives per player, as Wheels::Drivers.
 std::array<std::uint8_t, 4> Tick(net::WheelSay mine, void (*check)(int player, const net::WheelSay&, bool shared), std::uint64_t now);
+// The name of a vehicle of this world for all players, by its number; 0 while it is not known. Game thread, as the next two.
+std::uint64_t Name(std::uint64_t id);
+// Your own vehicle of this name is not in the world of some player who is here: it was made since.
+bool New(std::uint64_t name);
+// Guest: another copy of the host's world is being loaded: no vehicle has a name until that one stands and Count has run.
+void Loads();
+bool Waits();
+// Guest: a new copy of the host's world stands here. Count: each frame while a world stands, it reads how far the game had counted in it.
+void Arrived();
+void Count();
 // Nobody is connected: what was said about the trucks goes.
 void Reset();
 // The world goes, a load. AfterLoad: each frame while a world stands, before Tick.

@@ -6,7 +6,8 @@
 // locator's GGUUID, its content id) in two players' worlds?
 //   [0] 14  [1] zero  [2..5] sequence u32  [6] defeats u8 (0..kEnemyDefeatsMax)  [7] camps u8 (0..kEnemyCampsMax)
 //   per defeat, 40 bytes: event u32 (the sender's counter: random start per game run, +1 per defeat), family u8
-//     (EnemyFamily), type u8 (defeat type: 0 Dead, 1 Faint, 2 Sleep, 3 Restrained, 4 unknown), flags u8 (bit 0 the
+//     (EnemyFamily), type u8 (defeat type: 0 Dead, 1 Faint, 2 Sleep, 3 Restrained, 4 unknown; 5 to 7 a takedown from
+//     behind that has only begun or was broken off, MULEs with a uuid only: kChoke, kChokeOther, kLetGo), flags u8 (bit 0 the
 //     uuid is known, bit 1 the content id is known, bit 2 the position is known), age u8 (20 ms units, rounded up), uuid[16] (the Low
 //     component's locator GGUUID; zero without bit 0), content id u32 (zero without bit 1), position f32[3] (zero
 //     without bit 2; finite, within 1e7)
@@ -28,6 +29,8 @@ inline constexpr std::size_t kEnemiesHeader = 8, kEnemyDefeatSize = 40, kEnemyCa
 inline constexpr std::size_t kEnemyDefeatsMax = 16, kEnemyCampsMax = 12;
 inline constexpr std::uint64_t kEnemyMinMs = 100, kEnemyRepeatMs = 2000;
 inline constexpr std::uint64_t kKnockoutMs = 5000, kEnemyAgeUnitMs = 20, kDefeatRepeatMs = 500;
+// EnemyDefeat::type beyond the defeats: a MULE is being choked (from which of its two sides), or was let go.
+inline constexpr std::uint8_t kChoke = 5, kChokeOther = 6, kLetGo = 7;
 inline constexpr double kEnemyCampRangeM = 1000.0;  // camps within this distance of the sender are reported
 
 enum class EnemyFamily : std::uint8_t { other = 0, mule = 1, mech = 2 };
@@ -70,7 +73,7 @@ struct Enemies {
 
 std::vector<std::uint8_t> EncodeEnemies(const Enemies& e, std::uint64_t now = 0);
 // False for a malformed message: wrong type or size, nonzero padding, an unknown family, kind, flag or phase, a defeat
-// type above 4, a field whose flag is off not zero, a position that is not finite or beyond 1e7.
+// type above kLetGo, a choke of anything but a named MULE, a field whose flag is off not zero, a position that is not finite or beyond 1e7.
 bool DecodeEnemies(std::span<const std::uint8_t> in, Enemies* out, std::uint64_t now = 0);
 
 // Matching a partner's defeat against this world's enemies (pure; the game side fills the candidates).

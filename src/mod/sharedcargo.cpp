@@ -15,6 +15,7 @@
 #include "mod/floor_logic.hpp"
 #include "mod/game.hpp"
 #include "mod/handinprobe.hpp"
+#include "mod/history.hpp"
 #include "mod/log.hpp"
 #include "mod/orderlog.hpp"
 #include "mod/orders.hpp"
@@ -70,6 +71,7 @@ struct Away {  // your copy of a piece another player has, hidden here
     bool placed = false;   // `at` is known: their last place, or where it lay here
     bool counted = false;  // your order was told that it is picked up
     double at[3] = {};
+    bool lost = false;  // its record here left the list: said once
 };
 struct HandIn {  // a partner's hand-in to repeat here
     Key key;
@@ -93,9 +95,10 @@ void* g_entity = nullptr;
 struct Shown {
     Key key;
     std::uint64_t since = 0;
-    std::uint64_t put_ms = 0;
     bool told = false;
+    bool held = false;  // it fell: put back on every frame
 };
+bool g_holding = false;      // one of them is held: looked at on every frame
 std::vector<Shown> g_shown;  // copies shown again where another player put them down
 bool g_was_on = false;
 
@@ -153,34 +156,49 @@ bool Move(const Piece& p, floor::PieceMove how, const game::WorldTransform* t, v
     return ok;
 }
 
+// A copy put away here that ReadPieces no longer gives: what its record says. 000001010000001E piece 10 went so between 22:53 and 23:06 on 2026-12-30, its
+// contents at 0; the shared hand-in waited 10 s for it and was given up.
+void LogLost(const Key& k, std::uint64_t id) {
+    const void* mgr = nullptr;
+    game::ReadMemory(game::Get().baggage_manager, &mgr, 8);
+    const auto n = Rd<std::int32_t>(mgr, kRecCount);
+    const char* list = Rd<const char*>(mgr, kRecList);
+    for (std::int32_t i = 0; list && i < n && i < 50000; ++i) {
+        const char* b = Rd<const char*>(list, static_cast<std::size_t>(i) * 8);
+        if (!b || Rd<std::uint64_t>(b, 0x18) != id) continue;
+        std::string raw;
+        char s[12];
+        for (std::size_t o = 0x20; o < 0xF0; o += 4) std::snprintf(s, sizeof(s), " %X", Rd<std::uint32_t>(b, o)), raw += s;
+        LOG("[sharedcargo] order %016llX piece %u (id %llX): put away here and no longer in the list: state %u, flags %X, from +20:%s",
+            static_cast<unsigned long long>(k.handle), k.index, static_cast<unsigned long long>(id), Rd<std::uint8_t>(b, 0x83), Rd<std::uint32_t>(b, 0xE8), raw.c_str());
+        return;
+    }
+    LOG("[sharedcargo] order %016llX piece %u (id %llX): put away here, its record is gone", static_cast<unsigned long long>(k.handle), k.index,
+        static_cast<unsigned long long>(id));
+}
+
 bool Hide(const Piece& p, const char* why) { return Move(p, floor::PieceMove::away, nullptr, nullptr, why); }
 // Where c6882e6 and e666d80 hid them: a save of those may hold one there.
 bool FarAway(const Piece& p) { return p.t.pos[0] == 0 && p.t.pos[1] == 0; }
-// A hidden one goes along with who carries it, as the floor's do. Hidden at 0 0 0 it lost the ground: shown again it fell out of the world, the
-// game called it ruined and the mission failed (2026-12-30 03:04:17). MovePiece hides it anew each time: a move alone puts it back in the
-// world index, where a terminal finds it (01:59:57).
-void Follow(const Piece& p, const Away& a) {
-    if (!orders::OwnCopies(p.key.handle) || !a.had || !a.placed || !p.loose || !floor::PieceHidden(p.b)) return;
-    game::WorldTransform t = p.t;
-    std::copy(std::begin(a.at), std::end(a.at), t.pos);
-    t.pos[2] += 1.2;  // on the back
-    if (std::hypot(t.pos[0] - p.t.pos[0], t.pos[1] - p.t.pos[1], t.pos[2] - p.t.pos[2]) < 1) return;
-    std::string what;
-    floor::MovePiece(p.b, floor::PieceMove::away, &t, nullptr, &what);
-}
-// One that was shown again and is far below where it was put down: back there, before the game counts it as ruined.
-void KeepUp(const Piece& p, const net::OrderPiece& op, std::uint64_t now) {
+// One that was shown again and falls through the ground: held where it was put down, before the game counts it as ruined. A hidden one is left
+// where it lies: every piece that was moved while hidden (to 0 0 0, or along with its carrier) had no ground under it once shown, and the two
+// that were not moved stood (2026-12-30 02:05, 03:04, 19:41).
+void KeepUp(const Piece& p, const net::OrderPiece& op) {
     const auto it = std::find_if(g_shown.begin(), g_shown.end(), [&](const Shown& s) { return s.key == p.key; });
     if (it == g_shown.end() || !p.loose) return;
-    const double fell = op.pos[2] - p.t.pos[2];
-    if (fell > 3 && now - it->put_ms >= 1000) {
-        it->put_ms = now;
+    const double fell = op.pos[2] - p.t.pos[2], aside = std::hypot(op.pos[0] - p.t.pos[0], op.pos[1] - p.t.pos[1]);
+    if (!it->held && (fell > 3 || (fell > 1 && aside < 0.5))) {
+        it->held = it->told = true;
+        selfcheck::Auto("order-cargo-stands", false, "order %016llX piece %u fell %.1f m after it was shown again: held where it was put down", static_cast<unsigned long long>(p.key.handle), p.key.index, fell);
+    }
+    if (it->held) {
+        g_holding = true;
+        if (std::hypot(fell, aside) < 0.02) return;
         game::WorldTransform t = p.t;
         for (int i = 0; i < 3; ++i) t.pos[i] = op.pos[i];
-        if (!it->told) selfcheck::Auto("order-cargo-stands", false, "order %016llX piece %u fell %.1f m after it was shown again: put back", static_cast<unsigned long long>(p.key.handle), p.key.index, fell);
-        it->told = true;
-        Move(p, floor::PieceMove::down, &t, nullptr, "it fell: put back where it was put down");
-    } else if (!it->told && now - it->since > 5000) {
+        std::string what;
+        floor::MovePiece(p.b, floor::PieceMove::down, &t, nullptr, &what);
+    } else if (!it->told && GetTickCount64() - it->since > 5000) {
         it->told = true;
         selfcheck::Auto("order-cargo-stands", true, "order %016llX piece %u lies where it was put down 5 s after it was shown again", static_cast<unsigned long long>(p.key.handle), p.key.index);
     }
@@ -208,6 +226,7 @@ void UpdateMine(const std::vector<Piece>& pieces, void* entity, std::uint64_t no
         std::erase_if(g_away, [&](const Away& a) { return a.key == p.key; });
         LOG("[sharedcargo] you have order %016llX piece %u (id %llX, slot type %u): the others put theirs away",
             static_cast<unsigned long long>(p.key.handle), p.key.index, static_cast<unsigned long long>(p.id), p.slot);
+        history::Note(session::MyPlayer(), "took", history::Order(p.key.handle, p.key.index));
     }
     std::vector<handinprobe::HandedIn> handed;
     handinprobe::TakeHandedIn(&handed);
@@ -220,6 +239,7 @@ void UpdateMine(const std::vector<Piece>& pieces, void* entity, std::uint64_t no
         m->since = now;
         LOG("[sharedcargo] you handed in order %016llX piece %u at terminal %u: the others hand theirs in there too",
             static_cast<unsigned long long>(h.handle), h.index, h.terminal);
+        history::Note(session::MyPlayer(), "handed in", history::Order(h.handle, h.index));
     }
     for (auto it = g_mine.begin(); it != g_mine.end();) {
         Mine& m = *it;
@@ -242,6 +262,7 @@ void UpdateMine(const std::vector<Piece>& pieces, void* entity, std::uint64_t no
             m.since = now;
             LOG("[sharedcargo] you put down order %016llX piece %u at %.1f %.1f %.1f", static_cast<unsigned long long>(k.handle),
                 k.index, p->t.pos[0], p->t.pos[1], p->t.pos[2]);
+            history::Note(session::MyPlayer(), "put down", history::Order(k.handle, k.index));
         } else if (m.p.place == net::CargoPlace::dropped && p->loose) {  // where it lies now (pushed, thrown)
             for (int i = 0; i < 3; ++i) m.p.pos[i] = static_cast<float>(p->t.pos[i]);
         }
@@ -267,6 +288,19 @@ game::WorldTransform LeftAt(const Away& a, const Piece& p, int n) {
     return t;
 }
 
+// The order's marker and the floating tag stayed on a hidden one, and fell with it (the owner, 2026-12-30).
+void HideTags(const std::vector<Piece>& pieces) {
+    std::vector<std::uint64_t> unmarked;
+    std::vector<const void*> unlabelled;
+    for (const Piece& p : pieces) {
+        const bool hidden = floor::PieceHidden(p.b);
+        if (hidden || FindAway(p.key)) unmarked.push_back(p.id);
+        if (hidden) unlabelled.push_back(p.b);
+    }
+    game::SetUnmarked(std::move(unmarked), true);
+    game::SetUnlabelled(std::move(unlabelled), true);
+}
+
 // 2. The others': your copies put away, put down, handed in.
 void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
     for (int pl = 0; pl < kPlayers; ++pl) {
@@ -280,6 +314,9 @@ void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
             if (!orders::IsShared(k.handle) || Has(g_done, k)) continue;
             const Piece* p = FindPiece(pieces, k);
             Mine* m = FindMine(k);
+            // Your hand-in is the last word: their list has the piece until their game has handed it in too. Taken as "they carry it", your
+            // hand-in was forgotten before it was told, and the piece came back out of the terminal (2026-12-30 20:24:39).
+            if (m && m->p.place == net::CargoPlace::handed_in && op.place != net::CargoPlace::handed_in) continue;
             if (op.place == net::CargoPlace::carried) {
                 const bool both = m && m->p.place == net::CargoPlace::carried;
                 if (both && !floor::YieldsTo(me, pl)) {
@@ -293,8 +330,10 @@ void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
                 std::erase(g_placed,k);
                 if (m) std::erase_if(g_mine, [&](const Mine& x) { return x.p.handle == k.handle && x.p.index == k.index; });
                 Away* a = &Put(k, p, pl);
+                if (!a->had) history::Note(pl, "took", history::Order(k.handle, k.index));
                 a->player = pl, a->had = true;
                 if (p) a->id = p->id;
+                if (!p && a->id && !a->lost) a->lost = true, LogLost(k, a->id);
                 if (const net::Pose pose = session::ReadParty(pl).pose; pose.flags & net::Pose::kHasEntity)
                     std::copy(std::begin(pose.pos), std::end(pose.pos), a->at), a->placed = true;
                 if (p && !floor::PieceHidden(p->b)) {
@@ -309,7 +348,7 @@ void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
                 }
             } else if (op.place == net::CargoPlace::dropped) {
                 Away* a = FindAway(k);
-                if (p && !m && !a) KeepUp(*p, op, now);
+                if (p && !m && !a) KeepUp(*p, op);
                 // The first snapshot after the host starts may already be a drop.
                 if (!p || m || (a && a->player!=pl && !orders::OwnCopies(k.handle))) continue;
                 if (!a && (!orders::OwnCopies(k.handle) || Has(g_placed,k) || !(p->loose || p->slot==0x26 || floor::PieceHidden(p->b)))) continue;
@@ -319,9 +358,10 @@ void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
                 std::snprintf(why, sizeof(why), "player %d put it down: shown here where they did", pl + 1);
                 if (Move(*p, floor::PieceMove::down, &t, nullptr, why)) {
                     if (orders::OwnCopies(k.handle)) floor::CountPick(p->b);  // picked up and put down before this game had the order
+                    history::Note(pl, "put down", history::Order(k.handle, k.index));
                     if (!Has(g_placed,k)) g_placed.push_back(k);
                     std::erase_if(g_shown, [&](const Shown& s) { return s.key == k; });
-                    g_shown.push_back({k, now, now});
+                    g_shown.push_back({k, now});
                     std::erase_if(g_away, [&](const Away& x) { return x.key == k; });
                 }
             } else if (!(m && m->p.place == net::CargoPlace::carried)) {  // handed in
@@ -329,6 +369,7 @@ void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
                 for (const HandIn& h : g_handins) queued |= h.key == k;
                 if (!queued) {
                     g_handins.push_back({k, pl, op.terminal, now});
+                    history::Note(pl, "handed in", history::Order(k.handle, k.index));
                     LOG("[sharedcargo] player %d handed in order %016llX piece %u at terminal %u: handing it in here too",
                         pl + 1, static_cast<unsigned long long>(k.handle), k.index, op.terminal);
                 }
@@ -341,14 +382,7 @@ void UpdateTheirs(const std::vector<Piece>& pieces, int me, std::uint64_t now) {
         // Not the first delivery's off its shelf: every player's own cargo page opens on that one.
         if ((p.loose || (p.slot==0x26 && p.key.handle != orderlog::kSecondOrder)) && !floor::PieceHidden(p.b)) Hide(p, "reserved for the accepting player");
     }
-    std::vector<std::uint64_t> unmarked;  // the order's marker stayed where a hidden one lay
-    for (const Piece& p : pieces) {
-        const Away* a = FindAway(p.key);
-        if (!a) continue;
-        unmarked.push_back(p.id);
-        Follow(p, *a);
-    }
-    game::SetUnmarked(std::move(unmarked), true);
+    HideTags(pieces);
     // Put away for a player whose list no longer has it (they left, or it was used up there): shown again where it lies.
     int left = 0;
     for (auto it = g_away.begin(); it != g_away.end();) {
@@ -528,6 +562,7 @@ void Tick(void* entity, std::uint64_t now) {
             if (!ShowFirst(entity)) return;
             g_was_on = false;
             game::SetUnmarked({}, true);
+            game::SetUnlabelled({}, true);
             g_done.clear(); g_conflicts.clear(); g_placed.clear(); g_shown.clear(); g_refused.clear();
             session::PublishLocalOrderCargo({});
             LOG("[sharedcargo] off (no partner): %zu piece(s) put away here stay where they are", g_away.size());
@@ -537,7 +572,7 @@ void Tick(void* entity, std::uint64_t now) {
         }
         return;
     }
-    if (now - g_last_ms < kEveryMs) return;
+    if (now - g_last_ms < kEveryMs && !g_holding) return;
     g_last_ms = now;
     const std::vector<std::uint64_t> shared = orders::SharedHandles();
     const int me = session::MyPlayer();
@@ -551,14 +586,18 @@ void Tick(void* entity, std::uint64_t now) {
         g_mgr = mgr, g_entity = entity;
         g_settle_until = now + kSettleMs;
         g_mine.clear(), g_away.clear(), g_handins.clear();
+    }
+    if (game::InPartnerScope()) return;
+    if (now < g_settle_until) {  // the tags at once: the copies hidden on joining lie there without their carrier for these 3 s
+        if (std::vector<Piece> early; ReadPieces(mgr, shared, &early)) HideTags(early);
         return;
     }
-    if (now < g_settle_until || game::InPartnerScope()) return;
     const char* ws = Rd<const char*>(game::Get().menu_work_global, 0);
     if (ws && Rd<std::uint8_t>(ws, 0xC7250)) return;  // the cargo menu's copy world (floor.cpp)
     std::vector<Piece> pieces;
     if (!ReadPieces(mgr, shared, &pieces)) return;
     UpdateMine(pieces, entity, now);
+    g_holding = false;
     UpdateTheirs(pieces, me, now);
     CheckFirst(pieces, me, now);
     RunHandIns(pieces, me, now);

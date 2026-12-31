@@ -41,7 +41,7 @@ unsigned LabelListsHolding(const void* mgr, const void* b);
 // The records that must show no floating tag (host: the pieces a guest holds, hidden where they lay; issue #34). The
 // label pass takes its first candidates from the manager's list +0x70/+0x78 and labels each one whose entity has the
 // label component, hidden or not: these are left out of that list for the pass and put back after it. Any thread.
-void SetUnlabelled(std::vector<const void*> records);
+void SetUnlabelled(std::vector<const void*> records, bool shared = false);  // `shared`: sharedcargo's list, beside the floor's
 // The ids of the pieces another player carries: their order's marker is not shown, or it follows that player all the
 // time (the owner, 2026-12-27). Any thread.
 void SetUnmarked(std::vector<std::uint64_t> ids, bool shared = false);  // `shared`: sharedcargo's list, beside the floor's

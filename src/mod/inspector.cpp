@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "imgui.h"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 
@@ -47,12 +48,7 @@ std::atomic<bool> g_active{false}, g_mark{false};
 FILE* g_file = nullptr;  // game thread only
 
 void OpenFile(Capture& c) {
-    wchar_t path[MAX_PATH]{};
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!len || len >= MAX_PATH) return;
-    std::wstring folder(path, len);
-    folder.resize(folder.find_last_of(L"\\/") + 1);
-    folder += L"ds2coop-logs\\";
+    const std::wstring folder = files::Path(L"ds2coop-logs\\");
     // Separate local TSV. Neither log relay nor the launcher selects these files.
     const auto run = log::CurrentName();
     const auto copy = run.find(L"-copy");

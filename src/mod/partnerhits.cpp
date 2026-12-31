@@ -36,6 +36,9 @@ using AdjustFn = void(__fastcall*)(void* life, char* msg);
 using MakeFn = char*(__fastcall*)(char* system, const char* what);
 AdjustFn g_adjust = nullptr;
 MakeFn g_make = nullptr;
+using BlowFn = bool(__fastcall*)(void* attack, void* struck, const char* damage, void* part);
+BlowFn g_blow = nullptr;
+constexpr std::size_t kDamageAt = 0x98;  // where it struck, three f64
 
 struct Asked {  // your life component let an effect through; it is made a moment later, or not
     const void* by = nullptr;
@@ -53,6 +56,17 @@ std::atomic<int> g_waiting{0};
 std::mutex g_lock;
 std::vector<Asked> g_asked;
 std::vector<Drawn> g_drawn;
+// Your blow struck something: the effect the game makes there within kBlowMs is the blow's. Who makes it differs with what was struck, so it
+// is known by its place: not your own steps, which are at your feet.
+constexpr Time kBlowMs = 300;
+constexpr double kBlowNear = 0.7;
+struct Blow {
+    double at[3] = {};
+    Time ms = 0;
+    bool drew = false;
+};
+std::vector<Blow> g_blows;
+std::atomic<int> g_blows_n{0};
 
 void __fastcall AdjustDetour(void* life, char* msg) {
     g_adjust(life, msg);
@@ -79,18 +93,43 @@ bool OnYou(const char* what) {
     return true;
 }
 
+bool __fastcall BlowDetour(void* attack, void* struck, const char* damage, void* part) {
+    const bool lands = g_blow(attack, struck, damage, part);
+    Blow b;
+    if (!lands || !struck || !game::ReadMemory(damage + kDamageAt, b.at, sizeof(b.at))) return lands;
+    for (int slot = 1; slot < bodies::kSlots; ++slot)
+        if (struck == game::BodyInSlot(slot)) return lands;  // a partner's body: they are not hit
+    b.ms = GetTickCount64();
+    std::lock_guard<std::mutex> l(g_lock);
+    if (g_blows.size() < 16) g_blows.push_back(b);
+    g_blows_n = static_cast<int>(g_blows.size());
+    return lands;
+}
+
+bool OfYourBlow(const double at[3]) {
+    if (!g_blows_n.load(std::memory_order_relaxed)) return false;
+    const Time now = GetTickCount64();
+    std::lock_guard<std::mutex> l(g_lock);
+    for (Blow& b : g_blows)
+        if (!b.drew && now <= b.ms + kBlowMs && std::hypot(at[0] - b.at[0], at[1] - b.at[1], at[2] - b.at[2]) <= kBlowNear) return b.drew = true;
+    return false;
+}
+
 char* __fastcall MakeDetour(char* system, const char* what) {
     g_system.store(system, std::memory_order_relaxed);
     const bool on_you = OnYou(what);
     char* made = g_make(system, what);
-    if (!on_you || !made) return made;
+    if (!made) return made;
+    game::WorldTransform at;
+    std::memcpy(&at, made + kMadeAt, sizeof(at));
+    const bool blow = !on_you && OfYourBlow(at.pos);
+    if (!on_you && !blow) return made;
     Drawn d;
     d.by = *reinterpret_cast<const char* const*>(what + kBy), d.on = *reinterpret_cast<const char* const*>(what + kOn);
     std::memcpy(&d.hit.context, what + kContext, 4);
     std::memcpy(&d.hit.strength, what + kStrength, 4);
     for (int i = 0; i < 7; ++i) d.hit.flags |= what[kFlags[i]] ? 1 << i : 0;
-    game::WorldTransform at;
-    std::memcpy(&at, made + kMadeAt, sizeof(at));
+    if (blow) d.hit.flags |= net::Hit::kBlow;
     std::memcpy(d.at, at.pos, sizeof(d.at)), std::memcpy(d.hit.rot, at.rot, sizeof(d.hit.rot));
     float axes[9], way[3];
     for (int r = 0; r < 3; ++r) std::memcpy(axes + 3 * r, what + kAxes + 0x10 * r, 12);
@@ -176,11 +215,17 @@ void Show(const char* who, bool alone, void* body, const net::Hit& h, void* loca
             LOG("[hit] FAULT drawing a hit: off for this game run");
         }
     }
+    const bool blow = h.flags & net::Hit::kBlow;
     const char* result = made ? "drawn" : g_off ? "a fault" : !by ? "what hit them has no effects here" : !on ? "their material has no effects here" : "the game made none";
     if (g_lines++ < 200)
-        LOG("[hit] on %s: %02X%02X%02X%02X on %02X%02X%02X%02X, context %08X, %.2f %.2f %.2f from their place: %s", who, h.by[0], h.by[1], h.by[2], h.by[3],
+        LOG("[hit] %s %s: %02X%02X%02X%02X on %02X%02X%02X%02X, context %08X, %.2f %.2f %.2f from their place: %s", blow ? "a blow of" : "on", who, h.by[0], h.by[1], h.by[2], h.by[3],
             h.on[0], h.on[1], h.on[2], h.on[3], h.context, h.at[0], h.at[1], h.at[2], result);
     if (!near_you) return;  // far off the game makes none
+    if (blow) {
+        selfcheck::Auto("blow-shown", made != nullptr, "a blow of %s: %s", who, result);
+        if (made) selfcheck::Ask("blow-shown", alone ? "You struck something: did you hear and see the hit at the F8 body too?" : "%s just struck something: did you hear and see the hit land?", who);
+        return;
+    }
     selfcheck::Auto("hit-shown", made != nullptr, "a hit on %s: %s", who, result);
     if (made) selfcheck::Ask("hit-shown", alone ? "You were hit: did the F8 body show the same blood or sparks, at the same place?"
                                                 : "%s was just hit: did you see blood or sparks on them?", who);
@@ -193,7 +238,8 @@ void Install() {
     const auto& a = game::Get();
     const bool ok = a.life_impact && a.impact_make && hooks::Create("life_impact", reinterpret_cast<AdjustFn>(a.life_impact), &AdjustDetour, &g_adjust) &&
                     hooks::Create("impact_make", reinterpret_cast<MakeFn>(a.impact_make), &MakeDetour, &g_make);
-    LOG("[hit] hits on players are shown to the others: %d", ok);
+    const bool blows = ok && a.player_blow && hooks::Create("player_blow", reinterpret_cast<BlowFn>(a.player_blow), &BlowDetour, &g_blow);
+    LOG("[hit] hits on players are shown to the others: %d; what their blows strike: %d", ok, blows);
 }
 
 void Tick(void* local_entity, Time now) {
@@ -206,6 +252,12 @@ void Tick(void* local_entity, Time now) {
         drawn.swap(g_drawn);
         std::erase_if(g_asked, [&](const Asked& a) { return now > a.ms + 2000; });
         g_waiting = static_cast<int>(g_asked.size());
+        std::erase_if(g_blows, [&](const Blow& b) {
+            if (now <= b.ms + kBlowMs) return false;
+            if (g_lines++ < 200) LOG("[hit] your blow landed: the game drew %s", b.drew ? "its effect" : "nothing there");
+            return true;
+        });
+        g_blows_n = static_cast<int>(g_blows.size());
     }
     const bool alone = !session::PartnerConnected();
     game::WorldTransform you{};
@@ -218,7 +270,7 @@ void Tick(void* local_entity, Time now) {
                 LOG("[hit] yours: %02X%02X%02X%02X on %02X%02X%02X%02X, context %08X, flags %02X, strength %.2f, %.2f %.2f %.2f from your place%s", d.hit.by[0], d.hit.by[1],
                     d.hit.by[2], d.hit.by[3], d.hit.on[0], d.hit.on[1], d.hit.on[2], d.hit.on[3], d.hit.context, d.hit.flags, d.hit.strength, d.hit.at[0], d.hit.at[1],
                     d.hit.at[2], sound ? "" : ": not told, out of bounds");
-            if (!sound) selfcheck::Auto("hit-shown", false, "your own hit could not be told: %s", named ? "out of bounds" : "a material without a GUID");
+            if (!sound) selfcheck::Auto(d.hit.flags & net::Hit::kBlow ? "blow-shown" : "hit-shown", false, "your own hit could not be told: %s", named ? "out of bounds" : "a material without a GUID");
             else if (alone) Show("you", true, game::BodyInSlot(1), d.hit, local_entity);
             else session::QueueHit(d.hit);
         }

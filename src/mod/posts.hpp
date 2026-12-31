@@ -23,6 +23,8 @@ bool NotInSave(std::uint64_t id, std::uint32_t node, std::uint32_t slot_type);
 // Whether a built box (its node id) holds cargo that would go with it; `unshared_only`: that the host does not have.
 bool KeepsBox(std::uint32_t node, bool unshared_only);
 // Called by the menu hook. No engine or network calls under the claims lock.
+// Guest: this shared piece goes into the terminal's bin. Gone from its locker once the menu is closed, it was taken.
+void NoteBinned(std::uint64_t local);
 bool CheckMove(int player, const net::PostKey& post, std::uint64_t local, bool own, bool to_player);
 // Guest, game thread, inside the menu's move check: waits for the host's answers to the reservations just made.
 bool AwaitGrants(unsigned ms);

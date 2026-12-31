@@ -1,6 +1,6 @@
 #pragma once
 #include <string>
-// ds2coop.log next to the mod DLL. Thread-safe; each line gets a time stamp and is flushed.
+// The run logs, in ds2coop-logs. Thread-safe; each line gets a time stamp and is flushed.
 
 namespace ds2coop::log {
 

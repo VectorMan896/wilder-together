@@ -80,6 +80,23 @@ private:
     std::map<std::uint64_t, Seen> seen_;
 };
 
+// A swarm that chases in one game is roused in the others (event 15 with this flag, once a second; public #47).
+inline constexpr std::uint8_t kChasing = 2;
+inline constexpr unsigned long long kChasingFreshMs = 2500;
+// Only a chase that began by itself is told, never one that was told to this game: else two games would keep each other's swarm awake.
+class Alarm {
+public:
+    // `chases`: the swarm here. `told`: another game's swarm of the same number chases now. Returns whether to tell this one.
+    bool Step(bool chases, bool told) {
+        if (!chases) theirs_ = told;
+        return chases && !theirs_;
+    }
+    bool theirs() const { return theirs_; }
+
+private:
+    bool theirs_ = false;
+};
+
 // Whom a swarm goes for: the body slot nearer to it than you are, or 0 for you, which is the game's own choice.
 struct Target {
     int slot = 0;

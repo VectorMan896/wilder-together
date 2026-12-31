@@ -24,6 +24,7 @@ namespace {
 constexpr std::size_t kSetA = 0x12070, kCountA = 0x24070, kSetB = 0x36098, kCountB = 0x48098, kSituation = 0x48128;
 constexpr std::size_t kRecordSlot = 0x98, kSlotNode = 0x8, kNodeCarrier = 0x10;
 constexpr std::uint8_t kCarrierPost = 7, kCarrierStation = 8, kCarrierMulePost = 9;  // EDSBaggageCarrierType Post, Terminal, BanditPost (a MULE post)
+constexpr std::uint8_t kCarrierBin = 16;  // the terminal's: what is recycled
 constexpr int kMaxLogged = 20;
 
 using CanApplyFn = bool(__fastcall*)(void* ws);
@@ -64,7 +65,8 @@ bool InPost(const void* b) { return posts::Shared(Rd<const void*>(b, kRecordSlot
 
 // The number of moving records (both sets) that leave a postbox and are not this player's own; the slot each set goes
 // to must not be a postbox's. *own: those that are its own (allowed).
-int TakenFromPost(const char* ws, int player, int* own) {
+// *bin: some of them go into the terminal's bin.
+int TakenFromPost(const char* ws, int player, int* own, bool* bin) {
     int taken = 0;
     const struct { std::size_t list, count, to; } sets[] = {{kSetA, kCountA, 0x24088}, {kSetB, kCountB, 0x60}};
     for (const auto& s : sets) {
@@ -83,7 +85,8 @@ int TakenFromPost(const char* ws, int player, int* own) {
         // nodes have other ids (bit 31 set, bodies_logic.hpp), so the id names yours.
         const std::uint32_t root_id = root ? Rd<std::uint32_t>(root, 0x20) : 0;
         const std::uint32_t other_id = other ? Rd<std::uint32_t>(other, 0x20) : 0;
-        bool to_player = false;
+        const bool to_bin = to_node && Rd<std::uint8_t>(to_node, kNodeCarrier) == kCarrierBin;
+        bool to_player = to_bin;  // taken out as well: the host's goes too
         const void* ancestor = to_node;
         for (int depth = 0; ancestor && depth < 8 && !IsPost(ancestor); ++depth) {
             const std::uint32_t id = Rd<std::uint32_t>(ancestor, 0x20);
@@ -115,6 +118,7 @@ int TakenFromPost(const char* ws, int player, int* own) {
                 if (Rd<void*>(slot, kSlotNode) == to_node && Rd<std::uint8_t>(slot, 0) == Rd<std::uint8_t>(to_slot, 0)) continue;
                 const net::PostKey post = posts::KeyOfSlot(slot);
                 const bool mine = player > 0 && Mine(b);
+                if (to_bin && player > 0) *bin = true, posts::NoteBinned(Rd<std::uint64_t>(b, kRecordId));
                 if (!posts::CheckMove(player, post, Rd<std::uint64_t>(b, kRecordId), mine, to_player)) ++taken;
                 else if (mine) ++*own;
             }
@@ -128,11 +132,17 @@ bool __fastcall CanApplyDetour(void* ws) {
     const int player = session::MyPlayer();
     if (player < 0) return ok;
     int own = 0;
-    int taken = TakenFromPost(static_cast<const char*>(ws), player, &own);
+    bool bin = false;
+    int taken = TakenFromPost(static_cast<const char*>(ws), player, &own, &bin);
     if (taken && player > 0) {
         posts::AwaitGrants(1500);
         own = 0;
-        taken = TakenFromPost(static_cast<const char*>(ws), player, &own);
+        taken = TakenFromPost(static_cast<const char*>(ws), player, &own, &bin);
+    }
+    if (taken && bin) {
+        // Never refused: the game then recycles the whole locker, order cargo too (2026-12-31 11:30:45, 41 pieces for the 2 chosen; both orders failed).
+        LOG("[storage] %d piece(s) go into the terminal's bin without the host's word", taken);
+        return true;
     }
     if (taken == 0) {
         if (own && g_logged.load() < kMaxLogged && g_logged.fetch_add(1) < kMaxLogged)

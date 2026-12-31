@@ -14,12 +14,14 @@
 
 #include "mod/feed.hpp"
 #include "mod/floor.hpp"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/saves.hpp"
 #include "mod/ownlook.hpp"
 #include "mod/session.hpp"
 #include "mod/truckowner.hpp"
+#include "mod/vehicleprobe.hpp"
 #include "mod/visit_rules.hpp"
 #include "mod/worldslot.hpp"
 #include "net/worldcopy.hpp"
@@ -138,7 +140,10 @@ void HostTick(unsigned long long now, bool ready, bool cutscene) {
         for (int p = 1; p < session::kMaxPlayers; ++p)
             if ((asks >> p & 1) && now - g_host.sent[p] > 5000) {  // an ask from before the copy came may still arrive
                 if (!g_host.waiting) g_host.since = now;
-                if (!(g_host.waiting >> p & 1)) LOG("[visit] guest %d asks for this world", p), floor::GuestLoadsWorld(p);
+                if (!(g_host.waiting >> p & 1)) {
+                    LOG("[visit] guest %d asks for this world", p), floor::GuestLoadsWorld(p);
+                    if (vehicleprobe::GuestLoadsWorld(p)) g_host.packed.reset();  // made before those were in it
+                }
                 g_host.waiting |= 1u << p;
             }
     // The host went back to its last save: a copy of the world before that is no copy of this one.
@@ -175,12 +180,7 @@ void HostTick(unsigned long long now, bool ready, bool cutscene) {
     if (!g_host.copying) g_host.since = now + 1000 - kWaitMs;
 }
 
-std::wstring LikesFile() {
-    wchar_t exe[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const std::wstring s(exe, n);
-    return s.substr(0, s.find_last_of(L"\\/") + 1) + L"ds2coop-visit-likes.txt";
-}
+std::wstring LikesFile() { return files::Path(L"ds2coop-visit-likes.txt"); }
 
 bool AddLikes(const std::array<std::uint64_t, 5>& likes) {
     void* add = game::Get().add_likes;
@@ -313,11 +313,13 @@ void Tick(unsigned long long now, bool ready, bool cutscene) {
                 floor::OwnReceipts(false);
             }
             session::SetVisited(kNowhere);
+            truckowner::Loads();
             worldslot::Load(g_world);
             break;
         case Action::arrive:
             worldslot::ClearLoads();
             session::SetVisited(g_visit.loaded);
+            truckowner::Arrived();
             g_unload = true;
             if (!g_testing) feed::Post("You are in the host's world. Your own save is not touched");
             if (g_testing) Say("2 done: you are in the copy, without its parcels and materials. Save, look around, then press 3");

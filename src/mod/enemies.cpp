@@ -26,9 +26,13 @@
 #include <vector>
 
 #include "mod/castload.hpp"
+#include "mod/bodies_logic.hpp"
+#include "mod/boss_rules.hpp"
+#include "mod/bossaim.hpp"
 #include "mod/decoys.hpp"
 #include "mod/edition.hpp"
 #include "mod/feed.hpp"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -37,6 +41,7 @@
 #include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 #include "mod/specials.hpp"
+#include "mod/swarmtargets.hpp"
 #include "mod/weapons.hpp"
 #include "net/boss.hpp"
 #include "net/enemies.hpp"
@@ -248,31 +253,24 @@ std::uint32_t BuildStamp() {  // the game exe's PE timestamp
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(dos) + dos->e_lfanew);
     return nt->FileHeader.TimeDateStamp;
 }
-std::wstring HitFile() {  // beside DS2.exe: shared by every copy of the game on this PC
-    wchar_t path[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!n || n >= MAX_PATH) return {};
-    std::wstring s(path, n);
-    const auto slash = s.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring{} : s.substr(0, slash + 1) + L"ds2coop-mule-hit.bin";
-}
+std::wstring HitFile() { return files::Path(L"ds2coop-mule-hit.bin"); }  // shared by every copy of the game on this PC
 bool g_tmpl_saved = false;
 
 void SaveTemplate() {
     const std::wstring f = HitFile();
-    if (f.empty() || g_tmpl_saved) return;
+    if (g_tmpl_saved) return;
     g_tmpl_saved = true;
     const auto bytes = EncodeHit(std::span<const std::uint8_t>(g_tmpl, kInfoCopy), BuildStamp());
     const std::wstring tmp = f + L".tmp";
     {
         std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
         o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (!o) return void(LOG("[enemy] outcomes: the MULE hit template could not be written beside the game"));
+        if (!o) return void(LOG("[enemy] outcomes: the MULE hit template could not be written in the ds2coop folder"));
     }
     if (!MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING))
-        LOG("[enemy] outcomes: the MULE hit template could not be written beside the game");
+        LOG("[enemy] outcomes: the MULE hit template could not be written in the ds2coop folder");
     else
-        LOG("[enemy] outcomes: the MULE hit template kept beside the game (ds2coop-mule-hit.bin): later runs and other "
+        LOG("[enemy] outcomes: the MULE hit template kept in the ds2coop folder (ds2coop-mule-hit.bin): later runs and other "
             "copies on this PC replay partners' knock-outs without one of their own first");
 }
 
@@ -287,7 +285,7 @@ void LoadTemplate() {
         return;
     }
     g_have_tmpl = g_tmpl_saved = true;
-    LOG("[enemy] outcomes: MULE hit template loaded from beside the game: partners' knock-outs apply from the start");
+    LOG("[enemy] outcomes: MULE hit template loaded from the ds2coop folder: partners' knock-outs apply from the start");
 }
 
 // A local knock-out of a MULE (game thread, from DrainDefeats): its damage record becomes the template.
@@ -334,6 +332,11 @@ struct KoFeed {
     unsigned long long last_ms = 0;
 };
 KoFeed g_ko_feed[4];
+
+// The game's own mark on a MULE while a player chokes it: set when it takes the choke's first hit (0x1A452A8), and until it is off the
+// MULE takes no other hit than the one that ends it (0x1A4D8B3).
+constexpr std::uint16_t kChokeEnd = 0x23F;  // PlayerRopeStrangle
+bool Choked(void* dmg) { return Rd<std::uint32_t>(Rd<void*>(Rd<void*>(dmg, 0xA00), 0x1F0), 0x2DC) >> 9 & 1; }
 
 bool CanPrepareHit() { return g_have_tmpl || game::Get().damage_info_init; }
 
@@ -420,6 +423,8 @@ std::string ApplyOutcome(int player, const net::EnemyDefeat& d, void* ent, void*
     const std::uint64_t nobody = ~0ull;
     std::memcpy(info + kInfoAttacker, &nobody, sizeof(nobody));
     info[0xFB] = 1;
+    if constexpr (kDevTools)
+        if (Choked(dmg)) std::memcpy(info + kInfoAttack, &kChokeEnd, sizeof(kChokeEnd));
     if (!WriteGauge(dmg, type, 0.0f)) return "not applied: that gauge is missing on this MULE";
     if (!QueueHit(dmg, info)) {
         g_outcomes = false;
@@ -462,7 +467,7 @@ void ReportDefeat(const Who& w, bool alive, const char* damage_cls, int type, UL
     d.since_ms = since;
     d.event = g_event++;
     d.family = alive ? FamilyOf(w.cls, damage_cls) : net::EnemyFamily::other;
-    d.type = static_cast<std::uint8_t>(type >= 0 && type <= 4 ? type : 4);
+    d.type = static_cast<std::uint8_t>(type >= 0 && type <= net::kLetGo ? type : 4);
     if (w.has_uuid) d.flags |= net::EnemyDefeat::kHasUuid, d.uuid = w.uuid_raw;
     if (w.has_cid) d.flags |= net::EnemyDefeat::kHasCid, d.cid = w.cid_raw;
     if (w.have_pos) {
@@ -483,6 +488,9 @@ void PublishReport() {
     session::PublishLocalEnemies(e);
     g_report_dirty = false;
 }
+
+// The BTs that died here a moment ago, by entity id: SenseBTs checks that each is off the radar.
+std::map<std::uint64_t, unsigned long long> g_bt_fell;
 
 void DrainDefeats(const double* me, bool have_me) {
     Defeat local[64];
@@ -508,6 +516,8 @@ void DrainDefeats(const double* me, bool have_me) {
             alive ? w.low_cls.c_str() : "?", w.uuid.c_str(), w.cid.c_str(), d.entity_id, where, d.attacker, d.attack,
             d.ok_before ? GaugeText(d.before).c_str() : "?", d.ok_after ? GaugeText(d.after).c_str() : "?", d.thread,
             GetCurrentThreadId(), alive ? "" : " (entity gone before the log)");
+        if (const auto kind = d.entity_id >> 56; (kind == 5 || kind == 6) && d.ok_after && DefeatType(d.after) == 0)
+            g_bt_fell[d.entity_id] = GetTickCount64();
         const auto q = g_queued.find(d.comp);
         if (q != g_queued.end()) {  // the partner's knock-out, run by the game: not this game's own
             const auto& queued = q->second;
@@ -1032,10 +1042,14 @@ void ApplyBtKills(unsigned long long now) {
         names.push_back(guid), bts.push_back(b);
     }
     std::erase_if(g_bt_kills, [&](const BtKill& k) {
-        if (!k.Alive(now) || !session::PlayerConnected(k.player)) return true;
+        const std::string name = HexBytes(k.guid.data(), 16);
+        if (!k.Alive(now) || !session::PlayerConnected(k.player)) {
+            LOG("[bt] BT %s, killed by %s: given up, %s", name.c_str(), PlayerText(k.player).c_str(),
+                k.Alive(now) ? "that player left" : "it was not loaded here in 15 minutes");
+            return true;
+        }
         const int i = OnlyOne(k.guid, names);
         if (i == -1) return false;  // not loaded here (yet)
-        const std::string name = HexBytes(k.guid.data(), 16);
         if (i == -2) {
             LOG("[bt] BT %s, killed by %s: more than one here has that name, left alone", name.c_str(), PlayerText(k.player).c_str());
             return true;
@@ -1097,6 +1111,8 @@ struct Boss {
 };
 Boss g_boss;
 std::uint64_t g_fight_bits = 0;
+net::Boss g_host_boss;                  // guest: the host's newest status
+unsigned long long g_host_boss_ms = 0;  // when it came; 0: none
 
 // The entity's resource key, as castload reads it: [[entity+0x68]+0]+0x10.
 bool ResourceKey(void* e, std::array<std::uint8_t, 16>* key) {
@@ -1146,6 +1162,92 @@ void LogBossParts(void* e, void* local_entity) {
         on_you ? game::ClassName(on_you) : "none");
 }
 
+// ---- The owner's rules for one boss together: 1.25 times its life, and a retry keeps the damage (boss-sync.md, section 10) ----
+using HitPrepareFn = void(__fastcall*)(void* comp, void* info);
+HitPrepareFn g_hit_prepare = nullptr;
+std::atomic<void*> g_coop_boss{nullptr};  // the damage part of this world's boss while another player is connected
+std::atomic<void*> g_shared_boss{nullptr};  // its entity, in the host's game only
+std::atomic<void*> g_kept_alive{nullptr};  // the damage part of a boss that follows the host's
+std::atomic<double> g_boss_raw{0};        // what its hits would have taken without the rule
+std::atomic<unsigned> g_boss_hits{0};
+BossMemory g_boss_memory;
+struct BossRules {
+    double drop = 0;                      // life it lost by hits, as seen here
+    int off = 0;                          // looks at which that did not fit the hits
+    bool judged = false;
+    float want = 0;                       // the share a retry began with
+    unsigned long long retry_ms = 0;      // when; 0: none to check
+    int writes = 0;
+} g_boss_rules;
+
+// The game's last word on a hit's amount before it is taken off (vtable +0x258), once for each hit on a BT; +0x0 is the amount.
+void __fastcall HitPrepareDetour(void* comp, void* info) {
+    if (comp && comp == g_coop_boss.load(std::memory_order_relaxed)) {
+        float amount = 0;
+        Gauges g{};
+        if (game::ReadMemory(info, &amount, sizeof(amount)) && std::isfinite(amount) && amount > 0 && ReadGauges(comp, &g)) {
+            const float less = HitTaken(amount, g.cur[0], comp == g_kept_alive.load(std::memory_order_relaxed));
+            if (game::WriteMemory(info, &less, sizeof(less))) {
+                g_boss_raw += std::min(amount, std::max(g.cur[0], 0.0f) / kCoopDamage);  // no more than it had left
+                ++g_boss_hits;
+            }
+        }
+    }
+    g_hit_prepare(comp, info);
+}
+
+// One look at this world's boss while others are connected. Returns its life, lowered if this is a retry.
+float BossRulesLook(float life, float max, const double* at, unsigned long long now) {
+    BossRules& r = g_boss_rules;
+    if (!session::PartnerConnected()) {
+        g_boss_memory = {}, r = {}, g_boss_raw = 0, g_boss_hits = 0;
+        return life;
+    }
+    if (max <= 0) return life;
+    // A followed boss has the host's life, which is the truth.
+    const bool host_life = g_host_boss_ms && now - g_host_boss_ms < 1500 && g_host_boss.max > 0;
+    // New here, or the same one filled again after a death.
+    if (life > 0 && (g_boss.life < 0 || (g_boss_memory.died && !host_life && life > g_boss.life + max * 0.05f))) {
+        const float keep = g_boss_memory.Begin(g_boss.key, at, now);
+        r = {}, g_boss_raw = 0, g_boss_hits = 0;
+        g_boss.life = life;
+        if (keep >= 0) {
+            r.want = keep, r.retry_ms = now;
+            LOG("[boss] rules: a retry: this boss has %.1f %%, the fight was at %.1f %%", life * 100.0 / max, keep * 100.0);
+        }
+        if (session::MyPlayer() == 0 && !g_hit_prepare) selfcheck::Auto("boss-health", false, "a function was not found: hits count in full");
+    }
+    if (life < g_boss.life) r.drop += g_boss.life - life;
+    if (r.retry_ms) {
+        const float most = host_life ? std::max(r.want, g_host_boss.life / g_host_boss.max) : r.want;
+        if (now - r.retry_ms >= 5000) {
+            const bool kept = life <= (most + 0.02f) * max && r.writes <= 3;
+            selfcheck::Auto("boss-retry", kept, "5 s after a retry it has %.1f %%, the fight was at %.1f %%, lowered %d times", life * 100.0 / max,
+                            r.want * 100.0, r.writes);
+            if (kept) selfcheck::Ask("boss-retry", "You tried again. Does the boss's life bar go on at about %.0f %%?", life * 100.0 / max);
+            r.retry_ms = 0;
+        } else if (life > 0 && life > most * max + 1) {
+            const float to = std::max(most * max, 1.0f);
+            if (WriteGauge(g_boss.bt.dmg, 0, to)) life = to;
+            ++r.writes;
+        }
+    }
+    g_boss_memory.Seen(g_boss.key, at, std::clamp(life / max, 0.0f, 1.0f), now);
+    // Only the host's boss loses life by nothing but hits: the guests' is set to its share.
+    const double raw = g_boss_raw;
+    if (session::MyPlayer() == 0 && g_hit_prepare && !r.judged && raw >= max * 0.25) {
+        const double part = r.drop / raw;
+        const bool fits = std::fabs(part - kCoopDamage) < 0.02;
+        if (fits || ++r.off >= 20) {  // a hit counted a moment before its life is gone does not fit yet
+            r.judged = true;
+            selfcheck::Auto("boss-health", fits, "%u hits worth %.0f took %.0f of its %.0f life: %.3f of each", g_boss_hits.load(), raw, r.drop, max, part);
+        }
+    }
+    if (life <= 0 && g_boss.life > 0)
+        LOG("[boss] rules: beaten here, %u hits worth %.0f %% of its life since this try began", g_boss_hits.load(), raw * 100.0 / max);
+    return life;
+}
+
 void LocalBoss(const double* me, void* local_entity, std::uint64_t bits, unsigned long long now) {
     if (bits != g_fight_bits) {
         LOG("[boss] fight state now: %s (was %s)%s", BitsText(bits).c_str(), BitsText(g_fight_bits).c_str(),
@@ -1189,9 +1291,12 @@ void LocalBoss(const double* me, void* local_entity, std::uint64_t bits, unsigne
     }
     Gauges g{};
     if (!ReadGauges(g_boss.bt.dmg, &g) || !(g.flags[0] & 1)) return;
-    const float life = g.cur[0], max = g.max[0];
+    float life = g.cur[0];
+    const float max = g.max[0];
     game::WorldTransform t{};
     const bool have = game::GetWorldTransform(g_boss.bt.entity, &t);
+    if constexpr (kDevTools)
+        if (have) life = BossRulesLook(life, max, t.pos, now);
     if (g_boss.life >= 0 && life != g_boss.life)
         LOG("[boss] life %.0f -> %.0f (%+.0f), %.1f %% left; you hold weapon %u, %.0f m from it", g_boss.life, life,
             life - g_boss.life, max > 0 ? life * 100.0 / max : 0.0, local_entity ? game::HeldWeaponId(local_entity) : 0,
@@ -1205,18 +1310,34 @@ void LocalBoss(const double* me, void* local_entity, std::uint64_t bits, unsigne
     }
 }
 
-// ---- The host's boss fight over the network (type 34; log only on the guests; boss-sync.md step 2) ----
+// ---- The host's boss fight over the network (type 34; boss-sync.md, sections 8 and 9) ----
+unsigned g_move = 0, g_move_no = 0;     // the move this world's boss does, and how many it began
+unsigned long long g_move_ms = 0;       // when that one began
 std::uint64_t BitsOfFlags(std::uint8_t f) {
     return (f & net::Boss::kBossBattle ? kBossBattle : 0) | (f & net::Boss::kInCombatCatcher ? kInCombatCatcher : 0) |
            (f & net::Boss::kAfterBeatBoss ? kAfterBeatBoss : 0);
 }
 
+// This world's boss, once it is known: its life, place and move.
+int g_boss_target = -1;  // the player the boss goes for, in every game; -1: each game's for its own
+
+void AddBoss(net::Boss* b, unsigned long long now) {
+    game::WorldTransform t{};
+    if (!g_boss.bt.entity || g_boss.max <= 0 || g_boss.life < 0 || g_boss.life > g_boss.max || !game::GetWorldTransform(g_boss.bt.entity, &t)) return;
+    b->flags |= net::Boss::kFound;
+    b->key = g_boss.key, b->id = g_boss.id, b->life = g_boss.life, b->max = g_boss.max;
+    for (int k = 0; k < 3; ++k) b->pos[k] = static_cast<float>(t.pos[k]);
+    b->move = g_move, b->move_no = g_move_no, b->move_ms = g_move ? static_cast<std::uint32_t>(now - g_move_ms) : 0;
+    std::memcpy(b->rot, t.rot, sizeof(b->rot));
+}
+
+// Everyone, in the dev edition: the guests' is for the host while its own player is out (BossRulesLook).
 // Host: its fight's status every net::kBossEveryMs while it is on, and for net::kBossTailMs after it ends (so the
 // guests see the end).
-void HostBoss(std::uint64_t bits, unsigned long long now) {
+void TellBoss(std::uint64_t bits, unsigned long long now) {
     static bool s_was = false;
     static unsigned long long s_end_ms = 0, s_pub_ms = 0;
-    if (!session::Active() || session::MyPlayer() != 0) {
+    if (!session::Active() || (session::MyPlayer() != 0 && !kDevTools)) {
         s_was = false, s_end_ms = 0;
         return;
     }
@@ -1230,13 +1351,8 @@ void HostBoss(std::uint64_t bits, unsigned long long now) {
     b.flags = (fight ? net::Boss::kFight : 0) | (bits & kBossBattle ? net::Boss::kBossBattle : 0) |
               (bits & kInCombatCatcher ? net::Boss::kInCombatCatcher : 0) |
               (bits & kAfterBeatBoss ? net::Boss::kAfterBeatBoss : 0);
-    game::WorldTransform t{};
-    if (g_boss.bt.entity && g_boss.max > 0 && g_boss.life >= 0 && g_boss.life <= g_boss.max &&
-        game::GetWorldTransform(g_boss.bt.entity, &t)) {
-        b.flags |= net::Boss::kFound;
-        b.key = g_boss.key, b.id = g_boss.id, b.life = g_boss.life, b.max = g_boss.max;
-        for (int k = 0; k < 3; ++k) b.pos[k] = static_cast<float>(t.pos[k]);
-    }
+    AddBoss(&b, now);
+    if (session::MyPlayer() == 0) b.target = static_cast<std::uint8_t>(g_boss_target + 1);
     session::PublishBoss(b);
 }
 
@@ -1246,7 +1362,7 @@ void GuestBoss(const double* me, std::uint64_t bits, unsigned long long now) {
     static bool s_have = false, s_quiet_logged = false;
     static unsigned long long s_seen_ms = 0, s_status_ms = 0;
     if (!session::Active() || session::MyPlayer() <= 0) {
-        s_have = false;
+        s_have = false, g_host_boss_ms = 0;
         return;
     }
     net::Boss h;
@@ -1258,6 +1374,7 @@ void GuestBoss(const double* me, std::uint64_t bits, unsigned long long now) {
         return;
     }
     s_seen_ms = now, s_quiet_logged = false;
+    g_host_boss = h, g_host_boss_ms = now;
     const bool found = (h.flags & net::Boss::kFound) != 0;
     const bool changed = !s_have || h.flags != s_last.flags || (found && (h.key != s_last.key || h.life != s_last.life));
     s_last = h, s_have = true;
@@ -1286,8 +1403,13 @@ void GuestBoss(const double* me, std::uint64_t bits, unsigned long long now) {
 
 void BossTick(const double* me, void* local_entity, std::uint64_t state_lo, unsigned long long now) {
     const std::uint64_t bits = state_lo & kFightBits;
+    if constexpr (kDevTools)
+        for (const net::Boss& b : session::TakeGuestBosses()) {
+            const double at[3] = {b.pos[0], b.pos[1], b.pos[2]};
+            if (b.flags & net::Boss::kFound && b.max > 0) g_boss_memory.Partner(b.key, at, b.life / b.max, now);
+        }
     LocalBoss(me, local_entity, bits, now);
-    HostBoss(bits, now);
+    TellBoss(bits, now);
     GuestBoss(me, bits, now);
 }
 
@@ -1346,126 +1468,393 @@ int Flag(void* base, std::size_t off) {
     return base && game::ReadMemory(static_cast<char*>(base) + off, &value, 1) ? value : -1;
 }
 
-// ---- The boss's attacks (boss-sync.md, section 8) ----
-// Every attack is a "gesture" of its DSNpcGestureComponent, started in one place, asked for by its AI. Its name's hash is the same in
-// every game. Here: each one is logged, and a test alone (dev edition) refuses the AI's own for 10 s, then plays one we choose for 15 s.
+// ---- The boss's moves (boss-sync.md, sections 8 and 9) ----
+// Every move is a "gesture" of its DSNpcGestureComponent, started in one place, asked for by its AI. Its name's hash is the same in every
+// game. Each one is logged. A guest's boss is refused its own and does the host's, at the host's boss's place, with its life.
+// In the dev edition the same can be tried alone: this fight's last minute is played to the boss as if a host sent it.
 constexpr std::size_t kGestureSet = 0x50, kGestureNow = 0x58, kGestureHash = 0x20;
-constexpr unsigned long long kBossRefuseMs = 10000, kBossRepeatMs = 15000;
+constexpr double kBossFollowM = 200.0;  // farther apart they are two fights
+constexpr unsigned long long kBossFreshMs = 1500, kBossMoveOverMs = 500, kBossTapeMs = 60000;
 using GestureStartFn = void(__fastcall*)(void* comp, void* set, void* gesture);
 GestureStartFn g_gesture_start = nullptr;
+using GestureStopFn = void(__fastcall*)(void* comp);
+GestureStopFn g_gesture_stop = nullptr;
 std::atomic<bool> g_boss_probe_ask{false};
-std::atomic<void*> g_held_comp{nullptr};       // the boss's component while the test runs
-std::atomic<void*> g_play_set{nullptr}, g_play_gesture{nullptr};  // what it plays instead; none: its AI is refused
-std::atomic<unsigned> g_refused{0}, g_replaced{0}, g_asked_hash{0}, g_gesture_thread{0};
+std::atomic<void*> g_held_comp{nullptr};  // the boss's component while it follows: its own AI starts nothing
+std::atomic<unsigned> g_refused{0}, g_unstopped{0};
 
-// On the thread of the boss's AI, so the swap happens where the game expects a start.
+// On the thread of the boss's AI. A refused AI asks again a little later.
 void __fastcall GestureStartDetour(void* comp, void* set, void* gesture) {
     if (comp && comp == g_held_comp.load()) {
-        g_asked_hash = Rd<unsigned>(gesture, kGestureHash);
-        g_gesture_thread = GetCurrentThreadId();
-        void* play = g_play_gesture.load();
-        if (!play) {
-            ++g_refused;
-            return;
-        }
-        ++g_replaced;
-        set = g_play_set.load(), gesture = play;
+        ++g_refused;
+        return;
     }
     g_gesture_start(comp, set, gesture);
 }
 
-struct SeenGesture { void* set; void* gesture; unsigned hash; int times; };
+// A refused step of its AI ends with "stop the move" (0x1C4FAA0), which cut the host's move off after 0.2 s (2026-12-27 21:35:04).
+void __fastcall GestureStopDetour(void* comp) {
+    if (comp && comp == g_held_comp.load()) {
+        ++g_unstopped;
+        return;
+    }
+    g_gesture_stop(comp);
+}
+
+// Its AI also changes the boss's place by itself: up to 75 m from the host's for a frame (2026-12-31 00:07:27). A boss that follows is
+// told that it stands there already, so that step of the AI is over at once.
+using SkillFn = void(__fastcall*)(void* skill, void* a, void* b, void* c);
+SkillFn g_skill_teleport = nullptr;
+std::atomic<void*> g_held_entity{nullptr};
+std::atomic<unsigned> g_stayed{0};
+void __fastcall SkillTeleportDetour(void* skill, void* a, void* b, void* c) {
+    void* const held = g_held_entity.load();
+    game::WorldTransform at{};
+    if (held && Rd<void*>(Rd<void*>(skill, 0x38), 0x8) == held && game::GetWorldTransform(held, &at) &&
+        game::WriteMemory(static_cast<char*>(skill) + 0x48, at.pos, sizeof(at.pos)))
+        ++g_stayed;
+    g_skill_teleport(skill, a, b, c);
+}
+
+bool StopGesture(void* comp) {
+    __try {
+        g_gesture_stop(comp);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool StartGesture(void* comp, void* set, void* gesture) {
+    __try {
+        g_gesture_start(comp, set, gesture);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Every move of the component: f(set, gesture, hash), until it returns true.
+template <class F>
+bool EachGesture(void* comp, F f) {
+    void* res = Rd<void*>(comp, 0x30);
+    for (int s = 0; res && s < std::min(Rd<int>(res, 0x20), 64); ++s) {
+        void* set = Rd<void*>(Rd<char*>(res, 0x28) + s * 8, 0);
+        for (int g = 0; set && g < std::min(Rd<int>(set, 0x20), 128); ++g) {
+            void* gesture = Rd<void*>(Rd<char*>(set, 0x28) + g * 8, 0);
+            if (gesture && f(set, gesture, Rd<unsigned>(gesture, kGestureHash))) return true;
+        }
+    }
+    return false;
+}
+
+// Three axes at right angles again, after a step from one rotation towards another.
+void MakeRotation(float* r) {
+    const auto unit = [](float* v) {
+        const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (n > 1e-4f) v[0] /= n, v[1] /= n, v[2] /= n;
+    };
+    float *x = r, *y = r + 3, *z = r + 6;
+    unit(z);
+    const float d = x[0] * z[0] + x[1] * z[1] + x[2] * z[2];
+    for (int k = 0; k < 3; ++k) x[k] -= d * z[k];
+    unit(x);
+    y[0] = z[1] * x[2] - z[2] * x[1], y[1] = z[2] * x[0] - z[0] * x[2], y[2] = z[0] * x[1] - z[1] * x[0];
+}
+
 struct BossMoves {
     void* entity = nullptr;
     std::uint64_t id = 0;
     void* comp = nullptr;
-    void* now = nullptr;               // the gesture it plays
-    unsigned long long since = 0;      // when that began
-    std::vector<SeenGesture> seen;     // in the order last played
-    unsigned long long test = 0, line = 0;  // when the test began (0: none)
-    bool repeating = false;
+    void* now = nullptr;  // the gesture it plays
 } g_moves;
+
+struct BossFollow {
+    bool on = false, off = false;       // off: something failed, not again with this boss
+    unsigned long long killed_ms = 0;   // when the deadly hit was given here
+    unsigned no = 0, want = 0;          // the host's move last looked at; one still to start here (0: none)
+    void* ours = nullptr;               // the last move started for the host
+    unsigned long long want_ms = 0, over_ms = 0, low_ms = 0, line = 0;  // over_ms: since when the host's plays no move and this one does
+    unsigned started = 0, cut = 0, stopped = 0, unknown = 0;
+    double far_m = 0;
+    double stood[3]{};                  // where it was left the last frame
+    unsigned jumps = 0;                 // it was elsewhere the next one
+    double given_back = 0;              // life the host's boss still had after 2 s: hits that count here only
+} g_follow;
+
+struct TapeFrame { unsigned long long ms; net::Boss b; };
+std::vector<TapeFrame> g_tape;           // dev edition, alone: this fight's last minute
+unsigned long long g_tape_from = 0;      // when it began to be played back; 0: not
+std::size_t g_tape_at = 0;
+
+// `back`: its own AI goes on with it, so a move of ours that still plays is closed; nothing else would (2026-12-27 22:01:28: it looped
+// for 34 s, until the load).
+void EndFollow(const char* why, bool back = false) {
+    g_held_comp = nullptr, g_held_entity = nullptr, g_kept_alive = nullptr;
+    if (back && g_follow.on && g_follow.ours && Rd<void*>(g_moves.comp, kGestureNow) == g_follow.ours) StopGesture(g_moves.comp);
+    if (g_follow.on)
+        LOG("[boss] follow: off (%s): %u moves done, %u cut the one before, %u stopped with the host's, %u unknown here, its AI refused %u starts and %u stops, at most %.1f m off; %u jumps of its own, %u kept from it, %.0f life given back", why,
+            g_follow.started, g_follow.cut, g_follow.stopped, g_follow.unknown, g_refused.load(), g_unstopped.load(), g_follow.far_m, g_follow.jumps, g_stayed.load(), g_follow.given_back);
+    g_follow.on = false, g_follow.want = 0;
+}
+
+// One frame of the boss doing what `h` says. `life`: its life too (not when the fight's own tape is played).
+void FollowBoss(const net::Boss& h, bool life, unsigned long long now) {
+    BossFollow& f = g_follow;
+    BossMoves& m = g_moves;
+    game::WorldTransform at{};
+    if (!game::GetWorldTransform(m.entity, &at)) return;
+    const double to[3] = {h.pos[0], h.pos[1], h.pos[2]};
+    const double apart = Dist(at.pos, to);
+    Gauges g{};
+    const bool gauge = ReadGauges(g_boss.bt.dmg, &g) && (g.flags[0] & 1) && g.max[0] > 0;
+    // Beaten, here or there: its own AI has it back, so its end plays.
+    if (gauge && g.cur[0] <= 0) return EndFollow("it is beaten here");
+    if (life && h.life <= 0) {
+        if (f.on && kDevTools) {
+            selfcheck::Auto("boss-guest-hits", f.given_back < g.max[0] * 0.05f, "%.1f %% of its life was taken here only and given back", f.given_back * 100.0 / g.max[0]);
+            if (f.jumps || g_stayed)
+                selfcheck::Auto("boss-place", !f.jumps, "the boss left the host's place by itself %u times, %u times it was kept from it", f.jumps, g_stayed.load());
+        }
+        EndFollow("the host's is beaten");
+        // Again after 2 s: a boss may not die in the middle of some moves.
+        if (gauge && (!f.killed_ms || now - f.killed_ms > 2000) && apart <= kBossFollowM) {
+            f.killed_ms = now;
+            LOG("[boss] follow: the host's boss is beaten: the deadly hit %s here (life was %.0f/%.0f)",
+                KillBt(g_boss.bt.dmg, g.max[0], at.pos) ? "is given" : "FAILED", g.cur[0], g.max[0]);
+        }
+        return;
+    }
+    if (!f.on) {
+        if (apart > kBossFollowM) return;
+        f = {};
+        f.on = true, f.no = h.move_no - 1, f.line = now, g_refused = 0, g_unstopped = 0, g_stayed = 0;
+        g_held_comp = m.comp, g_held_entity = m.entity;
+        if (life) g_kept_alive = g_boss.bt.dmg;
+        LOG("[boss] follow: on, the host's boss stands %.1f m from this one, does %08X, life %.1f %%", apart, h.move, h.max > 0 ? h.life * 100.0 / h.max : 0.0);
+    } else {
+        f.far_m = std::max(f.far_m, apart);
+        f.jumps += Dist(at.pos, f.stood) > 3;
+    }
+    if (h.move_no != f.no) {
+        f.no = h.move_no;
+        // One that is nearly over is not started any more; the next one is.
+        f.want = h.move_ms < 3000 ? h.move : 0, f.want_ms = now - h.move_ms;
+    }
+    if (f.want) {
+        void *set = nullptr, *gesture = nullptr;
+        if (!EachGesture(m.comp, [&](void* s, void* g, unsigned hash) { return hash == f.want ? (set = s, gesture = g, true) : false; })) {
+            ++f.unknown;
+            LOG("[boss] follow: this boss has no move %08X", f.want);
+        } else if ((m.now && !StopGesture(m.comp)) || !StartGesture(m.comp, set, gesture)) {  // one not closed first leaves its switches on: a loop
+            EndFollow("starting a move failed");
+            f.off = true;
+            return;
+        } else {
+            ++f.started, f.cut += m.now != nullptr, f.ours = gesture;
+            LOG("[boss] follow: move %08X started, %llu ms after the host's%s", f.want, now - f.want_ms, m.now ? ", over the one before" : "");
+        }
+        f.want = 0;
+    }
+    // The host's was cut off, or is over: so is this one, a moment later if it does not end by itself.
+    if (h.move || f.want || !m.now) {
+        f.over_ms = 0;
+    } else if (!f.over_ms) {
+        f.over_ms = now;
+    } else if (now - f.over_ms > kBossMoveOverMs) {
+        f.over_ms = 0, ++f.stopped;
+        LOG("[boss] follow: move %08X stopped, the host's is over", g_move);
+        if (!StopGesture(m.comp)) {
+            EndFollow("stopping a move failed");
+            f.off = true;
+            return;
+        }
+    }
+    // Its place at once (it changes place in jumps), its turning eased.
+    float turn = 0;
+    for (int k = 0; k < 9; ++k) turn = std::max(turn, std::fabs(h.rot[k] - at.rot[k]));
+    if (apart > 0.05 || turn > 0.005f) {
+        game::WorldTransform p = at;
+        std::memcpy(p.pos, to, sizeof(to));
+        const float part = apart > 3 ? 1.0f : 0.2f;
+        for (int k = 0; k < 9; ++k) p.rot[k] += (h.rot[k] - p.rot[k]) * part;
+        MakeRotation(p.rot);
+        if (!game::PlaceEntity(m.entity, p)) {
+            EndFollow("placing it failed");
+            f.off = true;
+            return;
+        }
+        at = p;
+    }
+    std::copy_n(at.pos, 3, f.stood);
+    if (life && gauge && h.max > 0) {
+        const float full = g.max[0], want = h.life / h.max * full;
+        if (g.cur[0] > want + 1) {
+            WriteGauge(g_boss.bt.dmg, 0, std::max(want, 1.0f));
+            f.low_ms = 0;
+        } else if (g.cur[0] < want - full * 0.02f) {  // your hits are on their way to the host; if they stay unknown there, they did not count
+            if (!f.low_ms) f.low_ms = now;
+            else if (now - f.low_ms > 2000) f.given_back += want - g.cur[0], WriteGauge(g_boss.bt.dmg, 0, want), f.low_ms = 0;
+        } else {
+            f.low_ms = 0;
+        }
+    }
+    if (now - f.line >= 5000) {
+        f.line = now;
+        LOG("[boss] follow: %.2f m from the host's, turned %.2f off, does %08X (the host's %08X), %u moves done, refused %u, life %.1f %% (the host's %.1f %%)", apart, turn,
+            g_move, h.move, f.started, g_refused.load(), g.max[0] > 0 ? g.cur[0] * 100.0 / g.max[0] : 0.0, h.max > 0 ? h.life * 100.0 / h.max : 0.0);
+    }
+}
+
+// Dev edition, alone: keeps the fight's last minute, and plays it to the boss on the button.
+void BossTapeTick(bool cutscene, unsigned long long now) {
+    const bool alone = !session::PartnerConnected() && !cutscene;
+    const bool ask = g_boss_probe_ask.exchange(false);
+    if (g_tape_from) {
+        const auto ms = now - g_tape_from;
+        while (g_tape_at + 1 < g_tape.size() && g_tape[g_tape_at + 1].ms - g_tape[0].ms <= ms) ++g_tape_at;
+        if (!alone || g_follow.off || g_tape_at + 1 >= g_tape.size()) {
+            EndFollow("the test is over", true);
+            feed::Post("Boss test over: it fights on by itself");
+            g_tape_from = 0, g_tape.clear();
+            return;
+        }
+        net::Boss h = g_tape[g_tape_at].b;
+        h.move_ms += static_cast<std::uint32_t>(ms - (g_tape[g_tape_at].ms - g_tape[0].ms));
+        FollowBoss(h, false, now);
+        return;
+    }
+    if (!alone) {
+        g_tape.clear();
+    } else if (g_tape.empty() || now - g_tape.back().ms >= net::kBossEveryMs) {
+        net::Boss b;
+        AddBoss(&b, now);
+        if (b.flags & net::Boss::kFound) g_tape.push_back({now, b});
+        std::erase_if(g_tape, [&](const TapeFrame& t) { return now - t.ms > kBossTapeMs; });
+    }
+    if (!ask) return;
+    if (!g_gesture_start || !g_gesture_stop || g_tape.size() < 2 || g_tape.back().b.move_no - g_tape.front().b.move_no < 3) {
+        LOG("[boss] test: not possible: hook %d, %zu moments kept", g_gesture_start && g_gesture_stop, g_tape.size());
+        feed::Post(alone ? "Boss test: let it attack a few times first" : "Boss test: only alone, outside cutscenes");
+        return;
+    }
+    LOG("[boss] test: the last %.0f s of the fight are played to it, %u moves", (g_tape.back().ms - g_tape.front().ms) / 1000.0,
+        g_tape.back().b.move_no - g_tape.front().b.move_no);
+    feed::Post("Boss test: it does the last %.0f seconds again", (g_tape.back().ms - g_tape.front().ms) / 1000.0);
+    g_tape_from = now, g_tape_at = 0;
+}
 
 void BossMovesTick(bool cutscene, unsigned long long now) {
     BossMoves& m = g_moves;
     const bool alive = g_boss.bt.entity && BtAlive(g_boss.bt);
     if (!alive || m.entity != g_boss.bt.entity || m.id != g_boss.id) {
-        if (m.test) LOG("[boss] test: the boss is gone, nothing more is done to it");
-        g_held_comp = nullptr;
-        m = {};
+        EndFollow("the boss is gone");
+        m = {}, g_follow = {}, g_tape.clear(), g_tape_from = 0, g_move = 0;
         if (alive) {
             m.entity = g_boss.bt.entity, m.id = g_boss.id, m.comp = ComponentLike(m.entity, "DSNpcGestureComponent");
             std::string all;
             int n = 0;
-            void* res = Rd<void*>(m.comp, 0x30);
-            for (int s = 0; s < std::min(Rd<int>(res, 0x20), 64); ++s) {
-                void* set = Rd<void*>(Rd<char*>(res, 0x28) + s * 8, 0);
-                for (int g = 0; g < std::min(Rd<int>(set, 0x20), 128); ++g, ++n) {
+            if (m.comp)
+                EachGesture(m.comp, [&](void*, void*, unsigned hash) {
                     char h[12];
-                    std::snprintf(h, sizeof h, " %08X", Rd<unsigned>(Rd<void*>(Rd<char*>(set, 0x28) + g * 8, 0), kGestureHash));
-                    if (n < 200) all += h;
-                }
-            }
+                    std::snprintf(h, sizeof h, " %08X", hash);
+                    if (++n <= 200) all += h;
+                    return false;
+                });
             LOG("[boss] its moves: %d:%s", n, all.c_str());
         }
     }
     if (!m.comp) {
-        if (g_boss_probe_ask.exchange(false)) feed::Post("Boss test: only alone, in a boss fight, outside cutscenes");
+        if (g_boss_probe_ask.exchange(false)) feed::Post("Boss test: only in a boss fight");
         return;
     }
     void* playing = Rd<void*>(m.comp, kGestureNow);
     if (playing != m.now) {
         game::WorldTransform at{};
         game::GetWorldTransform(m.entity, &at);
-        if (m.now) LOG("[boss] move %08X ended after %.1f s", Rd<unsigned>(m.now, kGestureHash), (now - m.since) / 1000.0);
+        if (m.now) LOG("[boss] move %08X ended after %.1f s", g_move, (now - g_move_ms) / 1000.0);
+        m.now = playing, g_move = playing ? Rd<unsigned>(playing, kGestureHash) : 0;
         if (playing) {
-            const unsigned hash = Rd<unsigned>(playing, kGestureHash);
-            LOG("[boss] move %08X began, at %.1f %.1f %.1f%s", hash, at.pos[0], at.pos[1], at.pos[2], m.test ? " (test)" : "");
-            if (!m.test) {
-                SeenGesture s{Rd<void*>(m.comp, kGestureSet), playing, hash, 1};
-                const auto it = std::find_if(m.seen.begin(), m.seen.end(), [&](const SeenGesture& x) { return x.gesture == playing; });
-                if (it != m.seen.end()) s.times += it->times, m.seen.erase(it);
-                m.seen.push_back(s);
-            }
+            ++g_move_no, g_move_ms = now;
+            LOG("[boss] move %08X began, at %.1f %.1f %.1f%s", g_move, at.pos[0], at.pos[1], at.pos[2], g_follow.on ? " (followed)" : "");
         }
-        m.now = playing, m.since = now;
     }
-    if (g_boss_probe_ask.exchange(false) && !m.test) {
-        if (!g_gesture_start || cutscene || session::PartnerConnected() || m.seen.size() < 2) {
-            LOG("[boss] test: not possible: hook %d, cutscene %d, partner %d, %zu moves seen", g_gesture_start != nullptr, cutscene,
-                session::PartnerConnected(), m.seen.size());
-            feed::Post(m.seen.size() < 2 ? "Boss test: let it attack a few times first" : "Boss test: only alone, outside cutscenes");
-            return;
-        }
-        g_refused = 0, g_replaced = 0, g_play_gesture = nullptr, g_held_comp = m.comp;
-        m.test = m.line = now, m.repeating = false;
-        LOG("[boss] test: its own moves are refused for %llu s", kBossRefuseMs / 1000);
-        feed::Post("Boss test: no new attacks for 10 seconds");
+    // Dev edition only, with the rest of the shared boss: without that a guest's grenades do nothing to it and it dies before the host's.
+    if (kDevTools && session::Active() && session::MyPlayer() > 0) {
+        const net::Boss& h = g_host_boss;
+        constexpr std::uint8_t kBoth = net::Boss::kFight | net::Boss::kFound;
+        const bool with = g_host_boss_ms && now - g_host_boss_ms < kBossFreshMs && (h.flags & kBoth) == kBoth && h.key == g_boss.key;
+        if (!with || cutscene) EndFollow(cutscene ? "a cutscene" : "the host's fight is off", true);
+        else if (g_gesture_start && g_gesture_stop && !g_follow.off) FollowBoss(h, true, now);
+    } else if (kDevTools) {
+        BossTapeTick(cutscene, now);
+    } else {
+        EndFollow("not a guest", true);
     }
-    if (!m.test) return;
-    const auto ms = now - m.test;
-    if (cutscene || session::PartnerConnected() || ms >= kBossRefuseMs + kBossRepeatMs) {
-        g_held_comp = nullptr;
-        LOG("[boss] test over after %llu ms: refused %u, replaced %u, on thread %u (the game's %lu)", ms, g_refused.load(), g_replaced.load(),
-            g_gesture_thread.load(), GetCurrentThreadId());
-        feed::Post("Boss test over: it fights again");
-        m.test = 0;
-        return;
+}
+
+// Whom the boss goes for: the host picks, the guests' boss goes for the same player (section 14).
+struct BossAttention {
+    Attention turns;
+    Facing facing;
+    int body = 0;                     // the slot it was given last, 0: you
+    unsigned given = 0, answers = 0;  // how often it was given a body in this fight
+    unsigned long long ms = 0;
+} g_attention;
+
+void EndTurn() {
+    BossAttention& a = g_attention;
+    if (a.body && a.facing.Known())
+        selfcheck::Auto("boss-attention", a.facing.target() > a.facing.you(), "while it went for another player's body it faced them %.0f s and you %.0f s", a.facing.target(),
+                        a.facing.you());
+    if (a.body)
+        LOG("[boss] attention: it asked for its target %u times in that turn, %u times in all for something it spits; faced them %.0f s, you %.0f s", bossaim::Answers() - a.answers,
+            bossaim::Shots(), a.facing.target(), a.facing.you());
+    a.facing = {}, a.answers = bossaim::Answers();
+}
+
+void BossAttentionTick(void* local_entity, bool cutscene, std::uint64_t bits, unsigned long long now) {
+    BossAttention& a = g_attention;
+    const int me = session::Active() ? session::MyPlayer() : -1;
+    game::WorldTransform boss{}, you{};
+    const bool fight = g_moves.comp && g_moves.entity && !cutscene && (bits & kInCombatCatcher) && me >= 0 && session::PartnerConnected() && local_entity &&
+                       game::GetWorldTransform(g_moves.entity, &boss) && game::GetWorldTransform(local_entity, &you);
+    int target = -1;
+    double at[bodies::kSlots][3] = {};
+    if (fight && me == 0) {
+        unsigned can = 1;
+        for (int player = 1; player < 4; ++player)
+            if (const int slot = bodies::SlotOfPlayer(player + 1, 1); slot > 0 && slot < bodies::kSlots && swarmtargets::CanBeTarget(slot, now, at[slot])) can |= 1u << player;
+        target = a.turns.Step(can, g_move_no, now);
+    } else if (fight && g_follow.on && g_host_boss.target) {
+        target = g_host_boss.target - 1;
     }
-    if (!m.repeating && ms >= kBossRefuseMs) {
-        // The last one it did, but not the one it does most (that may be its waiting).
-        const auto most = std::max_element(m.seen.begin(), m.seen.end(), [](const auto& a, const auto& b) { return a.times < b.times; });
-        const SeenGesture& pick = &*most == &m.seen.back() ? m.seen[m.seen.size() - 2] : m.seen.back();
-        g_play_set = pick.set, g_play_gesture = pick.gesture;
-        m.repeating = true;
-        LOG("[boss] test: refused %u; now it plays only %08X for %llu s", g_refused.load(), pick.hash, kBossRepeatMs / 1000);
-        feed::Post("Boss test: now the same attack again and again for 15 seconds");
+    int slot = target >= 0 && target != me ? bodies::SlotOfPlayer(target + 1, me + 1) : 0;
+    if (slot >= bodies::kSlots || (slot && me > 0 && !swarmtargets::CanBeTarget(slot, now, at[slot]))) slot = 0;
+    if (target != g_boss_target || slot != a.body) {
+        EndTurn();
+        if (target >= 0)
+            LOG("[boss] attention: it goes for %s now%s", target == me ? "you" : session::DisplayName(target).c_str(),
+                target != me && !slot ? ", whose body cannot be a target here: for you" : "");
+        g_boss_target = target, a.body = slot, a.given += slot != 0;
     }
-    if (now - m.line >= 1000) {
-        m.line = now;
-        LOG("[boss] test, %llu ms: plays %08X, its AI last asked for %08X, refused %u, replaced %u", ms,
-            m.now ? Rd<unsigned>(m.now, kGestureHash) : 0u, g_asked_hash.load(), g_refused.load(), g_replaced.load());
+    if (!fight) {
+        if (a.given >= 2 && !cutscene)
+            selfcheck::Ask("boss-attention", "Did the giant BT go for each of you in turn, with its tar and blasts landing where the other player saw them too?");
+        a = {};
+        return bossaim::Set(nullptr);
     }
+    if (slot) {
+        bossaim::Aim aim;
+        aim.body = game::BodyInSlot(slot), std::copy_n(at[slot], 3, aim.pos);
+        aim.gesture = static_cast<const char*>(g_moves.comp);
+        aim.ai = Rd<const char*>(ComponentLike(g_moves.entity, "AIIndividualComponent"), 0x50);
+        bossaim::Set(&aim);
+        if (a.ms) a.facing.Step(boss.pos, boss.rot + 3, at[slot], you.pos, std::min(now - a.ms, 1000ull) / 1000.0);
+    } else {
+        bossaim::Set(nullptr);
+    }
+    a.ms = now;
 }
 
 bool StillListed(const Probe& p) {
@@ -1955,6 +2344,151 @@ void LogPartnerCamps(int p, const net::Enemies& e, const double* me, bool have_m
 }
 
 // Game thread: every partner's newest report, matched against this world (log only).
+// ---- Takedowns from behind (docs/re/takedown.md): the partner's body plays its half from the animation values it gets anyway. The MULE's
+// half is started by the choking player's own state, so here it is started from the message, by the same function of the MULE. ----
+using ChokeFn = bool(__fastcall*)(void* dmg, bool side);
+ChokeFn g_choke = nullptr;
+struct Choke {
+    void* dmg = nullptr;
+    void* entity = nullptr;
+    std::uint64_t id = 0;
+    std::array<std::uint8_t, 16> uuid{};
+    int player = -1;  // who chokes it; -1: you
+    unsigned long long since = 0, off = 0;  // off: since when the mark is gone again
+    bool seen = false;  // the MULE had the mark
+};
+std::vector<Choke> g_chokes;  // game thread only
+struct ChokeStart {
+    void* dmg;
+    bool side;
+};
+ChokeStart g_choke_ring[8];
+unsigned g_choke_ring_n = 0;             // under g_ring_lock
+unsigned long long g_rope_tag_ms[4]{};   // when each player's body last had the tag of the Strand around someone
+constexpr std::uint32_t kRopeTag = 133;  // the tag your own choke state waits for (0x10414B5)
+constexpr unsigned long long kChokeLateMs = 1500, kChokeStartMs = 1000, kChokeMaxMs = 15000;
+
+bool __fastcall ChokeDetour(void* dmg, bool side) {  // maybe on a job thread
+    const bool began = g_choke(dmg, side);
+    if (!began) return false;
+    AcquireSRWLockExclusive(&g_ring_lock);
+    if (g_choke_ring_n < std::size(g_choke_ring)) g_choke_ring[g_choke_ring_n++] = {dmg, side};
+    ReleaseSRWLockExclusive(&g_ring_lock);
+    return true;
+}
+
+int StartChoke(void* dmg, bool side) {  // 1 it began, 0 the MULE does not take it now, -1 a fault
+    __try {
+        return g_choke(dmg, side) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+bool LetGo(void* dmg) {
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*)>(game::Get().bandit_let_go)(dmg);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool HasRopeTag(void* body) {
+    __try {
+        return reinterpret_cast<bool(__fastcall*)(void*, std::uint32_t)>(game::Get().anim_tag_active)(body, kRopeTag);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsChoked(const std::array<std::uint8_t, 16>& uuid) {
+    return std::any_of(g_chokes.begin(), g_chokes.end(), [&](const Choke& c) { return c.uuid == uuid; });
+}
+
+void PartnerChoke(int p, const net::EnemyDefeat& d, const std::vector<net::EnemyCandidate>& here, const std::vector<void*>& ents,
+                  unsigned long long now) {
+    const std::string id = HexBytes(d.uuid.data(), 16);
+    if (d.type == net::kLetGo) {
+        const auto it = std::find_if(g_chokes.begin(), g_chokes.end(), [&](const Choke& c) { return c.player == p && c.uuid == d.uuid; });
+        if (it == g_chokes.end()) return;
+        LOG("[choke] %s let go of MULE %s: here too (%d)", PlayerText(p).c_str(), id.c_str(), !Choked(it->dmg) || LetGo(it->dmg));
+        g_chokes.erase(it);
+        return;
+    }
+    if (!g_outcomes || !g_choke || !game::Get().bandit_let_go || g_cutscene_now || now - d.since_ms > kChokeLateMs) return;
+    const net::EnemyMatchResult m = net::MatchEnemy(d, here);
+    void* ent = m.kind == net::EnemyMatch::match ? ents[static_cast<std::size_t>(m.index)] : nullptr;
+    void* dmg = ent ? ComponentLike(ent, "BanditDamageComponent") : nullptr;
+    Gauges g{};
+    if (!dmg || !ReadGauges(dmg, &g) || DefeatType(g) != 4 || Choked(dmg)) {
+        LOG("[choke] %s chokes MULE %s: not shown here (%s%s)", PlayerText(p).c_str(), id.c_str(), net::EnemyMatchName(m.kind),
+            dmg ? ", down or choked already" : "");
+        return;
+    }
+    game::WorldTransform t{};
+    if (m.distance > 1 && game::GetWorldTransform(ent, &t)) {  // to where they hold it
+        for (int k = 0; k < 3; ++k) t.pos[k] = d.pos[k];
+        game::PlaceEntity(ent, t);
+    }
+    const int began = StartChoke(dmg, d.type == net::kChokeOther);
+    LOG("[choke] %s chokes MULE %s, told %llu ms after it began, %.1f m from its place there: %s", PlayerText(p).c_str(), id.c_str(),
+        now - d.since_ms, m.distance, began > 0 ? "the MULE here was given it" : began ? "FAULT" : "the MULE here did not take it");
+    if (began > 0) g_chokes.push_back({dmg, ent, Rd<std::uint64_t>(ent, kEntityId), d.uuid, p, now});
+    else selfcheck::Auto("choke-mule", false, "the MULE did not take the choke (%d)", began);
+    if (began < 0) g_choke = nullptr;
+}
+
+void ChokeTick(const double* me, unsigned long long now) {
+    ChokeStart began[std::size(g_choke_ring)];
+    AcquireSRWLockExclusive(&g_ring_lock);
+    const unsigned n = std::exchange(g_choke_ring_n, 0u);
+    std::copy_n(g_choke_ring, n, began);
+    ReleaseSRWLockExclusive(&g_ring_lock);
+    for (unsigned i = 0; i < n; ++i) {
+        void* ent = Rd<void*>(began[i].dmg, kDmgEntity);
+        const Who w = ent ? Identify(ent) : Who{};
+        LOG("[choke] you choke MULE %s, side %d", w.uuid.c_str(), began[i].side);
+        if (!w.has_uuid) continue;
+        ReportDefeat(w, true, "Bandit", began[i].side ? net::kChokeOther : net::kChoke, now);
+        g_chokes.push_back({began[i].dmg, ent, Rd<std::uint64_t>(ent, kEntityId), w.uuid_raw, -1, now});
+    }
+    const int mine = session::MyPlayer();
+    for (int p = 0; p < 4; ++p) {
+        void* body = p != mine && mine >= 0 && session::PlayerConnected(p) ? game::BodyInSlot(bodies::SlotOfPlayer(p + 1, mine + 1)) : nullptr;
+        if (body && game::Get().anim_tag_active && HasRopeTag(body)) g_rope_tag_ms[p] = now;
+    }
+    std::erase_if(g_chokes, [&](Choke& c) {
+        if (Rd<std::uint64_t>(c.entity, kEntityId) != c.id || Rd<void*>(c.dmg, kDmgEntity) != c.entity) return true;
+        const std::string id = HexBytes(c.uuid.data(), 16), by = c.player < 0 ? "you" : PlayerText(c.player);
+        Gauges g{};
+        const bool down = ReadGauges(c.dmg, &g) && DefeatType(g) != 4, on = Choked(c.dmg);
+        c.seen |= on;
+        c.off = on ? 0 : c.off ? c.off : now;
+        if (c.player < 0) {
+            if (down) return true;
+            if (on || now - c.off < 300 || (!c.seen && now - c.since < kChokeStartMs)) return false;
+            const Who w = Identify(c.entity);
+            LOG("[choke] you let go of MULE %s after %llu ms", id.c_str(), now - c.since);
+            ReportDefeat(w, true, "Bandit", net::kLetGo, now);
+            return true;
+        }
+        if (!down && !c.seen && now - c.since < kChokeStartMs) return false;
+        const bool gone = !session::PlayerConnected(c.player) || now - c.since > kChokeMaxMs;
+        if (!down && on && !gone) return false;
+        if (on && !down) LetGo(c.dmg);
+        const bool tag = now - g_rope_tag_ms[c.player] <= now - c.since + kChokeLateMs;
+        LOG("[choke] MULE %s, choked by %s: over after %llu ms, %s; it was held here %d, their body had the Strand around it %d", id.c_str(),
+            by.c_str(), now - c.since, down ? "knocked out" : gone ? "let go (they left, or too long)" : "it ended by itself", c.seen, tag);
+        selfcheck::Auto("choke-mule", c.seen, "a MULE choked by another player %s", c.seen ? "was held in this game too" : "was not held in this game");
+        selfcheck::Auto("choke-body", tag, "the body of who choked it %s the Strand's tag", tag ? "had" : "never had");
+        game::WorldTransform t{};
+        if (c.seen && down && game::GetWorldTransform(c.entity, &t) && Dist(t.pos, me) < 40)
+            selfcheck::Ask("choke-mule", "Did you see %s choke the MULE from behind, and the MULE struggle?", session::DisplayName(c.player).c_str());
+        return true;
+    });
+}
+
 void ReceiveReports(const double* me, bool have_me, unsigned long long now) {
     const int mine = session::MyPlayer();
     std::vector<net::EnemyCandidate> here;
@@ -1984,8 +2518,11 @@ void ReceiveReports(const double* me, bool have_me, unsigned long long now) {
                 LOG("[enemy] sync: event %u already expired in mailbox", it->event);
                 continue;
             }
+            if constexpr (!kDevTools)
+                if (it->type > 4) continue;
             if (!collected) MuleCandidates(&here, &ents), collected = true;
-            LogPartnerDefeat(p, *it, here, ents);
+            if (it->type > 4) PartnerChoke(p, *it, here, ents, GetTickCount64());
+            else LogPartnerDefeat(p, *it, here, ents);
         }
         if (connected & (1u << p)) LogPartnerCamps(p, e, me, have_me, now), PartnerArea(p, e);
     }
@@ -2514,7 +3051,7 @@ void SyncMules(const double* me, unsigned long long now, unsigned long long sinc
         s_worst = std::max(s_worst, drift);
         if (!std::isfinite(drift) || Dist(goal, me) > kFollowWithin) continue;
         // Not while it plays a move of its own (a blow, a throw, a stagger).
-        if (g_orders_on && !(f.gesture && Rd<void*>(f.gesture, kGestureNow)))
+        if (g_orders_on && !IsChoked(uuid) && !(f.gesture && Rd<void*>(f.gesture, kGestureNow)))
             f.order = NextStep(told.step == Step::walk, t.pos, Heading(t), to, track.vel);
         ++s_told[static_cast<int>(f.order.step)];
         if (itself) ++s_obeyed;
@@ -2614,7 +3151,13 @@ bool Install(bool on, bool outcomes) {
                    "on Alert goes on Alert here when you are both within 150 m"
                  : "partners' knock-outs and camps are only logged here",
         outcomes && !a.cp_force_alert ? " (cp_force_alert not found: camp alerts only logged)" : "");
-    if (kDevTools && a.gesture_start) hooks::Create("gesture_start", a.gesture_start, &GestureStartDetour, &g_gesture_start);
+    if (a.gesture_start) hooks::Create("gesture_start", a.gesture_start, &GestureStartDetour, &g_gesture_start);
+    if (a.gesture_stop) hooks::Create("gesture_stop", a.gesture_stop, &GestureStopDetour, &g_gesture_stop);
+    if constexpr (kDevTools)
+        if (a.skill_teleport) hooks::Create("skill_teleport", a.skill_teleport, &SkillTeleportDetour, &g_skill_teleport);
+        if (a.bt_hit_prepare) hooks::Create("bt_hit_prepare", a.bt_hit_prepare, &HitPrepareDetour, &g_hit_prepare);
+    if constexpr (kDevTools)
+        if (a.bandit_choke) hooks::Create("bandit_choke", a.bandit_choke, &ChokeDetour, &g_choke);
     if (!a.npc_defeat || !a.bandit_manager || !a.ghostmech_manager) {
         LOG("[enemy] an address is missing: enemies are not logged");
         return false;
@@ -2645,6 +3188,11 @@ void Tick(void* local_entity, unsigned long long now) {
     if (!g_on) return;
     RefreshBts(now);
     const game::GameState gs = game::ReadGameState();
+    if constexpr (kDevTools) {
+        if (gs.lo & (1ull << 14 | 1ull << 15 | 1ull << 41 | 1ull << 42)) g_boss_memory.Died(now);  // GameOver, Faint, PlayerDied, PlayerFainted
+        g_coop_boss = !gs.loading && session::PartnerConnected() && g_boss.bt.entity ? g_boss.bt.dmg : nullptr;
+        g_shared_boss = g_coop_boss && session::MyPlayer() == 0 ? g_boss.bt.entity : nullptr;
+    }
     game::WorldTransform t{};
     const bool have_me = local_entity && !gs.loading && game::GetWorldTransform(local_entity, &t);
     double me[3] = {};
@@ -2671,6 +3219,7 @@ void Tick(void* local_entity, unsigned long long now) {
         }
     }
     if (!have_me) {
+        EndFollow("a load");
         g_areas.Again();  // after a load you join the others' boss area again
         if (g_report_dirty) PublishReport();  // a defeat logged just before a load still goes out
         return;
@@ -2682,15 +3231,16 @@ void Tick(void* local_entity, unsigned long long now) {
     if (gs.lo & (1ull << 41 | 1ull << 42)) s_faint_ms = now, g_areas.Again();  // PlayerDied, PlayerFainted
     const unsigned long long since_faint = s_faint_ms ? now - s_faint_ms : ~0ull;
     AreaTick(me, gs, now, since_faint);
-    BossMovesTick(gs.cutscene, now);  // a cutscene ends the test
+    BossMovesTick(gs.cutscene, now);
+    if constexpr (kDevTools) BossAttentionTick(local_entity, gs.cutscene, gs.lo, now);
     if (gs.cutscene) {
         if (g_report_dirty) PublishReport();
         return;
     }
-    ApplyBtKills(now);
+    ApplyBtKills(GetTickCount64());  // not this frame's `now`: a kill noted since then would be from the future, and dropped
     DestroyWaitingMechs(GetTickCount64());
     BossTick(me, local_entity, gs.lo, now);
-    if constexpr (kDevTools) NoticeHolograms(now);
+    if constexpr (kDevTools) NoticeHolograms(now), ChokeTick(me, now);
     if (!game::PrivateRoom(gs)) SyncMules(me, now, since_faint);
     if (now - g_camps_ms >= 500) {
         g_camps_ms = now;
@@ -2752,6 +3302,11 @@ bool GiveBtDeadlyHit(void* entity) {
     return true;
 }
 
+bool SharedBoss(const void* entity) {
+    const void* boss = g_shared_boss.load(std::memory_order_relaxed);
+    return boss && (!entity || entity == boss);
+}
+
 void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std::uint64_t>& ids) {
     out = {};
     ids.clear();
@@ -2764,11 +3319,11 @@ void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std
         const auto id = Rd<std::uint64_t>(b.entity, kEntityId);
         const auto kind = id >> 56;
         if (kind != 5 && kind != 6) continue;
-        Gauges gauges{};
-        if (ReadGauges(b.dmg, &gauges) && (gauges.flags[0] & 1) && gauges.cur[0] <= 0) continue;
+        if (id == aimed) missing = false;
+        // A dead one stays in the game's list, back at its first place and without a life to read; so do all when the fight is over.
+        if (BtLife(b.entity) <= 0) continue;
         game::WorldTransform t{};
         if (!game::GetWorldTransform(b.entity, &t)) continue;
-        if (id == aimed) missing = false;
         if (out.Include({me.pos[0], me.pos[1], me.pos[2]}, {t.pos[0], t.pos[1], t.pos[2]}, me.rot[3], me.rot[4])) ids.push_back(id);
     }
     if (missing) {
@@ -2776,6 +3331,15 @@ void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std
         static std::uint64_t s_logged = 0;
         if (s_logged != aimed) s_logged = aimed, LOG("[bt] your Odradek points at BT %016llX, which is not in our list (%zu noted)", aimed, g_bts.size());
     }
+    const unsigned long long now = GetTickCount64();
+    std::erase_if(g_bt_fell, [&](const auto& x) {
+        const auto& [id, ms] = x;
+        if (now - ms < 3000) return false;
+        if (now - ms < 10000)  // older: nobody sensed then
+            selfcheck::Auto("bt-radar", std::find(ids.begin(), ids.end(), id) == ids.end(), "BT %016llX died %.0f s ago; the radar shows %d of the %zu in the game's list",
+                            id, (now - ms) / 1000.0, out.count, g_bts.size());
+        return true;
+    });
 }
 
 void NotePartnerPos(int player, const double pos[3]) {

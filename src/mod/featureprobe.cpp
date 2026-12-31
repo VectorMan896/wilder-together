@@ -11,6 +11,8 @@
 
 #include "mod/backpack.hpp"
 #include "mod/creatures.hpp"
+#include "mod/edition.hpp"
+#include "mod/grabhunters.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -214,7 +216,10 @@ void SandTick(unsigned long long now) {
 
 int Sandstorm() { return g_sandstorm; }
 
-void NoteEntity(void* entity) { creatures::NoteEntity(entity); }  // castload.cpp calls it here
+void NoteEntity(void* entity) {  // castload.cpp calls it here
+    creatures::NoteEntity(entity);
+    if constexpr (kDevTools) grabhunters::NoteEntity(entity);
+}
 
 void Install() {
     const auto& a = game::Get();

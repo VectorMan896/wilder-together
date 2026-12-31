@@ -10,6 +10,7 @@
 #include <map>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <intrin.h>
@@ -18,6 +19,7 @@
 #include <random>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "mod/baggage.hpp"
 #include "mod/castload.hpp"
@@ -403,6 +405,10 @@ const Row kRows[] = {
     {{"effect_play_index", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 63 EA 33 ED 49 8B F5 45 0F B6 E0 48 C1 E6 04"}, &g_addr.effect_play_index},
     // Makes one component on an entity: every effect started on it comes through here (fxprobe.cpp, log only).
     {{"component_add", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 60 49 8B E8 48 8B DA 48 8B F9 48 85 D2 0F 84 E6 00 00 00 48 8B"}, &g_addr.component_add},
+    // Ties the message handlers of a component just made to it (looksonly.cpp, docs/re/grab-hunters.md).
+    {{"component_bind", "48 89 5C 24 08 48 89 74 24 10 4C 89 4C 24 20 57 48 83 EC 20 48 8B FA 49 8B D8 48 8D 54 24 48"}, &g_addr.component_bind},
+    // Fills the list of button values the game works from, for every kind of controller (pad.cpp, docs/re/controller-input.md).
+    {{"pad_read", "48 8B C4 48 89 58 08 55 56 57 41 56 41 57 48 8D A8 58 FD FF FF 48 81 EC 80 03 00 00 C5 F8 29 70 C8"}, &g_addr.pad_read},
     // Stop the weak handles in one indexed effect list, leaving its allocation reusable.
     {{"effect_stop_index", "40 55 48 83 EC 50 48 8B 29 3B 51 10 0F 8D C9 00 00 00 48 89 5C 24 60 48 89 74 24 68 48 89 7C 24 70 48 63 F2 48 C1 E6 04 48 03 71 18"}, &g_addr.effect_stop_index},
     {{"gun_case_build", "4C 8B DC 55 41 55 41 56 41 57 49 8D 6B B8"}, &g_addr.gun_case_build},
@@ -539,6 +545,7 @@ const Row kRows[] = {
     // (node instance): only reads the node's resource (+8) and its network (+0x10) (party-vote.md, 12-23).
     {{"scene_node_may", "40 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 30 48 8B 59 08"}, &g_addr.scene_node_may},
     {{"shelf_deliver", "4C 8B DC 56 48 81 EC F0 00 00 00 48 8B 42 38"}, &g_addr.shelf_deliver},
+    {{"vehicle_saved", "40 53 48 83 EC 20 83 B9 90 04 00 00 03 48 8B D9"}, &g_addr.vehicle_saved},
     {{"lifecycle_event", "40 55 48 83 EC 50 48 63 EA 83 FD 08"}, &g_addr.lifecycle_event},
     {{"backup_player", "48 8B C4 48 89 50 10 53 57 41 55 48 83 EC 60"}, &g_addr.backup_player},
     {{"restore_backup", "48 8B C4 4C 89 40 18 48 89 50 10 57 41 56"}, &g_addr.restore_backup},
@@ -766,6 +773,7 @@ const Row kRows[] = {
     {{"player_write_save", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D 6C 24 C9 48 81 EC C0 00 00 00 48 8B 05 ?? ?? ?? ??"},
      &g_addr.player_write_save},
     {{"mover_matrix", "48 89 5C 24 18 48 89 74 24 20 57 48 83 EC 40 48 8D B9 D0 00 00 00"}, &g_addr.mover_matrix},
+    {{"mission_steps", "4C 8B DC 41 55 41 57 48 83 EC 78 48 63 42 08"}, &g_addr.mission_steps},
     {{"section_run", "40 53 55 56 57 41 55 41 56 48 83 EC 58"}, &g_addr.section_run},
     {{"parts_set_variable", "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 48 8B D9 41 8B F9"}, &g_addr.parts_set_variable},
     {{"parts_replace_textures", "4C 89 4C 24 20 53 56 57 41 55 48 83 EC 48"}, &g_addr.parts_replace_textures},
@@ -802,11 +810,20 @@ const Row kRows[] = {
      &g_addr.bullet_damage_through},
     // The effect of a hit: blood, sparks (docs/re/partner-hits.md).
     {{"life_impact", "40 53 48 83 EC 20 48 8B 4A 20 48 8B DA 48 85 C9 74 3A E8 ?? ?? ?? ?? 48 8B 48 18 44 8B 81 10 01 00 00"}, &g_addr.life_impact},
+    // What each of the player's own blows calls for everything it struck (eleven moves refer to it; docs/re/partner-hits.md).
+    {{"player_blow", "40 55 56 57 41 57 48 8D 6C 24 C8 48 81 EC 38 01 00 00 49 8B F1 4D 8B F8 48 8B FA 48 85 D2 75 0F B0 01"}, &g_addr.player_blow},
+    // From the animation event sound's own send, 0x20814B (docs/re/partner-sounds.md).
+    {{"sound_msg_vtable", "48 8D 0D ?? ?? ?? ?? 48 89 4C 24 40 44 89 74 24 50 88 5C 24 54 48 89 7C 24 58", 3, scan::Read::rel32}, &g_addr.sound_msg_vtable},
     {{"impact_make", "48 89 5C 24 18 48 89 6C 24 20 56 57 41 56 48 81 EC B0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 A0 00 00 00 C5 F9 EF C0 33 C0 48 8D 99 48 24 00 00"},
      &g_addr.impact_make},
     // The swarm AI's update and the game's "object of this content id" (docs/re/chiral-creatures.md).
     {{"swarm_ai_update", "48 8B C4 55 53 41 57 48 8D 68 A8 48 81 EC 40 01 00 00 48 89 70 18 48 8D 54 24 20 48 89 78 E0 48 8B D9"}, &g_addr.swarm_ai_update},
     {{"object_of_id", "40 53 48 83 EC 20 48 8B 02 4C 8B C0 49 C1 F8 38 49 83 F8 39"}, &g_addr.object_of_id},
+    // The giant BT's own functions that ask for its target (docs/re/boss-sync.md, section 14).
+    {{"catcher_threat", "4C 8B DC 55 53 56 57 49 8D AB 28 FD FF FF"}, &g_addr.catcher_threat},
+    {{"catcher_attack", "40 56 57 48 81 EC D8 00 00 00 48 8B F9"}, &g_addr.catcher_attack},
+    {{"catcher_facts", "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 65 48 8B 04 25 58 00 00 00"}, &g_addr.catcher_facts},
+    {{"catcher_planner", "40 53 56 57 41 54 41 56 48 81 EC 50 01 00 00"}, &g_addr.catcher_planner},
     {{"vehicle_manager_global", "4C 8B 15 ?? ?? ?? ?? 45 8B C6 48 8B 83 18 06 00 00 49 63 8A 50 79 00 00", 3, scan::Read::rel32}, &g_addr.vehicle_manager_global},
     // The wild animals (docs/re/animals.md): from the function that writes an animal's kept state (0x1A759C0).
     {{"animal_manager_global", "48 8B 3D ?? ?? ?? ?? 49 8B F0 49 63 E9 48 8D 5F 30", 3, scan::Read::rel32}, &g_addr.animal_manager_global},
@@ -902,6 +919,9 @@ const Row kRows[] = {
     // Default DSDamageInfo constructor for first-session MULE outcomes.
     {{"damage_info_init", "33 D2 66 C7 41 18 00 FF 48 89 51 20 48 8D 41 78 48 89 51 28"},
      &g_addr.damage_info_init},
+    // A BT's last look at a hit's amount before it is taken off its life (docs/re/boss-sync.md, section 10).
+    {{"bt_hit_prepare", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 40 48 8B 81 68 01 00 00 48 8B DA C5 F8 29 74 24 30 48 8B F9 C5 C8 57 F6 F6 40 28 01"},
+     &g_addr.bt_hit_prepare},
     // Read from the damage component's own "receive a hit" (0x18B34D0), which ends in it.
     {{"damage_queue_add", "53 48 81 EC 20 01 00 00 48 8B D9 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 03 48 8D 54 24 20 48 8B CB C6 84 24 1A 01 00 00 01 FF 90 A8 00 00 00 48 8D 4B 60 48 8D 54 24 20 E8", 0x38, scan::Read::rel32},
      &g_addr.damage_queue_add},
@@ -910,8 +930,17 @@ const Row kRows[] = {
     {{"mule_active_vtable", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 01 8B DA 48 8B F9 FF 90 68 01 00 00 89 9F 80 03 00 00 0F B6 F0 48 8B 57 48 4C 8B 82 98 00 00 00 49 C1 E8 09 41 F6 D0 41 F6 C0 01 0F 84 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 68 01 00 00 40 84 F6 74 ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B 5F 48 88 44 24 28 48 8D 05 ?? ?? ?? ?? 48 89 44 24 20 48 8B 4B 70 48 85 C9 0F 84 ?? ?? ?? ?? 8B 81 B0 01 00 00 C1 E8 1A A8 01 75 ?? 80 3D ?? ?? ?? ?? 00 74 ?? 4C 8D 05 ?? ?? ?? ?? EB ?? 84 C0 74 ?? 48 8B 5F 48 48 8D 05 ?? ?? ?? ??", 0xA6, scan::Read::rel32}, &g_addr.mule_active_vtable},
     {{"gesture_start", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 40 48 8B 81 A0 04 00 00"},
      &g_addr.gesture_start},
+    // AISkillDSTeleport, each frame: the AI puts the boss somewhere else (docs/re/boss-sync.md, section 13).
+    {{"skill_teleport", "48 89 5C 24 10 48 89 74 24 18 57 48 81 EC F0 00 00 00 48 8B F9"}, &g_addr.skill_teleport},
+    {{"gesture_stop", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 40 80 B9 98 04 00 00 00"},
+     &g_addr.gesture_stop},
     {{"npc_defeat", "48 89 54 24 10 48 89 4C 24 08 53 57 48 81 EC C8 00 00 00 80 BA FA 00 00 00 00 48 8B FA 48 8B D9 0F 84"},
      &g_addr.npc_defeat},
+    // A MULE's half of the takedown from behind (docs/re/takedown.md): what the choking player's state asks of it.
+    {{"bandit_choke", "40 53 57 48 81 EC 18 02 00 00 48 8B 81 00 0A 00 00 0F B6 FA 48 8B D9 48 8B 80 F0 01 00 00 F7 80 DC 02 00 00 00 80"},
+     &g_addr.bandit_choke},
+    {{"bandit_let_go", "40 53 48 83 EC 20 48 8B D9 33 D2 48 8B 49 48 E8 ?? ?? ?? ?? 48 8B 8B 00 0A 00 00 BA 0A 00 00 00 48 8B 89 F0 01 00 00 E8 ?? ?? ?? ?? 83 BB EC 09 00 00 00"},
+     &g_addr.bandit_let_go},
     {{"gazer_manager", "48 89 5C 24 08 57 48 83 EC 20 48 8B 3D ?? ?? ?? ?? 48 8B DA 48 8B CF FF 15 ?? ?? ?? ?? 84 C0 75 09 48 8B CF FF 15 ?? ?? ?? ?? 48 8B 1B",
       0x0D, scan::Read::rel32},
      &g_addr.gazer_manager},
@@ -1192,13 +1221,18 @@ int Resolve() {
     std::size_t code_bytes = 0;
     for (const auto& r : code) code_bytes += r.size;
     LOG("[game] scanning %zu code section(s), %zu MB", code.size(), code_bytes >> 20);
+    std::vector<scan::Target> targets;
+    for (const Row& row : kRows)
+        if (ForThisBuild(row)) targets.push_back(row.target);
+    const auto started = std::chrono::steady_clock::now();
+    const std::vector<scan::Located> located = scan::LocateAll(code, targets);
+    LOG("[game] address search: %lld ms", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now() - started).count()));
     int found = 0, wanted = 0;
     for (const Row& row : kRows) {
         if (!ForThisBuild(row)) continue;
-        ++wanted;
-        scan::Located l;
+        scan::Located l = located[wanted++];
         if (*row.out) l.address = reinterpret_cast<std::uintptr_t>(*row.out);  // ResolveOne; hooked by now: not findable
-        else l = scan::Locate(code, row.target);
         if (l.address) {
             *row.out = reinterpret_cast<void*>(l.address);
             ++found;

@@ -1,6 +1,6 @@
 #pragma once
 // A hit on a player, seen by the others: the blood or sparks and the sound their own game made, at the same place on their copy
-// (docs/re/partner-hits.md). For show only: no damage, no stagger. Dev edition until it has been seen in the game.
+// (docs/re/partner-hits.md). The same for what a player's own blow strikes: the thud on a MULE. For show only: no damage, no stagger. Dev edition until it has been seen in the game.
 
 namespace ds2coop::partnerhits {
 

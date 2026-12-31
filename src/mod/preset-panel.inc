@@ -9,11 +9,7 @@ static void Publish(List list) {
     current.swap(list);
     sampled=GetTickCount64();
 }
-static std::filesystem::path Path() {
-    wchar_t exe[MAX_PATH]{};
-    GetModuleFileNameW(nullptr,exe,MAX_PATH);
-    return std::filesystem::path(exe).parent_path() / (g_ini_name + L".presets");
-}
+static std::filesystem::path Path() { return files::Path(g_ini_name + L".presets"); }
 static bool Save(const Book& book) {
     const auto path=Path();
     auto temp=path;

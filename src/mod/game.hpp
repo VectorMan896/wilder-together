@@ -202,6 +202,8 @@ struct Addresses {
     void* effect_play_index = nullptr;           // (collection, index, only_if_idle) -> bool
     void* effect_stop_index = nullptr;           // (collection, index)
     void* component_add = nullptr;               // makes a component on an entity (entity, component resource, uuid*)
+    void* component_bind = nullptr;              // ties its message handlers to it (table, the entity's handlers, component, its resource)
+    void* pad_read = nullptr;                    // fills the button list (unused, int pad, state*), a byte per button from +0x20 (0x213BE10)
     void* effect_stop = nullptr;                 // and ends it (0x33B8D0)
     void* gun_case_build = nullptr;              // the draw-a-gun state: makes the gun's case, handle and pieces (state*, u8 size) (0x112E850)
     void* part_let_go = nullptr;                 // a part pinned to a joint falls free (part*) (0x1CB06D0)
@@ -317,6 +319,7 @@ struct Addresses {
     void* order_graded = nullptr;                // (unused, u64 order handle): adds it to the grading page's list (0x13C87F0, party-vote.md)
     void* scene_node_may = nullptr;              // whether a scene node is played now: false = its skip condition is met (0x4A3A50)
     void* shelf_deliver = nullptr;               // delivered baggage onto the shelf's slot 51 (?, baggage) (0x11CB820)
+    void* vehicle_saved = nullptr;               // whether a vehicle goes into the save: u8 (vehicle) (0x1F68540)
     void* lifecycle_event = nullptr;             // world lifecycle dispatcher (?, int event 0..8) (0x1EB7E00)
     void* backup_player = nullptr;               // the player's cargo into the backup slot 0x3E (0x11DE7A0)
     void* restore_backup = nullptr;              // the player's cargo back from the backup (0x11DED80)
@@ -462,6 +465,7 @@ struct Addresses {
     void* ride_off_side = nullptr;  // char (ride plugin): the side you get out to, the same numbers; -1 no room (0x100FF80)
     void* player_write_save = nullptr;  // void (player system, record): your place +0x28 (WorldTransform), vehicle +0x620 (-1 none) into a save (0xD86990)
     void* mover_matrix = nullptr;  // float* (PhysicsCharacterMoverRigidBody*, float out[16]): reads its body +0xD8 unchecked (0x2481AD0)
+    void* mission_steps = nullptr;  // void (its queue, list {entry*, i32 count}*, u32 0: now): puts steps of missions on or off (0x13BE130)
     void* section_run = nullptr;   // u8 (order step, u8 on, info*, u8 done): a step of an order begins or ends; +0x10 its resource (0x13BB280)
     void* parts_set_variable = nullptr;      // void (ArtPartsDataComponent*, u32* variable, float[4]*, 1, u32* part, 0 all) (0x33BD40)
     void* parts_replace_textures = nullptr;  // void (null, ArtPartsDataComponent*, parts, node, texture set) (0x349AB0)
@@ -486,9 +490,16 @@ struct Addresses {
     void* bullet_damage = nullptr;          // void (bullet record*, target, hit, float): a bullet's damage and "hit" messages (0x1FBB350)
     void* bullet_damage_through = nullptr;  // the same in the bullet system's other hit loop (0x1FB8B40)
     void* life_impact = nullptr;  // DSPlayerLifeComponent.MsgAdjustImpactProperties (component, message): may a hit on this player draw its effect (0xE7A610)
+    void* player_blow = nullptr;  // bool (attack, Entity* struck, damage, your action part): one thing your blow struck; +0x98 of the damage: where (0xFDE8E0)
+    void* sound_msg_vtable = nullptr;  // MsgAnimationSoundEvent (0x3127AD0): +0x10 event id, +0x14 u8 0 play, +0x18 SoundResource*, +0x20 where on the entity
     void* impact_make = nullptr;  // effect* (the effect system, description*): makes the effect of what hit and what was hit, with its sound (0x3BEA60)
     void* swarm_ai_update = nullptr;  // void (DSChiralCreatureAiComponent*, float dt): the target's place first, then the state (0x1B5CF10)
     void* object_of_id = nullptr;     // record* (service*, const u64* content id): 0 is the local player; +0x10 its place, +0x50 / +0x68 its box (0x1CBBAE0)
+    // Where only the giant BT asks object_of_id for its target (docs/re/boss-sync.md, section 14).
+    void* catcher_threat = nullptr;   // void (DSCatcherThreatComponent*, message): its target, seen or not (0x18D4F90); its helpers follow, to 0x18D6C7E
+    void* catcher_attack = nullptr;   // where an attack is aimed (0x18E84A0, and 0x18E8810 behind it)
+    void* catcher_facts = nullptr;    // void (DSCatcherComponent*, message): what its AI knows of the target's distance (0x1A06740)
+    void* catcher_planner = nullptr;  // DSAIHTNPlannerDaemonCatcher vf+0x50: the target's speed (0x1C17D90)
     void* vehicle_lights = nullptr;       // void (vehicle +0xCF0, dt): headlights and battery lights, each frame (0x1F151A0)
     void* vehicle_manager_global = nullptr;  // -> DSVehicleManager: +0x30 records of 0x110 (+8 id, +0xA0 the vehicle), +0x7950 their count (0x619D690)
     void* animal_manager_global = nullptr;   // -> DSAnimalManager: the living animals and the states kept by content id (0x623F350, docs/re/animals.md)
@@ -542,12 +553,17 @@ struct Addresses {
     void* boss_area_start = nullptr;             // void (const GGUUID* area): starts a BT boss area, if none is on (0x18E1610)
     void* boss_area_ready = nullptr;             // bool (area*): the game's own "may start now" when BTs catch you (0x1A0C9F0)
     void* cp_force_alert = nullptr;              // NpcCP_SetForceAlertCP: void (const GGUUID* cp): the camp to Alert (0x1B9DB80)
+    void* bt_hit_prepare = nullptr;              // DSBTDamageComponent vfunc +0x258: void (comp*, DSDamageInfo*), once a hit (0x1A789D0)
     void* damage_queue_add = nullptr;            // appends a damage record to a component's hit queue (0x18B5C30)
     void* damage_info_init = nullptr;            // DSDamageInfo default constructor (0xBAC880)
     void* mule_suspend_vtable = nullptr;        // MsgDSAISuspend
     void* mule_active_vtable = nullptr;         // MsgDSAIActive
     void* gesture_start = nullptr;               // DSNpcGestureComponent: starts an NPC's move: void (comp*, set*, gesture*) (0x18940D0)
+    void* skill_teleport = nullptr;              // AISkillDSTeleport vfunc +0x78, each frame: void (skill*, ...); +0x38 -> +0x8 its entity, +0x48 double[3] where to (0x1C53360)
+    void* gesture_stop = nullptr;                // the same: stops the move it plays: void (comp*) (0x1895660)
     void* npc_defeat = nullptr;                  // DSNpcDamageComponent vfunc +0x308: void (comp*, DSDamageInfo*) (0x18A1640)
+    void* bandit_choke = nullptr;                // DSBanditDamageComponent vfunc +0x530: bool (comp*, bool side): the MULE is choked from now on (0x1A4A4E0)
+    void* bandit_let_go = nullptr;               // the same, +0x548: void (comp*): the choke is broken off (0x1A4B5F0)
     void* gazer_manager = nullptr;               // the global holding the pool of gazers (0x619CCE0): +0x20 count, +0x28 live records
     void* npc_receive_hit = nullptr;            // void(DSNpcDamageComponent*, DSDamageInfo*): 0x18B34D0 (docs/re/special-weapons.md)
     void* bola_launch = nullptr;                // void(DSBolaGunBehaviorComponent*, const WorldTransform*): 0x2007520 (the same note)
@@ -588,7 +604,7 @@ Build GameBuild();
 const char* GameVersion();  // "1.0.48", "1.10.89" or "unknown"
 
 // Scans the exe (the process's main module) and logs each entry. Returns how many were found.
-bool ResolveOne(const char* name);  // one address before the rest (the whole scan takes 18 s); Resolve then keeps it
+bool ResolveOne(const char* name);  // one address before the rest; Resolve then keeps it
 int Resolve();
 const Addresses& Get();
 

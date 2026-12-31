@@ -2,7 +2,7 @@
 // The F12 menu's Tests tab (the owner, 2026-12-14: "a tab for the tests list with auto check or manual check boxes").
 // The list is docs/re/log-coverage.md, compiled in (testlist.inc, made by tools/test_night.py --cpp). A test is
 // ticked by itself once every log line it waits for was written in this run ("seen in the log": the test ran, not
-// that it passed); each also has a box the player ticks and a comment, kept in ds2coop-tests.txt next to the game.
+// that it passed); each also has a box the player ticks and a comment, kept in ds2coop-tests.txt (files.hpp).
 #include <string>
 #include <vector>
 

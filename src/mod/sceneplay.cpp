@@ -17,6 +17,7 @@
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/sceneplay_rules.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
 
 namespace ds2coop::sceneplay {
@@ -28,6 +29,12 @@ std::mutex g_lock;  // everything the menu shares with the game thread
 std::vector<Scene> g_list;
 std::string g_status;
 Ask g_ask = Ask::none;
+// Game thread: a cutscene the game dropped, to be played again; and that the one joined now is such a one.
+Retry g_retry;
+Key g_lost_key{};
+int g_lost_node = -1;
+net::SceneSteps g_lost_steps;
+bool g_retried = false;
 Key g_ask_key{};
 int g_ask_node = 0;
 net::SceneSteps g_ask_steps;
@@ -49,6 +56,9 @@ bool g_area = false;  // joining: the other player's hand-in connected an area
 std::atomic<bool> g_level_up{false};  // from the start of such scenes to their end
 Watched<Key> g_watched;  // g_lock
 bool g_broken = false;  // a start or stop faulted: no more this run
+std::vector<std::pair<Scene, Rerun>> g_rerun;  // ran before the join: the scene's network and those that wait for it
+Scene g_rerun_check;  // started again: looked at a second later
+unsigned long long g_rerun_check_ms = 0;
 
 // "Did this terminal connect an area?": the terminal's scenes ask it and go on to the connection scenes (docs/re/area-sync.md).
 // The answer is a flag of the open terminal, set by the hand-in's script: a player who joins has neither.
@@ -300,6 +310,10 @@ void Join(const Key& key, int node, const net::SceneSteps& steps, const std::vec
     FindCallers(steps, all);
     if (!g_callers.empty()) g_facts = steps.facts;
     g_level_up = false, g_area = !steps.areas.empty();
+    g_rerun.clear(), g_rerun_check_ms = 0;
+    if (s->running) g_rerun.push_back({*s, {}});
+    for (const auto& c : g_callers)
+        if (c.first.running) g_rerun.push_back({c.first, {}});
     bool stopping = false;
     const auto stop = [&](const Scene& o) {
         if (!o.running) return true;
@@ -390,16 +404,18 @@ void FollowJoin(const std::vector<Scene>& all, unsigned long long now) {
         case JoinWatch::Event::none: return;
         case JoinWatch::Event::playing:
             what = "its cutscene plays";
+            if (g_retried) selfcheck::Auto("scene-retry", true, "the cutscene the game dropped plays now");
             LOG("[scene] %zu of %zu network(s) wait for its end", Callers(g_scene.instance).size(), g_callers.size());
             break;
         case JoinWatch::Event::late:
             what = "NO cutscene of it within 10 s";
+            if (g_retried) selfcheck::Auto("scene-retry", false, "the cutscene the game dropped did not play the second time either");
             feed::Post("The cutscene did not start in your game");
             break;
         case JoinWatch::Event::stuck: what = "STUCK: the game is in its cutscene state for 15 s with no cutscene playing"; break;
         case JoinWatch::Event::over:
             what = g_join.Played() ? "over" : "over, it never played";
-            if (g_join.Played()) {
+            if (g_join.Played() && !g_retried) {
                 std::lock_guard<std::mutex> l(g_lock);
                 g_watched.Over(g_scene.key, g_joined_node);
             }
@@ -407,6 +423,30 @@ void FollowJoin(const std::vector<Scene>& all, unsigned long long now) {
     }
     LOG("[scene] joined %s: %s, %.1f s after the start; its network %s, game state %016llX", Hex(g_scene.key).c_str(), what,
         g_join.Ms(now) / 1000.0, !here ? "is gone" : s->running ? "runs" : "does not run", static_cast<unsigned long long>(gs.lo));
+}
+
+// A joined scene's network may not run any more after its end (9E3E9375, Villa Libre, 2026-12-30 23:06:48). Nothing starts it but a load:
+// the next hand-in at that terminal waited for it for ever (23:07:18). So it is started from its beginning, as on a load.
+void RunAgain(const std::vector<Scene>& all, unsigned long long now) {
+    if (g_rerun_check_ms && now - g_rerun_check_ms >= 1000) {
+        const Scene* s = Find(all, g_rerun_check.key);
+        g_rerun_check_ms = 0;
+        if (s && s->instance == g_rerun_check.instance)
+            selfcheck::Auto("terminal-scene-back", s->running, "network %s did not run after the joined scene: started again, it %s", Hex(s->key).c_str(),
+                            s->running ? "runs" : "does NOT run");
+    }
+    if (g_join.Busy() || g_restart || g_broken) return;
+    const game::GameState gs = game::ReadGameState();
+    const bool free = gs.known && !gs.loading && !gs.cutscene && !game::PrivateRoom(gs);
+    std::erase_if(g_rerun, [&](auto& r) {
+        const Scene* s = Find(all, r.first.key);
+        if (!s || s->instance != r.first.instance) return true;  // a load: the game started its own
+        const Rerun::Next next = r.second.Step(now, s->running, free && !g_rerun_check_ms);
+        if (next != Rerun::Next::start) return next == Rerun::Next::done;
+        g_rerun_check = *s, g_rerun_check_ms = now;
+        if (!StartOne(*s, nullptr, now)) g_broken = true;
+        return true;
+    });
 }
 
 }  // namespace
@@ -432,6 +472,12 @@ std::vector<Scene> List() {
     g_wanted_ms = GetTickCount64();
     std::lock_guard<std::mutex> l(g_lock);
     return g_list;
+}
+
+void Lost(const Key& key, int node, std::vector<net::SceneCaller> callers) {
+    if (node < 0 || !g_retry.Lost(key == g_lost_key && node == g_lost_node, GetTickCount64())) return;
+    g_lost_key = key, g_lost_node = node, g_lost_steps = {}, g_lost_steps.callers = std::move(callers);
+    LOG("[scene] it is played again: network %s, node %d, %zu network(s) waited for it", Hex(key).c_str(), node, g_lost_steps.callers.size());
 }
 
 std::string Status() {
@@ -519,7 +565,7 @@ void Tick(void* entity, unsigned long long now) {
         ask = g_ask, key = g_ask_key, node = g_ask_node, steps = g_ask_steps;
     }
     const bool list = GetTickCount64() - g_wanted_ms < 500 && now - s_list_ms >= 1000;
-    if (ask == Ask::none && !list && !g_watch.Busy() && !g_restart && !g_join.Busy()) return;
+    if (ask == Ask::none && !list && !g_watch.Busy() && !g_restart && !g_join.Busy() && g_rerun.empty() && !g_rerun_check_ms && !g_retry.Waits()) return;
     game::WorldTransform me{};
     const bool have_me = entity && game::ReadMemory(static_cast<char*>(entity) + 0xE8, me.pos, sizeof(me.pos));
     std::vector<Scene> all;
@@ -535,7 +581,10 @@ void Tick(void* entity, unsigned long long now) {
         g_ask = Ask::none;
     }
     if (ask == Ask::play) Play(key, all, entity, now);
-    if (ask == Ask::join) Join(key, node, steps, all, now);
+    if (ask == Ask::join) g_retried = false, Join(key, node, steps, all, now);
+    const game::GameState gs = game::ReadGameState();
+    if (g_retry.Step(now, entity && gs.known && !gs.loading && !gs.cutscene && !game::PrivateRoom(gs) && !g_join.Busy() && !g_restart) == Retry::Next::play)
+        g_retried = true, Join(g_lost_key, g_lost_node, g_lost_steps, all, now);
     if (ask == Ask::skip) Skip();
     if (ask == Ask::stop) Stop(key, all);
     if (g_restart) Restart(all, now);
@@ -544,6 +593,7 @@ void Tick(void* entity, unsigned long long now) {
         FollowJoin(all, now);
         if (!g_join.Busy()) g_level_up = false;
     }
+    RunAgain(all, now);
     g_playing = g_watch.Running();
     if (!list) return;
     s_list_ms = now;

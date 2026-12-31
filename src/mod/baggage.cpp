@@ -15,6 +15,7 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/trace.hpp"
 
 namespace ds2coop::game {
@@ -170,7 +171,7 @@ void FixLabelRecord(void* b) {
 }
 
 SRWLOCK g_unlabelled_lock = SRWLOCK_INIT;
-std::vector<const void*> g_unlabelled;  // under g_unlabelled_lock
+std::vector<const void*> g_unlabelled, g_unlabelled_shared;  // under g_unlabelled_lock
 std::atomic<int> g_unlabelled_logs{0};
 
 // The pass only reads list 1 (+0x70 count, +0x78 array; it writes no list: docs/re/cargo-labels.md): the records in
@@ -180,6 +181,7 @@ void __fastcall LabelPassWithout(void* mgr, float dt) {
     std::vector<const void*> skip;
     AcquireSRWLockShared(&g_unlabelled_lock);
     skip = g_unlabelled;
+    skip.insert(skip.end(), g_unlabelled_shared.begin(), g_unlabelled_shared.end());
     ReleaseSRWLockShared(&g_unlabelled_lock);
     auto* count = reinterpret_cast<std::int32_t*>(static_cast<char*>(mgr) + kLabelLists[0][0]);
     void** list = Field<void**>(mgr, kLabelLists[0][1]);
@@ -436,6 +438,35 @@ void LogWheelPages(const char* event) {
         Field<unsigned char>(data, 0x19543));
 }
 
+namespace {
+// The world lifecycle dispatcher (?, int event 0..8). At event 5, the change to another map, it lets go of the entity of every record in the
+// manager's list (count +0x60, records +0x68) and reads each one unchecked (0x1EC7085). A piece on a guest's body has none once that body
+// went: crash DS2.exe+0x134D66 at the plate gate, 2026-12-31 01:13:23. Such a one is out of the list for that call: nothing is to be done for it.
+using LifecycleFn = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+LifecycleFn g_lifecycle = nullptr;
+std::uint64_t __fastcall LifecycleDetour(std::uint64_t a, std::uint64_t event, std::uint64_t c, std::uint64_t d, std::uint64_t e, std::uint64_t f) {
+    LOG("[world] lifecycle event %d", static_cast<int>(event));
+    void* mgr = nullptr;
+    if (static_cast<int>(event) != 5 || !ReadMemory(Get().baggage_manager, &mgr, 8) || !mgr) return g_lifecycle(a, event, c, d, e, f);
+    auto* const count = reinterpret_cast<std::int32_t*>(static_cast<char*>(mgr) + 0x60);
+    const std::int32_t all = *count;
+    std::vector<void*> without;
+    if (void** list = Field<void**>(mgr, 0x68); list && all > 0 && all < 0x10000) {
+        void** const end = std::stable_partition(list, list + all, [](void* b) { return b && Field<void*>(b, 0xF8); });
+        without.assign(end, list + all);
+        *count = static_cast<std::int32_t>(end - list);
+    }
+    const std::uint64_t r = g_lifecycle(a, event, c, d, e, f);
+    if (without.empty()) return r;
+    void** const list = Field<void**>(mgr, 0x68);
+    std::size_t back = 0;
+    for (void* b : without)
+        if (list && *count < all) list[(*count)++] = b, ++back;
+    selfcheck::Auto("map-change-cargo", back == without.size(), "the map changed with %zu cargo piece(s) without a model: kept from the game's clean-up, %zu back in its list", without.size(), back);
+    return r;
+}
+}  // namespace
+
 bool InstallBaggageGuard() {
     // All needed: without the drop record and the delete, a removed body leaves its boots in the world with no entity.
     const bool ok = Get().baggage_register && Get().baggage_release && Get().baggage_delete && Get().baggage_manager &&
@@ -469,6 +500,8 @@ bool InstallBaggageGuard() {
     if (!(Get().carrier_records_flagged && hooks::Create("carrier_records_flagged", Get().carrier_records_flagged,
                                                          &CarrierRecordsFlaggedDetour, &g_carrier_records_flagged)))
         LOG("[baggage] the flagged carrier record lists could not be guarded");
+    if (!(Get().lifecycle_event && hooks::Create("lifecycle_event", Get().lifecycle_event, &LifecycleDetour, &g_lifecycle)))
+        LOG("[baggage] the change of maps could not be guarded: a piece on another player's body can crash it");
     if (!(Get().slot_sync && hooks::Create("slot_sync", Get().slot_sync, &SlotSyncDetour, &g_slot_sync)))
         LOG("[baggage] the cargo menu's commit could not be guarded: a copy without its block can crash it");
     return ok;
@@ -589,9 +622,9 @@ void WatchDeletedDrops() {
     }
 }
 
-void SetUnlabelled(std::vector<const void*> records) {
+void SetUnlabelled(std::vector<const void*> records, bool shared) {
     AcquireSRWLockExclusive(&g_unlabelled_lock);
-    g_unlabelled.swap(records);
+    (shared ? g_unlabelled_shared : g_unlabelled).swap(records);
     ReleaseSRWLockExclusive(&g_unlabelled_lock);
 }
 

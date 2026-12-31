@@ -564,17 +564,6 @@ std::uint64_t __fastcall ShelfDeliverDetour(std::uint64_t a, std::uint64_t b, st
     return g_shelf_deliver(a, b, c, d, e, f);
 }
 
-// The world lifecycle dispatcher (?, int event 0..8): 4 the world unloads, 8 from the pause menu.
-Pass6 g_lifecycle = nullptr;
-Counter c_lifecycle;
-std::uint64_t __fastcall LifecycleDetour(std::uint64_t a, std::uint64_t ev, std::uint64_t c, std::uint64_t d,
-                                         std::uint64_t e, std::uint64_t f) {
-    int i = 0;
-    if (c_lifecycle.Take(&i))
-        TLOG("[trace] world lifecycle event #%d: %d, from %llX", i, static_cast<int>(ev), Caller(_ReturnAddress()));
-    return g_lifecycle(a, ev, c, d, e, f);
-}
-
 // The player's cargo into the backup slot and back.
 Pass6 g_backup = nullptr, g_restore = nullptr;
 Counter c_backup;
@@ -1047,7 +1036,6 @@ void Install(bool diagnostics) {
         {"trace baggage_set_transform", a.baggage_set_transform, reinterpret_cast<void*>(&SetTransformDetour),
          &g_set_transform},
         {"trace shelf_deliver", a.shelf_deliver, reinterpret_cast<void*>(&ShelfDeliverDetour), &g_shelf_deliver},
-        {"trace lifecycle_event", a.lifecycle_event, reinterpret_cast<void*>(&LifecycleDetour), &g_lifecycle},
         {"trace backup_player", a.backup_player, reinterpret_cast<void*>(&BackupDetour), &g_backup},
         {"trace restore_backup", a.restore_backup, reinterpret_cast<void*>(&RestoreDetour), &g_restore},
         // v3: the tutorial logger

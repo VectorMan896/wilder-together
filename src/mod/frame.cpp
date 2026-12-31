@@ -60,6 +60,7 @@
 #include "mod/partnerhits.hpp"
 #include "mod/decoys.hpp"
 #include "mod/watchers.hpp"
+#include "mod/grabhunters.hpp"
 #include "mod/edition.hpp"
 #include "mod/specials.hpp"
 #include "mod/throws.hpp"
@@ -561,6 +562,7 @@ void SyncPlayers(ULONGLONG now) {
     if constexpr (kDevTools) Timed("footprints", [&] { footprints::Tick(entity, game::ReadGameState().loading, now); });
     if constexpr (kDevTools) Timed("petcat", [&] { petcat::Tick(entity, game::ReadGameState().loading, now); });
     Timed("watchers", [&] { watchers::Tick(entity, now); });
+    if constexpr (kDevTools) Timed("grabhunters", [&] { grabhunters::Tick(entity, game::ReadGameState().loading, now); });
     Timed("gunbox", [&] { gunbox::Tick(now); });
     Timed("clock", [&] { clock::Tick(entity, now); });
     {  // other players' repair sprays on your cargo (issue #28)

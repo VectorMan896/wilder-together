@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "mod/edition.hpp"
 #include "mod/enemies.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
@@ -103,6 +104,34 @@ void ReadPool(const Pool& p, unsigned long long now, std::map<Id, Alive>* alive,
                 t.pos[1], t.pos[2], a.life, cid);
         alive->insert_or_assign(a.here.id, a);
     }
+}
+
+// The hunters that come out of the tar to grab you are in your game only: the others see you caught, no tar, no hunters (the owner,
+// 2026-12-30). What there is to share: each one's coming and going, with its model and place.
+void LogHunters(const double* me) {
+    static std::map<std::uint64_t, std::string> s_here;
+    const void* mgr = Rd<const void*>(game::Get().hunter_manager, 0);
+    const int n = mgr ? std::clamp(Rd<int>(mgr, 0x18), 0, 512) : 0;
+    const char* records = Rd<const char*>(mgr, 0x20);
+    std::map<std::uint64_t, std::string> here;
+    for (int i = 0; records && i < n; ++i) {
+        const auto cid = Rd<std::uint64_t>(Rd<const void*>(records, std::size_t(i) * 8), 8);
+        void* e = cid && cid != ~0ull ? game::EntityFromId(cid) : nullptr;
+        game::WorldTransform t{};
+        if (!e || !game::GetWorldTransform(e, &t)) continue;
+        std::string& text = here[cid];
+        text = Hex(Rd<Id>(Rd<void*>(Rd<void*>(e, 0x68), 0), 0x10));  // its resource
+        if (s_here.contains(cid)) continue;
+        std::string parts;
+        const auto count = Rd<std::uint32_t>(e, 0xA0);
+        for (std::uint32_t c = 0; c < count && c < 256; ++c)
+            if (const std::string name = game::ClassName(Rd<void*>(Rd<const char*>(e, 0xA8), std::size_t(c) * 8)); name.find("DSHunter") != std::string::npos) parts += " " + name;
+        LOG("[hunter] %016llX %s came, %.1f m from you at %.1f %.1f %.1f, facing %.2f %.2f, %d in this world, parts%s", cid, text.c_str(),
+            std::hypot(t.pos[0] - me[0], t.pos[1] - me[1], t.pos[2] - me[2]), t.pos[0], t.pos[1], t.pos[2], t.rot[1], t.rot[4], n, parts.c_str());
+    }
+    for (const auto& [cid, text] : s_here)
+        if (!here.contains(cid)) LOG("[hunter] %016llX %s is gone, %zu left", cid, text.c_str(), here.size());
+    s_here = std::move(here);
 }
 
 bool ToldDead(const Id& id) {
@@ -225,6 +254,7 @@ void Tick(void* local_entity, unsigned long long now) {
     }
     if (!s_settled) s_settled = now;
     ReadWorld(now);
+    if constexpr (kDevTools) LogHunters(me.pos);
     const bool on = session::Active() && session::PartnerConnected();
     if (!on) {
         g_kills.clear(), g_deaths.clear(), g_players = {};

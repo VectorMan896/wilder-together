@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "imgui.h"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/probe.hpp"
@@ -67,11 +68,7 @@ std::string Unkeyed(const std::string& label) {
     return bar == std::string::npos || label.size() - bar != 11 ? label : label.substr(0, bar);
 }
 
-std::wstring NamesFile() {
-    wchar_t exe[MAX_PATH] = {};
-    const std::wstring path(exe, GetModuleFileNameW(nullptr, exe, MAX_PATH));
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-parts-names.txt";
-}
+std::wstring NamesFile() { return files::Path(L"ds2coop-parts-names.txt"); }
 
 void ReadNames() {  // g_lock held
     g_names_read = true;

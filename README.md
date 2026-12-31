@@ -26,7 +26,7 @@ Play over Steam, your home network, a VPN such as Tailscale, or direct IP. (`ds2
 > **Your save can be damaged.** Many features are new and were tested by a few people only, mostly with two games on one PC; some not at all. Cargo may vanish or double, a mission may fail
 > or get stuck, scenes may not play for everyone, and the game may crash. Story co-op is tested up to the fourth order only. Keep a copy of your save.
 
-Newest published build: `c29a3f5`, a test build (in the launcher: Settings, Test builds).
+Newest published build: `0c35490`, a test build (in the launcher: Settings, Test builds).
 
 This is a fan project. It is not made, approved or supported by Kojima Productions, Sony or any other owner of the game. You need your own copy of the game,
 and nothing of the game's files is in here.
@@ -73,32 +73,33 @@ the ground: what keeps her on her feet there. Its powers for Sam himself are wor
 - **Who can join:** host only for people you trust. Without a `join_code`, anyone who can reach the host's port can join. Over the internet, Steam or a VPN such as
   Tailscale is safer than an open port. Never post your Steam code: it lets in anyone who has it.
 - **What it does to your PC:** it is one file, `version.dll`, that the game loads from its own folder. Virus scanners can dislike that. The source of every published build is here to read and build yourself.
-- **Logs:** each run writes one into `ds2coop-logs` next to `DS2.exe` (the last 20 are kept), and a dump if the game crashes. They hold player names, the addresses players
+- **Logs:** each run writes one into `ds2coop\ds2coop-logs` next to `DS2.exe` (the last 20 are kept), and a dump if the game crashes. They hold player names, the addresses players
   connect from and what happened in the game. The mod sends them nowhere: they reach the developers only when you press **Send logs** in the launcher. Do not post them in public.
 
 ## Install
 
-**With the launcher:** get it on our [Discord](https://discord.gg/NteAbva3kr). It finds the game, installs the newest release and keeps it up to date.
+**With the launcher:** download it [here](https://github.com/VectorMan896/wilder-together/releases/tag/launcher) (`.exe` for Windows, `.AppImage` for Linux). It finds the game, installs the newest release and keeps it and itself up to date.
 The published builds are test builds for now, so switch on **Settings, Test builds**.
 
-**By hand:** unpack the zip of the newest [release](https://github.com/VectorMan896/wilder-together/releases) and copy `version.dll` next to `DS2.exe`. The first start makes `ds2coop.ini` there.
+**By hand:** unpack the zip of the newest [release](https://github.com/VectorMan896/wilder-together/releases) and copy `version.dll` next to `DS2.exe`. The first start makes the folder `ds2coop` there: settings, logs and
+everything else of the mod are in it.
 
-**To remove the mod,** delete `version.dll`, `ds2coop.ini` and the `ds2coop-logs` folder.
+**To remove the mod,** delete `version.dll` and the `ds2coop` folder. The folder also holds what other players built in your world.
 
 **Linux and Steam Deck (Proton; one player has joined a session this way):**
-1. Install by hand as above, or with the Linux launcher from our Discord. The Windows launcher needs Microsoft WebView2, which does not run well under Wine.
+1. Install by hand as above, or with the Linux launcher (`.AppImage`, same link). The Windows launcher needs Microsoft WebView2, which does not run well under Wine.
 2. In Steam, open the game's **Properties** and put this in **Launch options**:
    ```
    WINEDLLOVERRIDES="version=n,b" %command%
    ```
    Without it, Proton loads its own `version.dll` and the mod never starts.
-3. Start the game. The co-op menu can open as a plain window there instead of inside the game; a fix is on its way. If the mod does not load, look for a `ds2coop-logs` folder
+3. Start the game. The co-op menu can open as a plain window there instead of inside the game; a fix is on its way. If the mod does not load, look for a `ds2coop` folder
    next to `DS2.exe`. If there is none, the DLL was not loaded: check the launch option.
 
 ## Play
 
 1. Everybody loads into the world. Press **Delete** in the game for the co-op menu.
-2. The host picks Host and presses Connect. If Windows Firewall asks, allow it. For four players set `max_players=4` in the host's `ds2coop.ini` (default 3).
+2. The host picks Host and presses Connect. If Windows Firewall asks, allow it. For four players set `max_players=4` in the host's `ds2coop\ds2coop.ini` (default 3).
 3. A guest picks Join and presses Connect. On the same network the host is found by itself; over the internet type the host's address first (its Tailscale address, or
    its public IP with UDP port 47823 forwarded).
 

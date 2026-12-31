@@ -4066,6 +4066,35 @@ void Reset() {
     g_stash_cached = false, g_stash_logged = false;
 }
 
+// The game's list of what glows in a delivery area (manager +0xE0 / +0xE8, docs/re/delivery-glow.md) is made when you enter one, and each
+// piece on it is lit every frame: one put out of sight since glowed on the ground with nothing in it (the owner, 2026-12-30).
+void HiddenDoNotGlow(void* mgr, unsigned long long now) {
+    constexpr std::size_t kGlowing = 0xE0;
+    static unsigned long long s_ask = 0;
+    if (s_ask && now >= s_ask) {
+        s_ask = 0;
+        selfcheck::Ask("hidden-glow", "Cargo was put out of sight here. Is the ground free of its glow?");
+    }
+    const auto n = Rd<std::int32_t>(mgr, kGlowing);
+    void** list = Rd<void**>(mgr, kGlowing + 8);
+    const auto out = [](void* b) { return b && !Rd<void*>(b, kSlot) && RecordHidden(b); };
+    if (!list || n <= 0 || n > 256) return;
+    bool any = false;
+    for (std::int32_t i = 0; i < n && !any; ++i) any = out(Rd<void*>(list, std::size_t(i) * 8));
+    if (!any) return;
+    auto* lock = reinterpret_cast<PSRWLOCK>(static_cast<char*>(mgr) + kLock);
+    if (!TryAcquireSRWLockExclusive(lock)) return;  // next frame
+    std::int32_t kept = 0;
+    if (Rd<std::int32_t>(mgr, kGlowing) == n && Rd<void**>(mgr, kGlowing + 8) == list) {
+        for (std::int32_t i = 0; i < n; ++i)
+            if (void* b = list[i]; !out(b)) list[kept++] = b;
+        game::WriteMemory(static_cast<char*>(mgr) + kGlowing, &kept, sizeof(kept));
+        LOG("[floor] %d hidden piece(s) of %d no longer glow in the delivery area", n - kept, n);
+        s_ask = now + 5000;
+    }
+    ReleaseSRWLockExclusive(lock);
+}
+
 void Tick(void* local_entity, unsigned long long now) {
     if (g_retry_receipts && now >= g_retry_receipts) { g_retry_receipts = 0; FlushReceipts(now); }
     if (g_off) {
@@ -4111,6 +4140,7 @@ void Tick(void* local_entity, unsigned long long now) {
         return;
     }
     const bool loading = !local_entity || !mgr || state.loading || !Rd<void*>(mgr, kMgrReady);
+    if (!loading) HiddenDoNotGlow(mgr, now);
     // Another save at the host: nothing is reserved in it, and the guests load it too. Not after a death (the same world).
     if ((g_active || !g_left.empty() || !g_used_up.empty()) && g_role == Role::host && session::MyPlayer() == 0 && session::World() != g_world) {
         LOG("[floor] another world: %zu held piece(s) of the last one forgotten", g_held.size());

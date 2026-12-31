@@ -8,7 +8,7 @@
 
 namespace ds2coop::notice {
 
-// Start-up thread, after hooks::Init and before game::Resolve: the game's first sign-in fails during the 18 s address
+// Start-up thread, after hooks::Init and before game::Resolve: the game's first sign-in fails during the address
 // scan, and the message was up before the other hooks (2026-12-19 22:09). hide_errors: the game's texts are dropped.
 // welcome: news.hpp shows once per text.
 void Install(bool hide_errors, bool welcome);

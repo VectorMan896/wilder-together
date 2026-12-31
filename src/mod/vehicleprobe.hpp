@@ -62,6 +62,8 @@ float CabinUp(const void* vehicle);
 void RequestRideAgain();
 
 // Game thread, each frame (the player entity, or null).
+// Host: this guest gets the world anew. What it made in the one it leaves stays in yours, as yours. True: there was something.
+bool GuestLoadsWorld(int player);
 void Tick(void* local_entity, unsigned long long now_ms);
 
 }  // namespace ds2coop::vehicleprobe

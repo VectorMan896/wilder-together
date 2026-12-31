@@ -3,8 +3,10 @@
 #include "net/truckguns.hpp"
 #include "net/hookline.hpp"
 #include "net/hits.hpp"
+#include "net/voicelines.hpp"
 #include "net/decoys.hpp"
 #include "net/watchers.hpp"
+#include "net/grabs.hpp"
 #include "net/specials.hpp"
 #include "net/mules.hpp"
 #include "net/party.hpp"
@@ -91,6 +93,7 @@ bool Relayed(std::uint8_t type) {
         case kMsgPulses:
         case kMsgShots:
         case kMsgHit:
+        case kMsgLine:
         case kMsgThrow:
         case kMsgEvents:
         case kMsgParty:
@@ -101,6 +104,7 @@ bool Relayed(std::uint8_t type) {
         case kMsgTruckGuns:
         case kMsgHooks:
         case kMsgWatchers:
+        case kMsgGrabs:
         case kMsgSpecial:
         case kMsgMarkers:
         case kMsgOrderCargo:

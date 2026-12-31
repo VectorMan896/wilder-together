@@ -1,4 +1,5 @@
 #include "mod/posts.hpp"
+#include "mod/selfcheck.hpp"
 #include "mod/post_claims.hpp"
 #include <mutex>
 #include "mod/post_guard.hpp"
@@ -279,6 +280,7 @@ std::map<std::uint64_t, net::PostKey> g_originals;
 // Guest: pieces in boxes that are the host's, or on their way to it: not free to take until they mirror a piece of the host's.
 std::unordered_set<std::uint64_t> g_waiting;
 std::map<std::uint64_t, Request> g_requests;
+std::set<std::uint64_t> g_binned;  // under g_guard
 std::uint32_t g_ticket = 0, g_epoch[4]{};
 bool g_hook = false;
 bool g_active = false;
@@ -1160,6 +1162,11 @@ bool PendingPlacement(std::uint64_t id) {
            std::any_of(g_host_makes.begin(), g_host_makes.end(), [id](const HostMake& x) { return x.id == id; });
 }
 
+void NoteBinned(std::uint64_t local) {
+    std::lock_guard lock(g_guard);
+    g_binned.insert(local);
+}
+
 bool CheckMove(int player, const net::PostKey& localPost, std::uint64_t local, bool own, bool to_player) {
     std::lock_guard lock(g_guard);
     if (!local || local == ~0ull) return false;
@@ -1210,7 +1217,11 @@ void GuestReservations(void* mgr, bool menu, ULONGLONG now) {
             for (auto i = g_requests.begin(); i != g_requests.end(); ++i) {
                 if (!i->second.Matches(reply)) continue;
                 const bool allowed = i->second.Allowed();
-                if (i->second.Accept(reply)) g_requests.erase(i);
+                if (i->second.Accept(reply)) {
+                    if (g_binned.erase(i->first) && i->second.op.kind == net::PostOpKind::take)
+                        selfcheck::Auto("recycle-locker", true, "you recycled %llX from a shared locker, and it is gone from the host's too", static_cast<unsigned long long>(reply.host_id));
+                    g_requests.erase(i);
+                }
                 else if (!allowed && i->second.Allowed())
                     LOG("[posts] granted %llX ticket %u", static_cast<unsigned long long>(reply.host_id), reply.ticket);
                 break;
@@ -1225,7 +1236,7 @@ void GuestReservations(void* mgr, bool menu, ULONGLONG now) {
                 const bool body = node && (Rd<std::uint32_t>(node, kNodeId) & bodies::kBodyIdBit) &&
                                   node != Rd<void*>(mgr, 0x24288) && node != Rd<void*>(mgr, 0x24290);
                 const bool post = SharedSlot(Rd<void*>(record, kSlot));
-                r.Observe(post && WireKey(SlotKey(Rd<void*>(record, kSlot))) == r.op.key, TakenToCarrier(node, post, body));
+                r.Observe(post && WireKey(SlotKey(Rd<void*>(record, kSlot))) == r.op.key, TakenToCarrier(node, post, body) || (!post && g_binned.contains(id)));
                 if (r.op.kind == net::PostOpKind::take) g_bindings.erase(id);
             }
             if (r.Allowed() || (r.sent && now - r.sent < 750)) continue;
@@ -1306,7 +1317,7 @@ void Tick(void* local_entity, unsigned long long now) {
             LOG("[posts] off (not connected)");
             Reset();
             std::lock_guard lock(g_guard);
-            g_requests.clear();
+            g_requests.clear(), g_binned.clear();
             g_claims = {};
         }
         g_active = false;
@@ -1328,7 +1339,7 @@ void Tick(void* local_entity, unsigned long long now) {
             }
         } else if (const auto epoch = session::FloorConnection(); epoch != g_epoch[0]) {
             g_epoch[0] = epoch;
-            g_requests.clear();
+            g_requests.clear(), g_binned.clear();
             g_bindings.clear();
             g_originals.clear();
             g_shared_posts.clear();

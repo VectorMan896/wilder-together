@@ -29,6 +29,10 @@ Version 54 (2026-12-25): a sign's likes, kind 5 events with the sign's own type,
 host's total, second in the sign's list entry when it has any. Flag 3, guest -> host: what its game just added. docs/re/likes.md, "A sign's likes".
 Also: a floor claim's host id, 0 until now for a new drop, is that piece's order link there. A host that has that piece itself refuses the drop.
 
+Version 65 (2026-12-27, docs/re/boss-sync.md section 9): type 34 (the host's boss) is 100 bytes, ten times a second: also the move it does (u32 name hash, u32 count, u32 ms
+since it began) and its rotation (f32[9]). The guests' boss does the same. Since 2026-12-29 a dev-edition guest sends the host its own
+boss the same way, for the host's retry (section 10); a host of an older build ignores it.
+
 Version 63 (2026-12-27, docs/re/throws.md): a player's grenades and rockets, **type 41**, relayed by the host, each
 message sent 3 times and handled once per (player, id). u8 41, u8 what (1 launch, 2 end), u16 id (the sender's message counter), u16 seq
 (the throw's number, a launch and its end share it), u16 0. A launch, 112 bytes: u16 weapon, u16 ammo, u16 projectile, u8 level, u8 0,
@@ -74,6 +78,8 @@ Since 2026-12-25 (version 51 unchanged, `src/net/truck.hpp`) byte 17 with its to
 height (127 = 0, 127 steps per metre), 22 the steering (127 = 0), 23 the wheels' mean speed (127 = 0, rad/s).
 Since version 72 (2026-12-28) byte 12 of a full truck also has its arms' stance (bits 1..2) and how far the cabin is raised (bits 3..7, cm), and the
 player who got out of it tells it again (flag 0) when its place or these bytes changed, at most once a second, until somebody drives it.
+Since version 98 (2026-12-31) a full truck's steer is an i16 at 8..9 (20000 per radian), 10 is how far the game lifts the truck out of the ground (200 per metre, at most 200),
+11 is 0, and 18..21 are the wheels' heights as drawn.
 Since version 74 (2026-12-28) byte 22 is the boost (bit 128) and the steering in 7 bits (63 = 0, 63 steps).
 While bytes 12 and 17 are 0 (a bike, or a truck whose wheels are not known yet), byte 13 is the kind of vehicle: 1 a truck, 2 a bike (2026-12-29; older builds ignore it).
 

@@ -21,6 +21,7 @@
 #include "mod/puppet.hpp"
 #include "mod/selfcheck.hpp"
 #include "mod/session.hpp"
+#include "mod/swarmtargets.hpp"
 #include "net/creatures.hpp"
 
 namespace ds2coop::creatures {
@@ -379,6 +380,7 @@ void NoteEntity(void* entity) {
 
 void Apply(int player, const net::WorldEvent& e) {
     if constexpr (kDevTools) {
+        if (e.flag == kChasing) return swarmtargets::Chasing(player, e);
         Swarm theirs, best;
         game::WorldTransform me{};
         // Farther away it need not be loaded here: that says nothing.

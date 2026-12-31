@@ -9,6 +9,7 @@
 #include <string>
 
 #include "mod/game.hpp"
+#include "mod/pad_rules.hpp"
 #include "mod/perks.hpp"
 #include "net/events.hpp"
 
@@ -19,6 +20,9 @@ void Install(const std::string& key);
 void SetKey(int vk);  // the menu picked another key
 int Key();            // 0: off
 void OnKey(int vk);  // window thread
+void OnPad(pad::Act act);  // the thread that reads the controller
+// Whose power a controller can use now, none if no power can be used; `under`: she is under the ground.
+perks::Character PadPower(std::uint64_t now, bool* under);
 // Game thread, each frame. `ready`: on foot in the open world, no menu or scene; else `t` and `who` are not valid.
 void Tick(void* entity, bool ready, const game::WorldTransform& t, perks::Character who, std::uint64_t now);
 void Apply(int player, const net::WorldEvent& e, std::uint64_t now);

@@ -18,6 +18,7 @@
 #include "mod/motion.hpp"
 #include "mod/mute.hpp"
 #include "mod/nametag.hpp"
+#include "mod/pad.hpp"
 #include "mod/powerfx.hpp"
 #include "mod/session.hpp"
 #include "mod/underground.hpp"
@@ -30,7 +31,10 @@ using perks::Character;
 constexpr Time kJumpDelayMs = 250;
 
 std::atomic<int> g_key{0};  // the menu changes it while the other threads read it
-std::atomic<bool> g_pressed{false};
+std::atomic<pad::Act> g_pressed{pad::Act::none};
+std::atomic<Character> g_ready_who{Character::none};  // for the controller's thread
+std::atomic<Time> g_ready_at{0};
+std::atomic<bool> g_under{false};
 std::array<std::atomic<Time>, net::kMaxPlayers> g_rain_until{};  // the others' Rainys
 std::atomic<Time> g_my_rain{0};
 
@@ -109,6 +113,8 @@ struct Mine {
     Point last{};
     std::string note;
     Time note_until = 0;
+    Character hinted = Character::none;  // whose first use was pointed out last
+    Time hint_until = 0;
 };
 Mine g;
 
@@ -119,10 +125,14 @@ void PlaceAt(void* entity, game::WorldTransform t, Point p) {
     game::PlaceEntity(entity, t);
 }
 
-void PressFragile(void* entity, const game::WorldTransform& t, Time now) {
+void PressFragile(void* entity, const game::WorldTransform& t, Time now, pad::Act act) {
     const Point me = At(t);
     double z = 0;
-    switch (g.jumps.Ask(now)) {
+    // One key does both, a controller has a button for each.
+    Jumps::Press press = g.jumps.Ask(now);
+    if (act == pad::Act::back && press != Jumps::Press::back) return Note(now, "No jump to take back");
+    if (act == pad::Act::jump) press = now < g.jumps.ready ? Jumps::Press::rest : Jumps::Press::jump;
+    switch (press) {
     case Jumps::Press::rest: return Note(now, "She has to rest first");
     case Jumps::Press::back:
         g.target = g.jumps.Home(), g.back = true;
@@ -245,12 +255,13 @@ void SetText(Character who, bool ready, Time now) {
     std::string s;
     const auto secs = [&](Time until) { return std::to_string((until - now + 999) / 1000) + " s"; };
     if (ready && now < g.note_until) s = g.note;
-    else if (ready && who == Character::fragile && g.jumps.back_until > now) s = KeyName(g_key) + ": jump back   " + secs(g.jumps.back_until);
+    else if (ready && who == Character::fragile && g.jumps.back_until > now) s = (pad::Used() ? "R1/RB twice" : KeyName(g_key)) + ": jump back   " + secs(g.jumps.back_until);
     else if (ready && who == Character::fragile && now < g.jumps.ready) s = "Jump ready in " + secs(g.jumps.ready);
-    else if (ready && g.phase == Mine::Phase::walk) s = KeyName(g_key) + ": come up   " + secs(g.dive.until);
+    else if (ready && g.phase == Mine::Phase::walk) s = (pad::Used() ? "L3 + R3" : KeyName(g_key)) + ": come up   " + secs(g.dive.until);
     else if (ready && who == Character::tomorrow && g.phase == Mine::Phase::none && now < g.dive.ready) s = "Dive ready in " + secs(g.dive.ready);
     else if (ready && who == Character::rainy && g.rain.On(now)) s = "Mending your cargo   " + secs(g.rain.until);
     else if (ready && who == Character::rainy && now < g.rain.ready) s = "Rain ready in " + secs(g.rain.ready);
+    else if (ready && now < g.hint_until) s = "F1 shows how to use her power";
     std::lock_guard<std::mutex> l(g_text_lock);
     g_visible = !s.empty();
     g_text = std::move(s);
@@ -298,11 +309,22 @@ void SetKey(int vk) { g_key = vk; }
 int Key() { return g_key; }
 
 void OnKey(int vk) {
-    if (g_key && vk == g_key) g_pressed = true;
+    pad::KeyPressed();
+    if (g_key && vk == g_key) g_pressed = pad::Act::power;
+}
+
+void OnPad(pad::Act act) {
+    LOG("[pad] %s", act == pad::Act::jump ? "jump" : act == pad::Act::back ? "jump back" : "power");
+    g_pressed = act;
+}
+
+Character PadPower(Time now, bool* under) {
+    *under = g_under;
+    return now < g_ready_at + 500 ? g_ready_who.load() : Character::none;
 }
 
 void Tick(void* entity, bool ready, const game::WorldTransform& t, Character who, std::uint64_t now) {
-    const bool pressed = g_pressed.exchange(false);
+    const pad::Act pressed = g_pressed.exchange(pad::Act::none);
     fx::Tick(now);
     TickCopies(now);
     fx::TickVisuals(entity, now, who == Character::fragile);
@@ -312,13 +334,17 @@ void Tick(void* entity, bool ready, const game::WorldTransform& t, Character who
     }
     if (!ready || who != Character::fragile) g.jump_at = g.check_at = 0;
     if (ready) g.jumps.Look(now, At(t));
-    if (ready && pressed && !g.jump_at) {
-        if (who == Character::fragile) PressFragile(entity, t, now);
+    if (ready && pressed != pad::Act::none && !g.jump_at) {
+        if (who == Character::fragile) PressFragile(entity, t, now, pressed);
         else if (who == Character::tomorrow) PressTomorrow(entity, t, now);
         else if (who == Character::rainy) PressRainy(entity, t, now);
     }
     if (ready && who == Character::fragile) TickFragile(entity, t, now);
     if (ready) TickTomorrow(t, now);
+    g_under = g.phase == Mine::Phase::walk;
+    g_ready_who = ready ? who : Character::none, g_ready_at = now;
+    if (ready && who != g.hinted && (who == Character::fragile || who == Character::tomorrow || who == Character::rainy))
+        g.hinted = who, g.hint_until = now + 8000;
     void* const below = g.phase == Mine::Phase::walk ? g.entity : nullptr;
     game::SilenceSounds(0, below);
     game::Underground(below);

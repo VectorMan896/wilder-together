@@ -6,9 +6,9 @@
 #include <span>
 #include <vector>
 
-// The effect a hit drew on a player: blood, sparks, dust, with its sound (type 54, relayed; docs/re/partner-hits.md). Sent by who was hit, for
-// show only. The game picks the effect by two materials: what hit and what was hit. Little endian: u8 type, u8 flags (the game's own seven,
-// bit 7 zero), u16 id (the sender's counter), the two materials' GUIDs (16 each), u32 context (a third key of the pick), and its place in the
+// The effect a hit drew on a player, or a player's own blow on what it struck: blood, sparks, dust, with its sound (type 54, relayed;
+// docs/re/partner-hits.md). Sent by who was hit, or who struck, for show only. The game picks the effect by two materials: what hit and what was hit. Little endian: u8 type, u8 flags (the game's own seven,
+// bit 7: a blow of the sender's), u16 id (the sender's counter), the two materials' GUIDs (16 each), u32 context (a third key of the pick), and its place in the
 // world: f32 at[3] from the player's place, f32 rot[9] (rows), f32 way[3] (what hit came along it, metres a second), f32 strength.
 // Each goes out kHitSends times; the receiver shows an id once.
 namespace ds2coop::net {
@@ -16,6 +16,7 @@ inline constexpr std::uint8_t kMsgHit = 54;
 inline constexpr std::size_t kHitSize = 104;
 inline constexpr unsigned kHitSends = 3;
 struct Hit {
+    static constexpr std::uint8_t kBlow = 0x80;
     std::uint16_t id = 0;
     std::uint8_t flags = 0;
     std::array<std::uint8_t, 16> by{}, on{};
@@ -27,7 +28,7 @@ struct Hit {
 };
 // On or beside a player, not torn. NaN fails each of these.
 inline bool Sound(const Hit& h) {
-    if (h.flags & 0x80 || h.by == std::array<std::uint8_t, 16>{} || h.on == std::array<std::uint8_t, 16>{}) return false;
+    if (h.by == std::array<std::uint8_t, 16>{} || h.on == std::array<std::uint8_t, 16>{}) return false;
     if (!(h.strength >= 0 && h.strength <= 10)) return false;
     for (int i = 0; i < 3; ++i)
         if (!(std::fabs(h.at[i]) <= 4.f && std::fabs(h.way[i]) <= 5000.f)) return false;

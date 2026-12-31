@@ -16,8 +16,11 @@
 #include "mod/truckgun_rules.hpp"
 #include "mod/truckowner.hpp"
 #include "net/hits.hpp"
+#include "net/voicelines.hpp"
 #include "net/decoys.hpp"
 #include "net/watchers.hpp"
+#include "net/grabs.hpp"
+#include "mod/grabhunter_rules.hpp"
 #include "net/specials.hpp"
 #include "net/mules.hpp"
 #include "mod/rescue-window.hpp"
@@ -49,6 +52,7 @@
 #include "mod/worldshare_logic.hpp"
 #include "mod/visit_rules.hpp"
 #include "mod/ability_rules.hpp"
+#include "mod/pad_rules.hpp"
 #include "mod/perks.hpp"
 #include "mod/vehicle-liveries.hpp"
 #include "mod/dirt.hpp"
@@ -56,6 +60,7 @@
 #include "mod/mule_hit.hpp"
 #include "mod/hand_windows.hpp"
 #include "mod/ladder_preview.hpp"
+#include "mod/boss_rules.hpp"
 #include "mod/enemy_rules.hpp"
 #include "mod/mech_rules.hpp"
 #include "mod/creature_rules.hpp"
@@ -133,6 +138,7 @@
 #include "mod/nativecast.hpp"
 #include "mod/follower_step.hpp"
 #include "mod/inspector_logic.hpp"
+#include "mod/files.hpp"
 #include "mod/menucheck.hpp"
 #include "mod/orderlog.hpp"
 #include "mod/orders.hpp"
@@ -1120,8 +1126,18 @@ void TestOrders() {
     CHECK(net::DecodeOrder(bad, &back) && back.what == net::kOrderGo);
     bad[1] = net::kOrderScene;
     CHECK(net::DecodeOrder(bad, &back) && back.what == net::kOrderScene && back.state == 0x28 && back.uuid[15] == 105);
-    bad[1] = 7;  // what
+    bad[1] = net::kOrderStep;
+    CHECK(net::DecodeOrder(bad, &back) && back.what == net::kOrderStep);
+    bad[1] = 8;  // what
     CHECK(!net::DecodeOrder(bad, &back));
+    using ds2coop::orderlog::EndsBefore, ds2coop::orderlog::IsPast, ds2coop::orderlog::StepOfOrder;
+    using ds2coop::orderlog::StartsSoon;
+    CHECK(StartsSoon(0x1010000001Eull) && StartsSoon(0x10100000028ull) && StartsSoon(0x10100000032ull) && !StartsSoon(0x10100000014ull) && !StartsSoon(0x900000032ull));
+    CHECK(StepOfOrder(10040, 0x10100000028ull) && StepOfOrder(10050, 0x10100000032ull));
+    CHECK(!StepOfOrder(10030, 0x1010000001Eull) && !StepOfOrder(10050, 0x10100000028ull) && !StepOfOrder(10040010, 0x10100000028ull));
+    CHECK(!StepOfOrder(10040, 0x90000000028ull));  // not a story order
+    CHECK(EndsBefore(10030, 10040) && EndsBefore(10030010, 10040) && !EndsBefore(10040010, 10040) && !EndsBefore(20600, 10040) && !EndsBefore(50010, 10040));
+    CHECK(IsPast(10050, 10040) && IsPast(10050010, 10040) && !IsPast(10040020, 10040) && !IsPast(50010, 10040));
     bad = buf, bad.pop_back();
     CHECK(!net::DecodeOrder(bad, &back));
     CHECK(net::Relayed(net::kMsgOrders));
@@ -1617,6 +1633,50 @@ void TestPerks() {
     CHECK(s.forward == 0 && s.right == 0 && s.height == 3);
 }
 
+void TestPad() {
+    using namespace ds2coop::pad;
+    std::uint8_t v[kButtons];
+    Presses p;
+    const auto feed = [&](Time now, Character who, std::initializer_list<int> down, bool under = false) {
+        std::fill(std::begin(v), std::end(v), std::uint8_t{0});
+        for (int b : down) v[b] = 255;
+        return p.Feed(v, now, who, under);
+    };
+    // Fragile: square twice jumps, and the game sees the first press only, until it is let go.
+    const auto fragile = Character::fragile, tomorrow = Character::tomorrow;
+    CHECK(feed(1000, fragile, {square}) == Act::none && v[square] == 255);
+    CHECK(feed(1050, fragile, {square}) == Act::none);  // held, or the game's other caller
+    CHECK(feed(1100, fragile, {}) == Act::none && feed(1200, fragile, {square}) == Act::jump && v[square] == 0);
+    CHECK(feed(1250, fragile, {square}) == Act::none && v[square] == 0);
+    CHECK(feed(1300, fragile, {}) == Act::none && feed(1350, fragile, {square}) == Act::none && v[square] == 255);  // a third is a new first
+    feed(2000, fragile, {}), feed(2100, fragile, {square}), feed(2200, fragile, {});
+    CHECK(feed(2100 + Presses::kTwiceMs + 1, fragile, {square}) == Act::none);  // too slow
+    // Cross only with L1 held for both; R1 twice goes back.
+    feed(5000, fragile, {}), feed(5050, fragile, {cross}), feed(5100, fragile, {});
+    CHECK(feed(5150, fragile, {l1, cross}) == Act::none && v[cross] == 255);
+    feed(5200, fragile, {l1});
+    CHECK(feed(5250, fragile, {l1, cross}) == Act::jump && v[cross] == 0 && v[l1] == 255);
+    feed(6000, fragile, {}), feed(6050, fragile, {r1}), feed(6100, fragile, {});
+    CHECK(feed(6150, fragile, {r1}) == Act::back);
+    CHECK(feed(7000, fragile, {l3, r3}) == Act::none && v[r3] == 255);
+    // Tomorrow: both sticks, in either order, once until pressed anew.
+    feed(8000, tomorrow, {}), feed(8050, tomorrow, {l3});
+    CHECK(feed(8100, tomorrow, {l3, r3}) == Act::power && v[l3] == 0 && v[r3] == 0);
+    CHECK(feed(8150, tomorrow, {l3, r3}, true) == Act::none && v[r3] == 0);
+    CHECK(feed(8200, tomorrow, {r3}, true) == Act::none && v[r3] == 0);
+    feed(8250, tomorrow, {}, true);
+    CHECK(feed(8300, tomorrow, {square}, true) == Act::power && v[square] == 0);
+    feed(8350, tomorrow, {});
+    CHECK(feed(8400, tomorrow, {square}) == Act::none && v[square] == 255);
+    feed(8450, Character::rainy, {r3});
+    CHECK(feed(8500, Character::rainy, {l3, r3}) == Act::power);
+    // Nobody with a power, or none can be used: everything goes to the game. A press begun then does not count later.
+    feed(9000, Character::none, {}), feed(9050, Character::none, {square}), feed(9100, Character::none, {});
+    CHECK(feed(9150, fragile, {square}) == Act::none && v[square] == 255);
+    feed(9200, Character::none, {l3, r3});
+    CHECK(v[l3] == 255 && v[r3] == 255 && feed(9250, tomorrow, {l3, r3}) == Act::none);
+}
+
 void TestAbilities() {
     using namespace ds2coop::abilities;
     // Fragile: ahead, back, rest.
@@ -1804,6 +1864,19 @@ void TestDirt() {
     }
 }
 
+void TestVoiceLines() {
+    net::Line l, q;
+    l.id = 0xBEEF, l.sentence[0] = 7, l.sentence[15] = 9;
+    auto b = net::EncodeLine(l);
+    CHECK(net::kMsgLine == 58 && b.size() == net::kLineSize && net::Relayed(net::kMsgLine));
+    CHECK(net::DecodeLine(b, &q) && q.id == l.id && q.sentence == l.sentence);
+    for (std::size_t n = 0; n < b.size(); ++n) CHECK(!net::DecodeLine(std::span(b).first(n), &q));
+    b[1] = 1;
+    CHECK(!net::DecodeLine(b, &q));
+    l.sentence = {};
+    CHECK(!net::DecodeLine(net::EncodeLine(l), &q));
+}
+
 void TestHits() {
     net::Hit h, q;
     h.id = 0xBEEF, h.flags = 0x22, h.by[3] = 7, h.on[15] = 9, h.context = 0x12345678;
@@ -1818,7 +1891,8 @@ void TestHits() {
         change(x);
         return !net::DecodeHit(net::EncodeHit(x), &q);
     };
-    CHECK(bad([](auto& x) { x.flags = 0x80; }));
+    h.flags = 0x22 | net::Hit::kBlow;
+    CHECK(net::DecodeHit(net::EncodeHit(h), &q) && q.flags == h.flags);
     CHECK(bad([](auto& x) { x.by = {}; }) && bad([](auto& x) { x.on = {}; }));
     CHECK(bad([](auto& x) { x.at[1] = 5; }) && bad([](auto& x) { x.at[1] = std::nanf(""); }));
     CHECK(bad([](auto& x) { x.rot[0] = 2; }) && bad([](auto& x) { x.rot[8] = std::nanf(""); }));
@@ -2799,23 +2873,93 @@ void TestBoss() {
     b.seq = 77, b.id = 0x0500000000000014ull, b.life = 12345.5f, b.max = 22000.f;
     b.key[0] = 0x00, b.key[1] = 0xC7, b.key[15] = 0x15;
     b.pos[0] = -1121.f, b.pos[1] = -1345.f, b.pos[2] = 357.f;
+    b.move = 0x633D6EBA, b.move_no = 5, b.move_ms = 1200, b.rot[1] = 0.5f;
     const auto m = net::EncodeBoss(b);
     CHECK(m.size() == net::kBossSize && m.size() <= net::kMaxPayload && m[0] == net::kMsgBoss && !net::Relayed(net::kMsgBoss));
     net::Boss back;
     CHECK(net::DecodeBoss(m, &back));
     CHECK(back.flags == b.flags && back.seq == 77 && back.id == b.id && back.life == b.life && back.max == b.max &&
           back.key == b.key && back.pos[0] == b.pos[0] && back.pos[2] == b.pos[2]);
+    CHECK(back.move == b.move && back.move_no == 5 && back.move_ms == 1200 && back.rot[1] == 0.5f && back.rot[8] == 1.f);
     auto bad = m;
     bad[1] = 0x80;  // an unknown flag
     CHECK(!net::DecodeBoss(bad, &back));
-    bad = m, bad[2] = 1;  // reserved
+    bad = m, bad[3] = 1;  // reserved
     CHECK(!net::DecodeBoss(bad, &back));
     net::Boss over = b;
     over.life = over.max + 1;  // more life than its max
     CHECK(!net::DecodeBoss(net::EncodeBoss(over), &back));
     over = b, over.pos[1] = std::nanf("");
     CHECK(!net::DecodeBoss(net::EncodeBoss(over), &back));
+    over = b, over.rot[3] = 2.f;  // no rotation
+    CHECK(!net::DecodeBoss(net::EncodeBoss(over), &back));
+    over = b, over.target = 2;  // whom it goes for
+    CHECK(net::DecodeBoss(net::EncodeBoss(over), &back) && back.target == 2);
+    over.target = 5;
+    CHECK(!net::DecodeBoss(net::EncodeBoss(over), &back));
     CHECK(!net::DecodeBoss(std::span<const std::uint8_t>(m.data(), m.size() - 1), &back));
+}
+
+void TestBossRules() {
+    using namespace enemies;
+    CHECK(std::fabs(kCoopDamage - 0.8f) < 1e-6f);
+    // One hit of 1000 at the host, wherever it came from: the guests set the share of life left, they do not take it off again.
+    float host = 10000, guest = 10000;
+    host -= 1000 * kCoopDamage, guest -= 1000 * kCoopDamage;  // the replayed shot hits in both worlds
+    guest = host / 10000 * 10000;
+    CHECK(std::fabs(host - 9200) < 0.1f && guest == host);
+
+    // One that follows the host's never dies of a hit: down to 1, and no further.
+    CHECK(HitTaken(1000, 5000, false) == 1000 * kCoopDamage && HitTaken(1000, 5000, true) == 1000 * kCoopDamage);
+    CHECK(HitTaken(1000, 300, false) == 1000 * kCoopDamage && HitTaken(1000, 300, true) == 299);
+    {
+        Attention a;
+        const auto s = [](int n) { return n * 1000ull; };
+        CHECK(a.Step(0b0011, 1, s(1)) == 0 && a.Step(0b0011, 2, s(10)) == 0);
+        CHECK(a.Step(0b0011, 2, s(20)) == 0 && a.Step(0b0011, 3, s(21)) == 1);  // as a move begins, not half-way
+        CHECK(a.Step(0b0011, 3, s(45)) == 1 && a.Step(0b0011, 3, s(47)) == 0);  // or when it has done nothing for long
+        CHECK(a.Step(0b1001, 4, s(63)) == 3 && a.Step(0b0001, 4, s(64)) == 0);  // over those who are out; and at once when one goes out
+        CHECK(a.Step(0b0001, 5, s(99)) == 0);
+        Facing f;
+        const double boss[3] = {}, them[3] = {0, 50, 0}, you[3] = {50, 0, 0}, near_them[3] = {10, 50, 0};
+        const float forward[3] = {0.1f, 1, 0};
+        f.Step(boss, forward, them, near_them, 9);  // both the same way: says nothing
+        CHECK(!f.Known());
+        f.Step(boss, forward, them, you, 6);
+        CHECK(f.Known() && f.target() == 6 && f.you() == 0);
+    }
+    CHECK(HitTaken(1000, 1, true) == 0 && HitTaken(1000, 0.5f, true) == 0);
+
+    const BossMemory::Key giant{1}, other{2};
+    const double at[3] = {-1121, -1345, 357}, near_by[3] = {-1060, -1345, 357}, far_off[3] = {-1121, -1000, 357};
+    BossMemory m;
+    CHECK(m.Begin(giant, at, 1000) < 0);  // the first fight begins full
+    m.Seen(giant, at, 0.6f, 100000);
+    BossMemory x = m;
+    CHECK(x.Begin(giant, at, 105000) < 0);  // nobody died: a new fight
+    m.Died(101000);
+    x = m;
+    CHECK(x.Begin(giant, near_by, 125000) == 0.6f && !x.ms && !x.died);  // the retry, once
+    CHECK(x.Begin(giant, near_by, 125000) < 0);
+    x = m;
+    CHECK(x.Begin(other, at, 125000) < 0);
+    x = m;
+    CHECK(x.Begin(giant, far_off, 125000) < 0);
+    x = m;
+    CHECK(x.Begin(giant, at, 100000 + kBossRetryMs) < 0);  // much later: another fight
+    // The others fight on meanwhile: the lowest counts, and a full boss after their own retry does not.
+    x = m;
+    x.Partner(giant, near_by, 0.45f, 110000), x.Partner(giant, near_by, 1.0f, 111000), x.Partner(other, at, 0.1f, 112000);
+    CHECK(x.Begin(giant, at, 125000) == 0.45f);
+    x = m;
+    x.Partner(giant, at, 0, 110000);  // they beat it: here it stays one that can be beaten
+    CHECK(x.Begin(giant, at, 125000) == kLeastAtRetry);
+    x = {};
+    x.Seen(giant, at, 0.6f, 100000);
+    x.Partner(giant, at, 0.3f, 100100);  // while this player is in the fight, its own boss is what counts
+    CHECK(x.share == 0.6f);
+    x.Died(120000);  // a death long after it
+    CHECK(!x.died);
 }
 
 void TestThrows() {
@@ -3110,8 +3254,9 @@ void TestTruckSeats() {
             FromTruck(truck, axes, s, p, r);
             for (int k = 0; k < 3; ++k) CHECK(std::fabs(p[k] - body[k]) < 1e-5);
             for (int k = 0; k < 9; ++k) CHECK(std::fabs(r[k] - rot[k]) < 1e-5f);
-            const float rest[3] = {0.40f, 1.69f, 2.36f}, left[3] = {0.17f, 1.74f, 2.34f}, low[3] = {0.43f, 1.60f, 1.70f};
+            const float rest[3] = {0.40f, 1.69f, 2.36f}, left[3] = {0.17f, 1.74f, 2.34f}, low[3] = {0.43f, 1.60f, 1.70f}, rough[3] = {0.40f, 1.53f, 2.82f};
             CHECK(Sway(rest)[0] == 0 && std::fabs(Sway(left)[0] + 0.23f) < 1e-5f && Sway(low)[2] == 0);
+            CHECK(std::fabs(Sway(rough)[2] - 0.46f) < 1e-5f && std::fabs(Sway(rough)[1] + 0.16f) < 1e-5f);  // all of it
         }
         CHECK(PassengerShift(-2.6f) == 0 && PassengerShift(-1.6f) == 0 && PassengerShift(0) == kBesideDriver && PassengerShift(0.1f) == kBesideDriver);
         for (float x = -2; x < 0.2f; x += 0.01f) CHECK(x + 0.01f + PassengerShift(x + 0.01f) > x + PassengerShift(x));
@@ -3169,7 +3314,7 @@ void BranchChecksvehiclevariants() {
 void TestTruck() {
     net::Truck t;
     t.steer = -0.4f, t.input = 0.66f, t.has_steer = t.has_input = t.detailed = t.lamps = t.headlights = true;
-    t.battery = 2, t.speed = 40, t.raise = 0.2f, t.stance = 2, t.boost = true;
+    t.battery = 2, t.speed = 40, t.raise = 0.2f, t.lift = 0.34f, t.stance = 2, t.boost = true;
     for (int k = 0; k < 4; ++k) t.angle[k] = -3.0f + 2 * k, t.travel[k] = 0.1f * k - 0.08f;
     net::VehicleBytes b{};
     const double ms = 1234.5;
@@ -3180,7 +3325,7 @@ void TestTruck() {
     CHECK(got_ms == ms);
     CHECK((b[12] & 1) && b[17] != 1);
     const net::Truck u = net::DecodeTruck(b);
-    CHECK(u.detailed && u.lamps && u.headlights && u.battery == 2 && u.speed == 40 && u.steer == t.steer);
+    CHECK(u.detailed && u.lamps && u.headlights && u.battery == 2 && u.speed == 40 && std::fabs(u.steer - t.steer) < 1e-4f && std::fabs(u.lift - 0.34f) < 0.003f);
     CHECK(u.boost && std::fabs(u.input - t.input) < 0.009f && std::fabs(u.raise - 0.2f) < 0.001f && u.stance == 2);
     for (int k = 0; k < 4; ++k)
         CHECK(std::fabs(std::remainder(u.angle[k] - t.angle[k], 6.2831853f)) < 0.03f && std::fabs(u.travel[k] - t.travel[k]) < 0.005f);
@@ -3192,7 +3337,18 @@ void TestTruck() {
             const net::Truck r = net::DecodeTruck(b);
             CHECK(r.detailed && r.input == turned && r.boost == boost);
         }
-    b[17] = 1;  // a build before: steer and input only
+    {
+        net::VehicleBytes bad = b;
+        bad[10] = 201;
+        CHECK(!net::DecodeTruck(bad).has_steer && !net::DecodeTruck(bad).detailed);
+        net::Truck low = t;
+        low.lift = -1, net::EncodeTruck(bad, low);
+        CHECK(net::DecodeTruck(bad).lift == 0);
+        low.lift = NAN, net::EncodeTruck(bad, low);
+        CHECK(net::DecodeTruck(bad).lift == 0);
+    }
+    b[17] = 1;  // its wheels are not known yet: steer and input only
+    std::memcpy(b.data() + 8, &t.steer, 4);
     const float input = 0.5f;
     std::memcpy(b.data() + 13, &input, 4);
     const net::Truck old = net::DecodeTruck(b);
@@ -3385,6 +3541,16 @@ void TestCreatures() {
 
     using namespace creatures;
     {
+        // Roused by another game's: told only by the game where it began, so that two never keep each other's awake.
+        Alarm ours, theirs_too;
+        CHECK(ours.Step(true, false) && !theirs_too.Step(false, true) && theirs_too.theirs());
+        CHECK(!theirs_too.Step(true, true) && !theirs_too.Step(true, false));      // it chases because it was told, also a moment longer
+        CHECK(!theirs_too.Step(false, false) && theirs_too.Step(true, false));     // the next one is its own
+        CHECK(ours.Step(true, true) && !ours.theirs());                  // both by themselves: both go on
+        net::WorldEvent chasing;
+        chasing.kind = net::EventKind::swarm, chasing.flag = kChasing, chasing.guid.fill(1);
+        Swarm none;
+        CHECK(!FromEvent(chasing, &none));
         // Whom a swarm goes for: the nearest, you when there is no one else or it is the same.
         const double swarm[3] = {0, 0, 0}, you[3] = {10, 0, 0};
         const Target others[] = {{1, {0, 9, 0}}, {3, {0, -8, 0}}}, far_one[] = {{2, {0, 10, 0}}};
@@ -3545,13 +3711,15 @@ void TestHazardSignals() {
 void TestEvents() {
     std::vector<net::WorldEvent> ev(2);
     ev[0].id = 7, ev[0].kind = net::EventKind::quake, ev[0].flag = 1, ev[0].guid[0] = 0xAB, ev[0].guid[15] = 0xCD;
-    ev[1].id = 8, ev[1].kind = net::EventKind::vehicle, ev[1].pos[0] = 171.25, ev[1].pos[2] = -3.5, ev[1].rot[8] = 1.f;
+    ev[1].id = 8, ev[1].kind = net::EventKind::vehicle, ev[1].pos[0] = 171.25, ev[1].pos[2] = -3.5;
+    ev[1].rot[0] = ev[1].rot[4] = .6f, ev[1].rot[1] = .8f, ev[1].rot[3] = -.8f, ev[1].rot[8] = 1.f, ev[1].vehicle = 0x0D0004000000000Cull;
     auto buf = net::EncodeEvents(ev);
     CHECK(buf.size() == 4 + 2 * net::kEventSize && buf[0] == net::kMsgEvents && net::Relayed(net::kMsgEvents));
     static_assert(4 + net::kEventsMax * net::kEventSize <= net::kMaxPayload);
     std::vector<net::WorldEvent> out;
     CHECK(net::DecodeEvents(buf, &out) && out.size() == 2 && out[0].id == 7 && out[0].flag == 1 && out[0].guid[15] == 0xCD);
-    CHECK(out[1].kind == net::EventKind::vehicle && out[1].pos[0] == 171.25 && out[1].rot[8] == 1.f);
+    CHECK(out[1].kind == net::EventKind::vehicle && out[1].pos[0] == 171.25 && out[1].rot[0] == .6f && std::abs(out[1].rot[8] - 1) < 1e-6 && !out[1].rot[6]);
+    CHECK(out[1].vehicle == 0x0D0004000000000Cull && !out[0].vehicle);
     auto bad = buf;
     bad[4 + 2] = 12;  // unknown kind
     CHECK(!net::DecodeEvents(bad, &out));
@@ -4443,6 +4611,23 @@ void TestTruckOwner() {
         n.Rolled({5, 0x1200, 5, 5});
         CHECK(n.Of(1, say(old, 0), 12002) != old && n.Of(1, say(0x0E000000000011FFull, 0), 12003) == 0x0E000000000011FFull);
         // A load of the host's: what guest 2 made is known on, what it drove of the host's is not.
+        {  // The two bikes of 2026-12-31: the host's 0B, the guest's 0C, made after the copy. One shown for another player is told by its name.
+            using N = truckowner::Names;
+            constexpr std::uint64_t k = 0x0D00000000000000ull;
+            const auto guests_own = N::MadeBy(1, k | 0x0C);
+            CHECK(guests_own == 0x0D0004000000000Cull && N::Another(k | 0x0C, guests_own) && !N::Another(guests_own, guests_own));
+            CHECK(N::Another(k | 0x0A, k | 0x09) && !N::Another(0, guests_own) && !N::Another(k | 0x0B, 0));
+            N m;
+            m.Copied(1, {0x0B, 5, 5, 5});
+            CHECK(m.Of(1, say(k | 0x0C, 0), 1) == guests_own && m.Of(0, say(guests_own, net::kWheelNamed), 1) == guests_own);
+            CHECK(m.Of(1, say(k | 0x0B, net::kWheelNamed), 2) == (k | 0x0B) && m.Of(0, say(k | 0x0B, 0), 2) == (k | 0x0B));
+            CHECK(m.New(1, guests_own) && m.New(1, k | 0x0B) && !m.New(1, k | 0x0A) && !m.New(2, k | 0x0B));
+            net::WheelSay named = say(guests_own, net::kWheelNamed), got;
+            named.world = 7;
+            CHECK(net::DecodeWheelSay(net::EncodeWheelSay(named), &got) && got.id == guests_own && got.of == net::kWheelNamed);
+            named.of = 0;
+            CHECK(!net::DecodeWheelSay(net::EncodeWheelSay(named), &got));
+        }
         const auto made = n.Of(2, say(b, 0), 20000);
         n.Loaded();
         CHECK(made != b && n.Of(0, say(0, 3), 21500) == made && n.Of(1, say(0, 3), 21500) == made);
@@ -4508,7 +4693,16 @@ void TestStock() {
         CHECK(!Settle(have.data(), undo, {0, 21}, {}, give) && (have == Amounts{100, 20}) && (copy == Amounts{105, 20}));
     }
     // The guest's own menu: 20 offered with room for 10; used 5 and gave 5 back; nothing went in.
-    CHECK((Gained({90}, {100}, {}, {20}) == Amounts{10}) && (Gained({90, 8}, {90, 8}, {5}, {5, 3}) == Amounts{5}) && (Gained({9}, {4}, {5}, {}) == Amounts{}));
+    {
+        const auto really = [](Amounts before, Amounts after, Amounts take, Amounts want_take, Amounts want_give) {
+            Amounts give{20, 3};
+            ds2coop::stock::Really(before, after, take, give);
+            return take == want_take && give == want_give;
+        };
+        CHECK(really({90}, {100}, {}, {}, {10}) && really({90, 8}, {90, 8}, {5}, {5}, {5}) && really({9}, {4}, {5}, {5}, {}) && really({9}, {4}, {}, {5}, {}));
+        // The guest's truck recycled and a tri-cruiser made, 2026-12-31 11:15:44.
+        CHECK(really({24, 223, 141, 86, 32, 135}, {24, 918, 941, 41, 92, 135}, {0, 0, 220, 160, 10}, {0, 0, 220, 160, 10}, {0, 695, 1020, 115, 70}));
+    }
     {  // the host loads their last save
         Ledger l;
         l.Note(1, {}, {50}), l.Saved(), l.Loaded();
@@ -6097,6 +6291,68 @@ void TestSpecials() {
     CHECK(CopysBola(141, ~0ull) && CopysBola(143, 0x0100000000000005ull) && !CopysBola(141, 0) && !CopysBola(49, ~0ull));
 }
 
+void TestGrabs() {
+    net::Grabs m;
+    m.area = 100, m.seq = 7;
+    for (int i = 0; i < 25; ++i) {
+        net::GrabThing g;
+        g.id = static_cast<std::uint16_t>(i + 1), g.puddle = i == 0, g.resource[3] = 9, g.pos[0] = -1046.5f + i, g.pos[2] = 358.7f, g.size = 0.5f;
+        const float c = std::cos(0.3f * i), s = std::sin(0.3f * i);
+        const float r[9] = {c, s, 0, -s, c, 0, 0, 0, 1};
+        std::copy_n(r, 9, g.rot);
+        m.list.push_back(g);
+    }
+    auto b = net::EncodeGrabs(m);
+    net::Grabs q;
+    CHECK(b.size() <= net::kMaxRelayed && net::Relayed(net::kMsgGrabs) && net::DecodeGrabs(b, &q));
+    CHECK(q.area == 100 && q.seq == 7 && q.list.size() == net::kGrabsMax && q.list[0].puddle && !q.list[1].puddle && q.list[1].resource[3] == 9);
+    CHECK(q.list[4].pos[0] == -1042.5f && q.list[4].size == 0.5f);
+    for (int k = 0; k < 9; ++k) CHECK(std::fabs(q.list[4].rot[k] - m.list[4].rot[k]) < 0.001f);
+    b.pop_back();
+    CHECK(!net::DecodeGrabs(b, &q));
+    CHECK(net::DecodeGrabs(net::EncodeGrabs({}), &q) && q.list.empty());
+    const auto refused = [&](auto change) {
+        net::Grabs x;
+        x.list = {m.list[0], m.list[1]};
+        change(x.list[1]);
+        return !net::DecodeGrabs(net::EncodeGrabs(x), &q);
+    };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!refused([](auto&) {}));
+    CHECK(refused([](auto& g) { g.id = 1; }) && refused([](auto& g) { g.id = 0; }) && refused([](auto& g) { g.resource = {}; }));
+    CHECK(refused([&](auto& g) { g.pos[1] = nan; }) && refused([&](auto& g) { g.size = nan; }) && refused([](auto& g) { g.size = 500; }));
+    CHECK(refused([](auto& g) { g.rot[0] = g.rot[1] = 0; }) && refused([](auto& g) { std::copy_n(g.rot, 3, g.rot + 3); }));
+
+    // Only looks are made: none of the parts the log saw on a hunter (guest, 2026-12-30 21:41:27), nor its group's.
+    using looksonly::IsLook;
+    for (const char* cls : {"DSLockOn", "DSHunterNormalMoverPlugin", "DSHunterCling", "DSHunter", "DSBTMembership", "DSNpcPush", "DSAnimationEventProcessor",
+                            "DSAdditionalWeight", "DSMeshAlpha", "DSSelectFacts", "DSGameStateTrigger", "DSBTDamage", "DSHunterMover", "DSHunterGroup", "DSHunterGroupTar",
+                            "DSTarArea", "AnimationEventProcessor", "ModelMover", "SkeletonPhysics", "SoundBank", "Destructibility",
+                            "AIAnimationTag", "AnimationAttackEvent", "DamageOnAnimation", "ForceAnimationStateOnSpawn", "PickUpAnimation",
+                            "PlayWarpedAnimation", "ScaleEntityFromAnimation", ""})
+        CHECK(!IsLook(cls) && !IsLook(std::string(".?AV") + cls + "ComponentResource@@"));
+    CHECK(IsLook(".?AVSkinnedModelResource@@") && IsLook("GraphAnimationManager") && IsLook("Model") && IsLook(".?AVModelResource@@"));
+    grabhunters::Named named;
+    for (int i = 0; i < 40; ++i) CHECK(named.Take({static_cast<std::uint8_t>(i + 1)}) == (i < 24));
+    CHECK(named.Take({1}));
+
+    // Shown every frame on its way to where it was told, its axes stay axes; far off or turned right round it is there at once.
+    double pos[3] = {0, 0, 0};
+    float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const float to[3] = {1, 0, 0}, turned[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1}, back[9] = {-1, 0, 0, 0, -1, 0, 0, 0, 1};
+    grabhunters::Follow(pos, rot, to, turned, 40);
+    CHECK(pos[0] > 0.3 && pos[0] < 0.5 && std::fabs(std::hypot(rot[0], rot[1], rot[2]) - 1) < 0.001f);
+    CHECK(std::fabs(rot[0] * rot[3] + rot[1] * rot[4] + rot[2] * rot[5]) < 0.001f && rot[8] > 0.999f);
+    for (int i = 0; i < 30; ++i) grabhunters::Follow(pos, rot, to, turned, 40);
+    CHECK(std::fabs(pos[0] - 1) < 0.001 && std::fabs(rot[1] - 1) < 0.001f);
+    const float far_off[3] = {50, 0, 0};
+    grabhunters::Follow(pos, rot, far_off, turned, 1);
+    CHECK(pos[0] == 50);
+    float half[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    grabhunters::Follow(pos, half, far_off, back, 80 * std::log(2.0));
+    CHECK(half[0] == -1 && half[4] == -1);
+}
+
 void TestWatchers() {
     using net::WatcherKind;
     net::Watchers m;
@@ -6483,6 +6739,25 @@ void TestScenePlay() {
     j.Asked(1000);  // nothing at all came of it
     CHECK(j.Step(11000, false, false, false) == J::late && j.Step(11001, false, false, false) == J::over);
 
+    {
+        using ds2coop::sceneplay::Retry;
+        Retry r;  // dropped at 1000, free from 1500 on
+        CHECK(r.Step(500, true) == Retry::Next::none && r.Lost(false, 1000) && r.Step(1500, true) == Retry::Next::wait);
+        CHECK(r.Step(2100, false) == Retry::Next::wait && r.Step(2200, true) == Retry::Next::play && r.Step(2300, true) == Retry::Next::none);
+        CHECK(!r.Lost(true, 3000) && !r.Waits());                            // dropped again: not a third time
+        CHECK(r.Lost(false, 4000) && r.Step(14001, true) == Retry::Next::none);  // never free: given up
+        CHECK(r.Lost(true, 70000));
+    }
+    using ds2coop::sceneplay::Rerun;
+    Rerun stopped;  // the joined scene ended at 1000 and left its network stopped
+    CHECK(stopped.Step(1000, false, false) == Rerun::Next::wait && stopped.Step(5000, false, true) == Rerun::Next::wait);
+    CHECK(stopped.Step(7999, false, true) == Rerun::Next::wait && stopped.Step(8000, false, true) == Rerun::Next::start);
+    Rerun busy;  // stopped for a moment only, then it runs on
+    CHECK(busy.Step(1000, false, true) == Rerun::Next::wait && busy.Step(3000, true, true) == Rerun::Next::wait);
+    CHECK(busy.Step(5000, false, true) == Rerun::Next::wait && busy.Step(60999, true, true) == Rerun::Next::wait);
+    CHECK(busy.Step(61000, true, true) == Rerun::Next::done);
+    Rerun never;
+    CHECK(never.Step(1, false, false) == Rerun::Next::wait && never.Step(300001, false, false) == Rerun::Next::done);
     Watched<int> seen;  // terminal 7's network, node 2: every story order handed in there may play it
     seen.Over(7, 2);
     CHECK(!seen.Take(8, 2, false) && !seen.Take(7, 1, false));
@@ -6560,6 +6835,64 @@ void TestRoster() {
     CHECK(SlotOfPlayer(5, 1) == 0 && SlotOfPlayer(0, 1) == 0);
     for (int me = 1; me <= 4; ++me)
         for (int slot = 1; slot <= kMaxBodies; ++slot) CHECK(SlotOfPlayer(PlayerOfSlot(slot, me), me) == slot);
+}
+
+// files::MoveIn: what older builds left beside the game goes into the ds2coop folder; nothing is replaced or lost.
+void TestMoveIn() {
+    namespace fs = std::filesystem;
+    const fs::path game = fs::temp_directory_path() / ("ds2coop-movetest-" + std::to_string(GetCurrentProcessId()));
+    const fs::path in = game / "ds2coop";
+    const auto put = [](const fs::path& p, const char* text) { std::ofstream(p, std::ios::binary) << text; };
+    const auto get = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), {});
+    };
+    std::vector<std::string> notes;
+    fs::remove_all(game);
+    fs::create_directories(game / "ds2coop-logs" / "partners");
+    const char* const ours[] = {"ds2coop.ini", "ds2coop.2.ini", "ds2coop.ini.host.cargo", "ds2coop.ini.presets", "ds2coop-structures.txt",
+                                "ds2coop-mule-hit.bin", "ds2coop-logs/ds2coop-run-2026-12-29-10-00-00.log", "ds2coop-logs/partners/a.log"};
+    const char* const others[] = {"DS2.exe", "version.dll", "version.dll.wt-backup", "ds2coop-linktest.exe",
+                                  "ds2coop-linktest.exe.wt-backup", "ds2coop_mine.txt", "steam_emu.ini"};
+    for (const char* n : ours) put(game / n, n);
+    for (const char* n : others) put(game / n, n);
+    CHECK(files::MoveIn(game, in, &notes));
+    for (const char* n : ours) CHECK(get(in / n) == n && !fs::exists(game / n));
+    for (const char* n : others) CHECK(get(game / n) == n && !fs::exists(in / n));
+    CHECK(!fs::exists(game / "ds2coop-logs") && notes.size() == 1);
+
+    // Every later start: nothing to do.
+    notes.clear();
+    CHECK(files::MoveIn(game, in, &notes) && notes.empty());
+
+    // An older build ran again in between: the folder's own settings stand, the old file stays; its new log comes along.
+    put(game / "ds2coop.ini", "newer");
+    fs::create_directories(game / "ds2coop-logs");
+    put(game / "ds2coop-logs" / "ds2coop-run-2026-12-30-10-00-00.log", "log");
+    CHECK(files::MoveIn(game, in, &notes) && notes.size() == 2);
+    CHECK(get(in / "ds2coop.ini") == "ds2coop.ini" && get(game / "ds2coop.ini") == "newer");
+    CHECK(get(in / "ds2coop-logs" / "ds2coop-run-2026-12-30-10-00-00.log") == "log");
+
+    // Open in another program that lets it be read: copied. One that lets nobody read it: the mod must not start.
+    fs::remove_all(in);
+    const auto hold = [&](DWORD share) {
+        return CreateFileW((game / "ds2coop.ini").c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    HANDLE h = hold(FILE_SHARE_READ);
+    CHECK(files::MoveIn(game, in, &notes) && get(in / "ds2coop.ini") == "newer" && fs::exists(game / "ds2coop.ini"));
+    CloseHandle(h);
+    fs::remove_all(in);
+    h = hold(0);
+    CHECK(!files::MoveIn(game, in, &notes) && !fs::exists(in / "ds2coop.ini"));
+    CloseHandle(h);
+    CHECK(files::MoveIn(game, in, &notes) && get(in / "ds2coop.ini") == "newer" && !fs::exists(game / "ds2coop.ini"));
+    fs::remove_all(game);
+
+    // A first install: only the folder.
+    fs::create_directories(game);
+    notes.clear();
+    CHECK(files::MoveIn(game, in, &notes) && notes.empty() && fs::is_directory(in));
+    fs::remove_all(game);
 }
 
 // log::Open: the run's log is made in the folder, named by its start; an older build's ds2coop.log moves in by its
@@ -6809,6 +7142,81 @@ void TestScan() {
 
     // this test exe's own code sections
     CHECK(!scan::CodeRanges(GetModuleHandleW(nullptr)).empty());
+}
+
+// All patterns in one pass give what one search for each gives.
+void TestScanAll() {
+    const auto same = [](const std::vector<scan::Range>& code, const std::vector<scan::Target>& targets) {
+        const auto all = scan::LocateAll(code, targets);
+        if (all.size() != targets.size()) return false;
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            const auto one = scan::Locate(code, targets[i]);
+            if (all[i].address != one.address || all[i].error != one.error) return false;
+        }
+        return true;
+    };
+    std::vector<std::uint8_t> a(0x100, 0xCC), b(0x40, 0x11);
+    const auto put = [](std::vector<std::uint8_t>& to, std::size_t at, std::initializer_list<int> bytes) {
+        for (const int v : bytes) to[at++] = static_cast<std::uint8_t>(v);
+    };
+    put(a, 0x00, {0x40, 0x53, 0x48});                          // at the very start
+    put(a, 0x20, {0x48, 0x8B, 0x05, 0x59, 0x00, 0x00, 0x00});  // 0x27 + 0x59 = 0x80
+    put(a, 0x30, {0x61, 0x62, 0x61, 0x62, 0x61});              // 61 62 61 twice, one over the other
+    put(a, 0x40, {0x71, 0x72, 0x73});                          // once in each range
+    put(b, 0x10, {0x71, 0x72, 0x73});
+    put(a, 0xFD, {0x81, 0x82, 0x83});  // up to the last byte
+    put(b, 0x3E, {0x91, 0x92});        // cut off by the end
+    const std::vector<scan::Range> code{{a.data(), a.size()}, {b.data(), b.size()}};
+    const std::vector<scan::Target> targets{
+        {"start", "40 53 48"},
+        {"load", "48 8B 05 ?? ?? ?? ??", 3, scan::Read::rel32},
+        {"load_after", "48 8B 05 ?? ?? ?? ??", 3, scan::Read::rel32, 1},
+        {"offset", "48 8B 05", 2},
+        {"overlap", "61 62 61"},
+        {"overlap_long", "61 62 61 62 61"},
+        {"two_ranges", "71 72 73"},
+        {"many", "CC CC"},
+        {"end", "81 82 83"},
+        {"end_wild", "81 ?? 83"},  // no pair of fixed bytes
+        {"past_end", "81 82 83 ??"},
+        {"cut_off", "91 92 93"},
+        {"cut_off_wild", "91 92 ??"},
+        {"one_byte", "05"},
+        {"wild_middle", "8B 05 ?? 00 00"},
+        {"none", "90 90 90"},
+        {"todo", ""},
+        {"null", nullptr},
+        {"bad", "48 GG"},
+        {"wild_first", "?? 48"},
+    };
+    CHECK(same(code, targets));
+    const auto l = scan::LocateAll(code, targets);
+    const auto base = reinterpret_cast<std::uintptr_t>(a.data());
+    CHECK(l[0].address == base && l[1].address == base + 0x80 && l[2].address == base + 0x81 && l[3].address == base + 0x22);
+    CHECK(l[4].error.find("more than once") != std::string::npos && l[5].address == base + 0x30);
+    CHECK(l[6].error.find("more than once") != std::string::npos && l[7].error.find("more than once") != std::string::npos);
+    CHECK(l[8].address == base + 0xFD && l[9].address == base + 0xFD);
+    for (const std::size_t i : {10, 11, 12, 15}) CHECK(l[i].error.find("not found") != std::string::npos);
+    CHECK(l[13].address == base + 0x22 && l[14].address == base + 0x21);
+    CHECK(l[16].error == "no pattern yet" && l[17].error == "no pattern yet" && l[18].error == "bad pattern" && l[19].error == "bad pattern");
+    CHECK(same({}, targets) && scan::LocateAll(code, {}).empty());
+
+    // Many short patterns over few byte values: none, one and several matches, all mixed
+    std::mt19937 rng(1);
+    for (int round = 0; round < 200; ++round) {
+        std::vector<std::uint8_t> r1(1 + rng() % 300), r2(rng() % 40);
+        for (auto* r : {&r1, &r2})
+            for (auto& v : *r) v = static_cast<std::uint8_t>(rng() % 5);
+        std::vector<std::string> texts;
+        for (int i = 0; i < 40; ++i) {
+            std::string text = "0" + std::to_string(rng() % 5);
+            for (unsigned n = rng() % 7; n; --n) text += rng() % 4 ? " 0" + std::to_string(rng() % 5) : " ??";
+            texts.push_back(text);
+        }
+        std::vector<scan::Target> many;
+        for (const auto& text : texts) many.push_back({"r", text.c_str()});
+        CHECK(same({{r1.data(), r1.size()}, {r2.data(), r2.size()}}, many));
+    }
 }
 // Read both files in a new process without any of the writer's state.
 int CheckColdOwnership(const std::filesystem::path& dir) {
@@ -7267,6 +7675,14 @@ void TestBodies() {
     // The owner's named cutscene characters load from their files.
     CHECK(castload::CastFiles("48A477531D314300A14DD6422D7B0916")[0] == "B66B8151D9A54A959018594B03607E9D");
     CHECK(castload::CastFiles("274AECAE4C6E487E96F3F1A4275DA35B")[0] == "0A7B523074D9451AB4CA85785823ABBE");
+    // The people of the stations load from theirs, and are not offered to the players before they are looked at.
+    int people = 0;
+    for (const castload::ScanBody& b : castload::kScanBodies)
+        if (castload::StationTest(b.key)) {
+            ++people;
+            CHECK(b.file1.size() == 32 && !castload::LookOf(b.key));
+        }
+    CHECK(people == 4 && !castload::StationTest("B732779298574D209AA7B76650A9D60C"));
     CHECK(PartnerAppearance(0xFFFFFFFFu, false) == 0xFFFFFFFFu);
     CHECK(PartnerAppearance(0xFFFFFFFFu, true) == 0xFFFFEFFFu);
     CHECK(PartnerAppearance(0u, true) == 0u);
@@ -7855,7 +8271,18 @@ void TestEnemies() {
     bad[net::kEnemiesHeader + 4] = 3;  // an unknown family
     CHECK(!net::DecodeEnemies(bad, &got));
     bad = buf;
-    bad[net::kEnemiesHeader + 5] = 5;  // a defeat type above 4
+    bad[net::kEnemiesHeader + 5] = net::kLetGo + 1;  // an unknown defeat type
+    CHECK(!net::DecodeEnemies(bad, &got));
+    bad = buf;
+    for (std::uint8_t type : {net::kChoke, net::kChokeOther, net::kLetGo}) {  // a takedown from behind: a MULE with its uuid only
+        bad[net::kEnemiesHeader + 5] = type;
+        CHECK(net::DecodeEnemies(bad, &got) && got.defeats[0].type == type);
+        bad[net::kEnemiesHeader + 4] = 2;  // a mech
+        CHECK(!net::DecodeEnemies(bad, &got));
+        bad[net::kEnemiesHeader + 4] = 1;
+    }
+    bad = buf;
+    bad[net::kEnemiesHeader + net::kEnemyDefeatSize + 4] = 1, bad[net::kEnemiesHeader + net::kEnemyDefeatSize + 5] = net::kChoke;  // no uuid
     CHECK(!net::DecodeEnemies(bad, &got));
     bad = buf;
     bad[net::kEnemiesHeader + 6] = 8;  // an unknown flag
@@ -7950,11 +8377,13 @@ int wmain(int argc, wchar_t** argv) {
     TestMelee();
     TestWindAndMask();
     TestPerks();
+    TestPad();
     TestAbilities();
     TestCastPowers();
     BranchChecksvehicleliveries();
     TestDirt();
     TestHits();
+    TestVoiceLines();
     TestMeshes();
     TestWorn();
     TestFloor();
@@ -7984,8 +8413,10 @@ int wmain(int argc, wchar_t** argv) {
     TestJoinCode();
     TestConfig();
     TestLogKeep();
+    TestMoveIn();
     TestCargoTable();
     TestScan();
+    TestScanAll();
     TestLink();
     TestLinkSearch();
     TestSteam();
@@ -7998,6 +8429,7 @@ int wmain(int argc, wchar_t** argv) {
     TestQpid();
     TestPicks();
     TestBoss();
+    TestBossRules();
     TestThrows();
     BranchChecksvehiclecombat();
     TestShots();
@@ -8009,6 +8441,7 @@ int wmain(int argc, wchar_t** argv) {
     TestMules();
     TestHolograms();
     TestWatchers();
+    TestGrabs();
     TestSpecials();
     TestPosts();
     TestHazardSignals();

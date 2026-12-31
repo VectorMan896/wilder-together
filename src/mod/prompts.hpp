@@ -1,5 +1,6 @@
 #pragma once
-// The game's own list of prompts beside the crosshair (docs/re/truck-passenger.md): "Ride along" on R beside a truck. While somebody
+// The game's own list of prompts beside the crosshair (docs/re/truck-passenger.md): "Ride along" beside a truck, on R or the
+// controller's button for "Repair Vehicle". While somebody
 // drives it, the line stands in place of "Use Vehicle" and that one's key does nothing. Dev edition for now.
 
 namespace ds2coop::prompts {

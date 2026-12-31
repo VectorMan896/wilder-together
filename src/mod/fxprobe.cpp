@@ -15,6 +15,8 @@
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
+#include "mod/looksonly.hpp"
+#include "mod/edition.hpp"
 
 namespace ds2coop::fxprobe {
 namespace {
@@ -174,6 +176,8 @@ void NoteSceneEffect(void* entity, void* resource, unsigned long long began) {
 using AddFn = void*(__fastcall*)(void* entity, void* resource, void* uuid);
 AddFn g_add = nullptr;
 void* __fastcall AddDetour(void* entity, void* resource, void* uuid) {
+    if constexpr (kDevTools)
+        if (looksonly::LeavesOut(resource)) return nullptr;
     if (const auto began = g_scene.load(std::memory_order_relaxed); began && entity && resource) NoteSceneEffect(entity, resource, began);
     return g_add(entity, resource, uuid);
 }
@@ -194,6 +198,8 @@ void Install() {
     LOG("[fx] cutscene effects: %s", f && hooks::Create("component_add", reinterpret_cast<AddFn>(f), &AddDetour, &g_add)
                                          ? "logged" : "not logged (address missing)");
 }
+
+bool AddHooked() { return g_add != nullptr; }
 
 void NoteEntity(void* entity) {
     if (IsBoard(entity) || IsBody(entity)) g_seen[entity] = {};

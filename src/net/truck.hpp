@@ -1,5 +1,5 @@
 #pragma once
-// Vehicle event 4. The timestamp and front steer stay readable by previous builds.
+// Vehicle event 4.
 // Playback uses the same two samples as the chassis, including during a turn.
 #include <algorithm>
 #include <array>
@@ -19,6 +19,7 @@ struct Truck {
     float angle[4]{}, travel[4]{};
     float speed{}; // mean rad/s, used only to disambiguate wrap between samples
     float raise{}; // metres the cabin stands above its rest on the suspension
+    float lift{};  // metres the game lifts the truck because its wheels would be in the ground
     std::uint8_t stance{}; // how the arms stand for the ground, 0..3
 };
 
@@ -49,6 +50,10 @@ inline void EncodeTruck(VehicleBytes& b, const Truck& t) {
         b[13+k] = static_cast<std::uint8_t>(128 + std::lround(t.angle[k] * (128 / kWheelPi)));
         b[18+k] = static_cast<std::uint8_t>(127 + std::lround(t.travel[k] * 127));
     }
+    const auto steer = static_cast<std::int16_t>(std::lround(t.steer * 20000));  // a full truck's: the two bytes after it are the lift and 0
+    std::memcpy(b.data() + 8, &steer, 2);
+    b[10] = static_cast<std::uint8_t>(std::lround((t.lift > 0 ? std::min(t.lift, 1.f) : 0.f) * 200));
+    b[11] = 0;
     b[12] = static_cast<std::uint8_t>(1 | (t.stance & 3) << 1 | std::lround(std::clamp(t.raise, 0.f, .31f) * 100) << 3);
     b[17] = static_cast<std::uint8_t>(0xA0 | (t.lamps ? 16 : 0) | (t.lamps && t.headlights ? 8 : 0) |
                                      (t.battery <= 5 ? t.battery : 7));
@@ -58,7 +63,14 @@ inline void EncodeTruck(VehicleBytes& b, const Truck& t) {
 
 inline Truck DecodeTruck(const VehicleBytes& b) {
     Truck t{};
-    if (b[12] & 1) {
+    const bool full = (b[17] & 0xE0) == 0xA0;
+    if ((b[12] & 1) && full) {
+        std::int16_t steer = 0;
+        std::memcpy(&steer, b.data() + 8, 2);
+        t.steer = steer / 20000.f;
+        t.has_steer = InRange(t.steer, 1.5f) && b[10] <= 200;
+        if (!t.has_steer) t.steer = 0;
+    } else if (b[12] & 1) {
         std::memcpy(&t.steer, b.data() + 8, 4);
         t.has_steer = InRange(t.steer, 1.5f);
         if (!t.has_steer) t.steer = 0;
@@ -68,11 +80,12 @@ inline Truck DecodeTruck(const VehicleBytes& b) {
         t.has_input = InRange(t.input, 1);
         if (!t.has_input) t.input = 0;
     }
-    if (!t.has_steer || (b[17] & 0xE0) != 0xA0 || (b[17] & 7) == 6 ||
+    if (!t.has_steer || !full || (b[17] & 7) == 6 ||
         (b[17] & 24) == 8 || std::find(b.begin()+18, b.end(), 255) != b.end()) return t;
     t.has_input = t.detailed = true;
     t.stance = b[12] >> 1 & 3;
     t.raise = (b[12] >> 3) / 100.f;
+    t.lift = b[10] / 200.f;
     t.lamps = (b[17] & 16) != 0;
     t.headlights = (b[17] & 8) != 0;
     t.battery = b[17] & 7;
@@ -114,6 +127,7 @@ inline Truck BlendTruck(const Truck& a, const Truck& b, float t, double gap_ms) 
     }
     out.speed += (b.speed - a.speed)*t;
     out.raise += (b.raise - a.raise)*t;
+    out.lift += (b.lift - a.lift)*t;
     return out;
 }
 

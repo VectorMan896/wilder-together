@@ -83,6 +83,20 @@ constexpr bool LeftToHandIn(bool terminal, bool has_copy, std::uint64_t since_go
 constexpr bool WaitsForLinked(bool can, std::uint64_t since_go_ms) { return since_go_ms < (can ? 10000u : 2500u); }
 inline constexpr std::uint32_t kByScript = 2;
 constexpr bool LeavesOpen(bool script, std::uint64_t ms) { return script && ms >= 20000; }
+// The story's own step that goes with an order: order 0028 (40) and step 10040, 0032 (50) and 10050 (every run of 2026-12-30). Only the game that
+// took the order at the terminal is put on it, and only a game on it gets the private room after the delivery. The first three orders' steps
+// begin in every game by themselves.
+constexpr bool StepOfOrder(std::int64_t step, std::uint64_t order) {
+    const auto n = static_cast<std::int64_t>(order & 0xFFFF);
+    return ((order >> 32) & 0x3F) == 1 && n >= 40 && n < 1000 && step >= 10000 && step <= 65535 && step % 1000 == n;
+}
+// What ends when step `to` begins: the ones before it in the same chapter (10030 for 10040), and their parts (10030010).
+constexpr std::int64_t MainStep(std::int64_t step) { return step >= 10000000 ? step / 1000 : step; }
+constexpr bool EndsBefore(std::int64_t step, std::int64_t to) { return MainStep(step) / 10000 == to / 10000 && MainStep(step) < to; }
+constexpr bool IsPast(std::int64_t step, std::int64_t to) { return MainStep(step) / 10000 == to / 10000 && MainStep(step) > to; }
+// Whether another player's start at a terminal is followed soon after a scene (MayStartNext): from the third order on. The first two are
+// started by the first delivery's scenes.
+constexpr bool StartsSoon(std::uint64_t handle) { return ((handle >> 32) & 0x3F) == 1 && (handle & 0xFFFF) > 0x14; }
 // The second order. A script starts it at the end of the first one's scenes and opens the route tutorial.
 inline constexpr std::uint64_t kSecondOrder = 0x0000010100000014;
 // "Return Home", the first order: a script finishes it as a player walks in, and the finish starts the story's long scene. Held until

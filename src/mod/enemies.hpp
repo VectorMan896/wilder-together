@@ -14,6 +14,9 @@ namespace ds2coop { namespace perks { struct Sense; } namespace game { struct Wo
 namespace ds2coop::enemies {
 
 // Game thread only. `ids`: the entity ids of the BTs in `out`.
+// Any thread. The boss of this world, when this is the host and another player is connected: its life is the one that counts, so what
+// a partner's grenade does to it has to be done here. With no entity: whether there is one.
+bool SharedBoss(const void* entity = nullptr);
 void SenseBTs(const game::WorldTransform& me, perks::Sense& out, std::vector<std::uint64_t>& ids);
 
 // Game thread: a BT's life, 0..1 of its whole life; -1 not known. And a deadly hit from nobody, as a mech gets one: the game kills it itself,
@@ -28,7 +31,7 @@ bool GiveBtDeadlyHit(void* entity);
 bool Install(bool on, bool outcomes);
 // Debug button, consumed by the game thread. Solo only.
 void RequestProbe(bool cancel);
-// Any thread, for a test alone (dev edition): the boss you fight starts no attack for 10 s, then repeats one for 15 s.
+// Any thread, for a test alone (dev edition): the boss you fight does the last minute of the fight again, as a host would send it.
 void RequestBossProbe();
 // Game thread, every frame.
 void Tick(void* local_entity, unsigned long long now_ms);

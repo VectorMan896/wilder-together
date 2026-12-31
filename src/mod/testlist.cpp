@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 
+#include "mod/files.hpp"
 #include "mod/log.hpp"
 
 namespace ds2coop::testlist {
@@ -31,12 +32,7 @@ std::mutex g_mutex;          // the ticks
 std::set<std::string> g_ticked;
 std::map<std::string, std::string> g_notes;  // title -> comment
 
-std::wstring TicksPath() {
-    wchar_t exe[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring path(exe, n);
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-tests.txt";
-}
+std::wstring TicksPath() { return files::Path(L"ds2coop-tests.txt"); }
 
 void SaveTicks() {  // g_mutex held
     FILE* f = nullptr;

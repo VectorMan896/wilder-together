@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/orderlog.hpp"
@@ -40,12 +41,7 @@ bool CallMagellanInside() {
     }
 }
 
-std::wstring SpotsPath() {
-    wchar_t exe[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring path(exe, n);
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-spots.txt";
-}
+std::wstring SpotsPath() { return files::Path(L"ds2coop-spots.txt"); }
 
 std::string g_save_name;  // under g_lock: the name given with "Save this spot"
 

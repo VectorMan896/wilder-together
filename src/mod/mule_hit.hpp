@@ -1,7 +1,7 @@
 #pragma once
 // The MULE hit template on disk (enemies.cpp): a partner's knock-out is replayed here as a copy of a real damage
 // record of this game, and a game had none until it knocked out a MULE itself (test 2026-12-13 20:51: "no damage
-// record kept"). The first one is kept beside the game for every later run and for a second copy on this PC. Heap
+// record kept"). The first one is kept in the ds2coop folder for every later run and for a second copy on this PC. Heap
 // addresses are cleared before it is written; the game build's timestamp is in the header, so a game update starts
 // over.
 #include <cstdint>

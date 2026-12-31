@@ -24,6 +24,7 @@
 
 #include "mod/featureprobe.hpp"
 #include "mod/places.hpp"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/nametag.hpp"
 #include "mod/nativecast.hpp"
@@ -161,15 +162,7 @@ bool FromHex(const std::string& s, std::uint8_t (&k)[16]) {
     return true;
 }
 
-std::string FilePath() {
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring w(exe);
-    w = w.substr(0, w.find_last_of(L"\\/") + 1) + L"ds2coop-cast.txt";
-    char out[MAX_PATH * 3] = {};
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out, sizeof(out), nullptr, nullptr);
-    return out;
-}
+std::wstring FilePath() { return files::Path(L"ds2coop-cast.txt"); }
 
 // Caller holds g_lock.
 void LoadFile() {
@@ -207,7 +200,8 @@ void LoadFile() {
     auto scan_label = [&](const ScanBody& b) { return std::string(b.name) + std::string(kScanned) + ", 80-joint skeleton [not seen yet]"; };
     std::erase_if(g_items, [&](const Item& o) { return o.label.find(kScanned) != std::string::npos && !scanned(o.key); });
     for (Item& o : g_items)
-        if (const ScanBody* b = scanned(o.key); b && (o.label.find(kScanned) != std::string::npos || o.label.starts_with("Cutscene model")))
+        if (const ScanBody* b = scanned(o.key); b && (o.label.find(kScanned) != std::string::npos || o.label.starts_with("Cutscene model") ||
+                                                   o.label.find("Talking figure") != std::string::npos))
             o.label = scan_label(*b);
     for (const ScanBody& b : kScanBodies) {
         Item it;
@@ -238,13 +232,48 @@ void SaveFile() {
     }
 }
 
+// The bodies made here, each with the id its entity got (+0x10). Over a load the game takes them away and gives their memory to others: the
+// character a guest wore was a MULE after it, dressed on them and led about (2026-12-30 20:09:18). Caller holds g_lock.
+using EntityGuid = std::array<std::uint8_t, 16>;
+std::unordered_map<void*, EntityGuid> g_made_ids;
+void* Make(void* res, const game::WorldTransform& at) {
+    void* made = game::CreateEntity(res, at);
+    if (made) g_made_ids[made] = Rd<EntityGuid>(made, 0x10);
+    return made;
+}
+bool StillOurs(void* made) {  // +0x98 bit 29: being removed
+    const auto it = g_made_ids.find(made);
+    return it != g_made_ids.end() && game::IsKindOf(made, ".?AVEntity@@") && Rd<EntityGuid>(made, 0x10) == it->second &&
+           !(Rd<std::uint64_t>(made, 0x98) >> 29 & 1);
+}
+// Before anything is done with them in a frame.
+void ForgetGone() {
+    const auto gone = [](void*& made, const char* what) {
+        if (!made || StillOurs(made)) return false;
+        const bool other = game::IsKindOf(made, ".?AVEntity@@") && Rd<EntityGuid>(made, 0x10) != g_made_ids[made];
+        LOG("[cast] %s %p is gone with its world%s", what, made, other ? ", something else is there now" : "");
+        if (other) selfcheck::Auto("worn-reused", true, "the memory of %s went to another entity: let go of", what);
+        game::SetPoseFollowers(nullptr, 0);
+        g_made_ids.erase(made);
+        made = nullptr;
+        return true;
+    };
+    gone(g_worn, "your character");
+    gone(g_strap.made, "your strap");
+    gone(g_figure.made, "the menu's character");
+    gone(g_figure.strap.made, "the menu's strap");
+    for (Dressed& d : g_dressed) gone(d.made, "a partner's character"), gone(d.strap.made, "a partner's strap");
+    for (Item& it : g_items)
+        if (gone(it.made, "a loaded character")) it.state.clear();
+}
+
 // Makes it, marked in ds2coop-cast.txt while the game builds it: some resources of the hidden list crash the game inside its
 // own create (2026-12-22 17:52, b1fade0: a Wear from "Show parts and unnamed ones too", DS2.exe+0x33A9B6 under
 // entity_build_components), and the mark names that one on the next start. Caller holds g_lock.
 void* MakeMarked(Item& it, void* res, const game::WorldTransform& at) {
     it.crashed = true;
     SaveFile();
-    void* made = game::CreateEntity(res, at);
+    void* made = Make(res, at);
     it.crashed = false;
     SaveFile();
     return made;
@@ -788,7 +817,7 @@ void RequestLoad(int index) {
     g_request = index;
 }
 
-// The character you chose (the Settings tab, or Wear / Take off): ds2coop-wear.txt beside the game, its key, empty for
+// The character you chose (the Settings tab, or Wear / Take off): ds2coop-wear.txt (files.hpp), its key, empty for
 // yourself (the owner, 2026-12-23: the character selector remembers the skin). Worn again after a start or a load that
 // took it off (Tick). Under g_lock.
 std::string g_chosen;
@@ -796,11 +825,7 @@ bool g_chosen_read = false;
 ULONGLONG g_steady_ms = 0, g_rewear_ms = 0;
 int g_rewear_tries = 0;
 
-std::wstring WearFile() {
-    wchar_t exe[MAX_PATH] = {};
-    const std::wstring path(exe, GetModuleFileNameW(nullptr, exe, MAX_PATH));
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-wear.txt";
-}
+std::wstring WearFile() { return files::Path(L"ds2coop-wear.txt"); }
 
 void ReadChosen() {  // caller holds g_lock
     g_chosen_read = true;
@@ -829,13 +854,9 @@ std::string ChosenKey() {
     return g_chosen;
 }
 
-// How the gear sits on each character (the co-op menu's sliders): ds2coop-gear.txt beside the game, one line each,
+// How the gear sits on each character (the co-op menu's sliders): ds2coop-gear.txt (files.hpp), one line each,
 // "<key>", then the pull, up and back of each group (game::kGearGroups) (a pull below 0: as measured), then what stays on.
-std::wstring GearFile() {
-    wchar_t exe[MAX_PATH] = {};
-    const std::wstring path(exe, GetModuleFileNameW(nullptr, exe, MAX_PATH));
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-gear.txt";
-}
+std::wstring GearFile() { return files::Path(L"ds2coop-gear.txt"); }
 
 game::GearTuning ReadGear(const std::string& key) {
     game::GearTuning t;
@@ -1351,6 +1372,10 @@ void FollowYourPose(void* local_entity, ULONGLONG now) {
             s_logged.push_back(entity);
             LOG("[cast] %s %p (%s): %s, source joints %d", preview ? "preview" : "worn", entity, label,
                 same ? "compatible skeleton" : "incompatible skeleton", joints);
+            if (const char* test = source == local_entity && !preview ? StationTest(Hex(g_worn_key)) : nullptr) {
+                selfcheck::Auto(test, same, "worn, %s", same ? "the skeleton fits yours" : "the skeleton does NOT fit yours");
+                selfcheck::Ask(test, "This person comes from a station. Do they look solid, not like a hologram, and only move and talk when you do?");
+            }
         }
         if (same && joints > 0) {
             refresh[n] = preview && joints == 80;
@@ -1647,6 +1672,10 @@ void NoteHologram(void* entity) {
 }
 
 void Tick(void* local_entity) {
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        ForgetGone();
+    }
     if (game::PrivateRoom(game::ReadGameState())) {
         // Room entities can vanish before the next tick. Never retain them for later inspection.
         void* discard[128];
@@ -2056,6 +2085,13 @@ void* PartResource(void* local_entity, const std::array<std::uint8_t, 16>& key, 
     return ResourceFromFile(local_entity, key, {kPartsFile}, "puppet", failed);
 }
 
+void* EntityFile(void* local_entity, const std::array<std::uint8_t, 16>& key, bool* failed) {
+    std::uint8_t k[16];
+    std::memcpy(k, key.data(), 16);
+    const std::string name = Hex(k);
+    return ResourceFromFile(local_entity, key, {name}, "grab", failed);
+}
+
 void* ObjectInFile(void* local_entity, const std::array<std::uint8_t, 16>& file, const char* cls, bool* failed) {
     std::uint8_t k[16];
     std::memcpy(k, file.data(), 16);
@@ -2120,7 +2156,7 @@ void DressStrap(Strap& s, void* who, void* character, void* local_entity, ULONGL
         if (state.loading || state.cutscene) return;
         void* res = ResourceFromFile(local_entity, kStrap, {kStrapFile}, "strap", &s.gave_up);
         if (!res || !game::GetWorldTransform(who, &at)) return;
-        s.made = game::CreateEntity(res, at);
+        s.made = Make(res, at);
         s.gave_up = !s.made, s.fits = s.told = false, s.follower = -1, s.made_ms = now;
         LOG("[strap] made %p for %p, in place of Sam's own %p", s.made, who, s.sams);
         if (!s.made) return;
@@ -2180,7 +2216,7 @@ void DressFigure(const game::GameState& state, ULONGLONG now) {
         auto it = std::find_if(g_items.begin(), g_items.end(), [&](const Item& i) { return !std::memcmp(i.key, d.key, 16); });
         void* res = it == g_items.end() ? nullptr : ResourceOf(*it);
         game::WorldTransform at{};
-        if (res && game::IsClass(res, "EntityResource") && game::GetWorldTransform(spare, &at)) d.made = game::CreateEntity(res, at);
+        if (res && game::IsClass(res, "EntityResource") && game::GetWorldTransform(spare, &at)) d.made = Make(res, at);
         d.gave_up = !d.made, d.follower = -1;
         s_made_ms = now, s_told = false;
         LOG("[cast] menu figure: %s made %p on the game's spare Sam %p at %.0f %.0f %.0f, state %llX", Hex(d.key).c_str(), d.made, spare,
@@ -2284,7 +2320,7 @@ void DressBodies(void* local_entity) {
                 d.gave_up = !game::IsClass(res, "EntityResource");
                 continue;
             }
-            d.made = game::CreateEntity(res, at);
+            d.made = Make(res, at);
             d.gave_up = !d.made;
             LOG("[cast] body %d: its player wears %s: made %p", slot, Hex(key).c_str(), d.made);
             if (!d.made) continue;

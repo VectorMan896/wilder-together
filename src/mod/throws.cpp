@@ -10,6 +10,7 @@
 //
 // A copy does no harm: the thrower's own game hits the enemies, and enemies.cpp passes that on. Its blast is left out,
 // its clouds act on nothing in them, and what damage is left is dropped. If a hook for that is missing, nothing is made.
+// But for the boss fought together: only its life in the host's game counts, so there a copy hurts it, and nothing else.
 // A copied blood cloud still gives this player's bullets blood: that is the cloud's params +0x80, not +0x4E
 // (docs/re/throws.md, "Blood").
 //
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "mod/bodies_logic.hpp"
+#include "mod/enemies.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -78,7 +80,7 @@ struct Made {
 std::vector<Made> g_made;  // copies, and the helpers their clouds attack as (under g_lock)
 std::atomic<void*> g_sam{nullptr};
 std::atomic<bool> g_on{false};
-std::atomic<long long> g_harmless{0}, g_blasts{0}, g_clouds{0}, g_children{0};
+std::atomic<long long> g_harmless{0}, g_on_boss{0}, g_blasts{0}, g_clouds{0}, g_children{0};
 thread_local bool t_making = false, t_bang = false;  // a copy is being made, one goes off, on this thread
 
 struct Effect { const char* type; const char* name; const char* test; };
@@ -157,18 +159,18 @@ void Remember(void* e) {
 // ---- the detours
 // t_bang is put back however the bang ends: a fault inside it unwinds through here to a handler further out (Call, or
 // the game's), and t_bang left on would drop every damage on this thread from then on.
-void Bang(void* e, bool copy) {
+void Bang(ExplodeFn original, void* e, bool copy) {
     const bool was = t_bang;
     __try {
         t_bang = copy;
-        o_explode(e);
+        original(e);
     } __finally {
         t_bang = was;
     }
 }
 void __fastcall OnExplode(void* e) {
     const bool copy = IsCopy(e);
-    Bang(e, copy);
+    Bang(o_explode, e, copy);
     if (copy || !g_on || Read<std::uint32_t>(e, kState) != 1) return;
     Ended d{GuidOf(e), {}, {}};
     game::ReadMemory(static_cast<char*>(e) + kPlace, d.pos, sizeof d.pos);
@@ -179,6 +181,7 @@ void __fastcall OnExplode(void* e) {
 // The bang's damage; also called later, from the update, so it goes by the throwable, not by t_bang.
 void __fastcall OnAreaAttack(void* behaviour) {
     if (IsCopy(Read<void*>(behaviour, 0x50))) {
+        if (enemies::SharedBoss()) return Bang(o_attack, behaviour, true);  // OnDamage leaves the boss's
         const U8 done = 1;
         game::WriteMemory(static_cast<char*>(behaviour) + 0xD0, &done, 1);
         ++g_blasts;
@@ -203,15 +206,18 @@ void* __fastcall OnAttacker(void* a) {
 // All damage by events: params +0x20 a weak pointer whose +0x18 is the attack event; its source is [+0x50] - 0x20, the
 // one behind it [+0x90] - 0x20 or [[+0x70] + 0x28].
 void __fastcall OnDamage(void* world, void* victim, const void* params) {
-    if (t_bang) { ++g_harmless; return; }
+    bool copy = t_bang;
     const void* event = Read<void*>(Read<void*>(params, 0x20), 0x18);
-    if (event) {
+    if (event && !copy) {
         char* s = Read<char*>(event, 0x50);
         char* w = Read<char*>(event, 0x90);
         const void* source = s ? s - 0x20 : nullptr;
         const void* who = w ? w - 0x20 : Read<void*>(Read<void*>(event, 0x70), 0x28);
-        if (IsCopy(source) || IsCopy(who)) { ++g_harmless; return; }
+        copy = IsCopy(source) || IsCopy(who);
     }
+    const bool boss = copy && victim && enemies::SharedBoss(victim);
+    if (copy) ++(boss ? g_on_boss : g_harmless);
+    if (copy && !boss) return;
     o_damage(world, victim, params);
 }
 
@@ -615,9 +621,9 @@ void Tick(unsigned long long now) {
     if (now - g_summary_ms >= 30000 && (g_count_sent || g_count_made || g_count_refused)) {
         g_summary_ms = now;
         LOG("[throws] so far: sent %u, made %u, ended %u, refused %u; dropped: damage %lld, blasts %lld, clouds calmed "
-            "%lld, a copy's scattered pieces %lld",
+            "%lld, a copy's scattered pieces %lld; hits let through to the shared boss %lld",
             g_count_sent, g_count_made, g_count_ended, g_count_refused, g_harmless.load(), g_blasts.load(),
-            g_clouds.load(), g_children.load());
+            g_clouds.load(), g_children.load(), g_on_boss.load());
     }
 }
 

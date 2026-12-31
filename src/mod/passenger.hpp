@@ -64,10 +64,11 @@ inline void FromTruck(const double* truck, const float* axes, const net::Seat& s
     }
 }
 // The cabin sways on a truck that is driven (by 0.25 m) and hardly on a copy. How far the driver's seat, now at `seat` on the truck, is
-// from its place at rest. Nothing of it while the seat is lowered to get in and out (0.65 m).
+// from its place at rest. Nothing of it while the seat is lowered to get in and out (0.65 m): only down, for on rough ground the cabin
+// stands 0.46 m up for seconds (2026-12-30 23:03:58), and a part of that left out lifted the riders off their seats.
 inline std::array<float, 3> Sway(const float* seat) {
     const std::array<float, 3> d{seat[0] - 0.40f, seat[1] - 1.69f, seat[2] - 2.36f};
-    const float off = std::clamp((std::hypot(d[0], d[1], d[2]) - 0.35f) / 0.25f, 0.0f, 1.0f), w = 1 - off * off * (3 - 2 * off);
+    const float off = std::clamp((std::max(-d[2], std::hypot(d[0], d[1], d[2]) - 0.65f) - 0.35f) / 0.25f, 0.0f, 1.0f), w = 1 - off * off * (3 - 2 * off);
     return {d[0] * w, d[1] * w, d[2] * w};
 }
 

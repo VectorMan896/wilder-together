@@ -1,5 +1,5 @@
 #pragma once
-// ds2coop.ini next to the mod DLL. The game's first start with the mod writes it (kDefaultConfigText); later versions only
+// ds2coop.ini in the ds2coop folder (files.hpp). The game's first start with the mod writes it (kDefaultConfigText); later versions only
 // add the settings it lacks (AddMissingSettings), so the players' own settings stay across updates.
 #include <cstdint>
 #include <string>
@@ -73,7 +73,7 @@ std::string AddMissingSettings(const std::string& text);
 // The file a fresh install gets.
 extern const char kDefaultConfigText[];
 
-// The ini this game uses, next to the DLL: ds2coop.ini, or ds2coop.<N>.ini when this is the Nth copy of DS2 running
+// The ini this game uses: ds2coop.ini, or ds2coop.<N>.ini when this is the Nth copy of DS2 running
 // on this PC (tests on one PC; set at start-up by dllmain.cpp).
 extern std::wstring g_ini_name;
 

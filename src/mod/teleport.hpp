@@ -17,7 +17,7 @@ namespace ds2coop::teleport {
 // Game thread: puts you at `at` on map `area`. On another continent the game loads that one. Null when done or asked for, else why not.
 const char* Go(void* entity, const game::WorldTransform& at, std::uint16_t area);
 
-// Appends "x y z   saved <time>   area <map>[   name: <name>]" to ds2coop-spots.txt (next to the game).
+// Appends "x y z   saved <time>   area <map>[   name: <name>]" to ds2coop-spots.txt (files.hpp).
 void RequestSaveSpot(const std::string& name = {});
 void RequestGoTo(double x, double y, double z, std::uint16_t area);
 std::uint16_t SpotArea(const std::string& line);  // the map it is on (net::kAreaUnknown in older lines)

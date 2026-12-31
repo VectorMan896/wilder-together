@@ -9,6 +9,7 @@
 
 #include "imgui.h"
 #include "mod/edition.hpp"
+#include "mod/files.hpp"
 #include "mod/log.hpp"
 #include "mod/session.hpp"
 
@@ -30,13 +31,7 @@ std::set<std::string> g_not_asked;  // logged once
 // Host and guest are asked about different screens, and two games on one PC share the file.
 std::string Side(const std::string& id) { return (session::MyPlayer() > 0 ? "guest " : "host ") + id; }
 
-FILE* OpenAnswers(const wchar_t* mode) {
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring path = exe;
-    path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-eyes.txt";
-    return _wfsopen(path.c_str(), mode, _SH_DENYNO);
-}
+FILE* OpenAnswers(const wchar_t* mode) { return _wfsopen(files::Path(L"ds2coop-eyes.txt").c_str(), mode, _SH_DENYNO); }
 // Lines "host|guest ID yes|no|unsure BUILD"; the last one of an ID counts.
 void ReadAnswers() {
     if (g_before_read) return;

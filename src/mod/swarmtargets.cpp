@@ -9,6 +9,7 @@
 #include <mutex>
 
 #include "mod/bodies_logic.hpp"
+#include "mod/bossaim.hpp"
 #include "mod/creature_rules.hpp"
 #include "mod/edition.hpp"
 #include "mod/game.hpp"
@@ -28,6 +29,10 @@ constexpr std::size_t kEntity = 0x48, kSwarm = 0x50, kState = 0x60, kAim = 0x90;
 constexpr std::uint8_t kChases = 2, kCloseIn = 3;
 // DSChiralCreatureComponent: its radius, where its middle is; the time to its next attack, above 0 only after one that hit something (0x1B6B276).
 constexpr std::size_t kRadius = 0xF0, kPlace = 0xF8, kAttacked = 0x3B0;
+// What a player's hit sets in it (its MsgDamage, 0x1B6CCD5): two bits, with which it chases whoever its target is, and for how many seconds
+// they stay; not while it rests after a chase.
+constexpr std::size_t kFlags = 0xC8, kRousedFor = 0x630, kRests = 0x634, kEntityId = 0x320;
+constexpr std::uint64_t kRoused = 0x1100;
 // What object_of_id returns: a place, and a box from +0x50 to +0x68. The AI's update reads nothing else of it.
 constexpr std::size_t kRecordPlace = 0x10, kRecordBox = 0x50, kRecordSize = 0x80;
 constexpr std::uintptr_t kUpdateSize = 0x760;
@@ -49,6 +54,41 @@ double g_you[3] = {};
 Time g_ms = 0;               // of the last tick: targets that are not renewed are none
 std::map<void*, Led> g_led;  // by the swarm's entity: those given a body, until they have been looked at
 
+struct Other {
+    creatures::Alarm rule;
+    int player = 0;             // whose game told it last
+    Time told = 0, since = 0;   // the last time, and the first of this chase
+    Time seen = 0;              // its last update here
+    bool chases = false, tell = false, rests = false, reached = false, judged = false;
+    Time could = 0;             // since when the player it chases there is a target here
+    double pos[3] = {};
+};
+std::map<std::uint64_t, Other> g_others;  // by content id: the swarms that chase here or in another game
+
+// Roused by another game's: whether its own update is to find it so. Under g_lock.
+bool Rouse(const char* ai, const char* swarm, const void* entity, Time now) {
+    const std::uint64_t id = *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(entity) + kEntityId);
+    const std::uint8_t state = static_cast<std::uint8_t>(ai[kState]);
+    const bool chases = state == kChases || state == kCloseIn;
+    auto it = g_others.find(id);
+    if (it == g_others.end()) {
+        if (!chases || !id || g_others.size() >= 64) return false;
+        it = g_others.try_emplace(id).first;
+    }
+    Other& o = it->second;
+    const bool told = o.told && now - o.told < creatures::kChasingFreshMs;
+    // Only while the player it chases there is a target here too: it must not be sent at you instead.
+    const int slot = told ? bodies::SlotOfPlayer(o.player + 1, session::MyPlayer() + 1) : 0;
+    const bool there = std::any_of(g_targets, g_targets + g_count, [&](const auto& t) { return t.slot == slot; });
+    o.tell = o.rule.Step(chases, told);
+    o.seen = now, o.chases = chases, o.rests = *reinterpret_cast<const float*>(swarm + kRests) > 0;
+    o.reached |= told && chases;
+    if (!there) o.could = 0;
+    else if (!o.could) o.could = now;
+    std::memcpy(o.pos, swarm + kPlace, sizeof(o.pos));
+    return told && there && o.rule.theirs() && !o.rests;
+}
+
 // The update that runs on this thread and the answer it gets.
 struct Asking {
     const double* body = nullptr;
@@ -60,7 +100,7 @@ thread_local Asking* t_asking = nullptr;
 void __fastcall UpdateDetour(char* ai, float dt) {
     creatures::Target target;
     {
-        const char* swarm = *reinterpret_cast<char**>(ai + kSwarm);
+        char* swarm = *reinterpret_cast<char**>(ai + kSwarm);
         void* entity = *reinterpret_cast<void**>(ai + kEntity);
         const Time now = GetTickCount64();
         std::lock_guard<std::mutex> l(g_lock);
@@ -68,6 +108,11 @@ void __fastcall UpdateDetour(char* ai, float dt) {
             const int slot = creatures::Nearest(reinterpret_cast<const double*>(swarm + kPlace), g_you, g_targets, g_count);
             for (int i = 0; slot && i < g_count; ++i)
                 if (g_targets[i].slot == slot) target = g_targets[i];
+        }
+        if (swarm && entity && now - g_ms < 500 && Rouse(ai, swarm, entity, now)) {
+            *reinterpret_cast<std::uint64_t*>(swarm + kFlags) |= kRoused;
+            float& left = *reinterpret_cast<float*>(swarm + kRousedFor);
+            left = std::max(left, 1.0f);
         }
         if (const auto it = g_led.find(entity); it != g_led.end()) it->second = {ai, target.slot, now};
         else if (target.slot && g_led.size() < 64) g_led[entity] = {ai, target.slot, now};
@@ -84,7 +129,8 @@ void __fastcall UpdateDetour(char* ai, float dt) {
 char* __fastcall ObjectDetour(void* service, const std::uint64_t* id) {
     char* own = g_object(service, id);
     Asking* a = t_asking;
-    if (!a || !own || reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - reinterpret_cast<std::uintptr_t>(game::Get().swarm_ai_update) >= kUpdateSize) return own;
+    if (!a || !own || reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - reinterpret_cast<std::uintptr_t>(game::Get().swarm_ai_update) >= kUpdateSize)
+        return bossaim::Answer(own, id, _ReturnAddress());
     if (a->made) return a->record;  // also when it asks for the vehicle you ride, after you
     a->made = true;
     // The player's own box, moved to the body.
@@ -96,8 +142,51 @@ char* __fastcall ObjectDetour(void* service, const std::uint64_t* id) {
     return a->record;
 }
 
-// Can the swarms go for this body now? Not one that is hidden, in the room, or whose player is in a scene, a load, a vehicle or another area.
-bool Target(int slot, Time now, double pos[3]) {
+// The swarms that chase: told to the others, once a second; and whether one that was told is up here too.
+void Tell(Time now) {
+    static Time s_told = 0;
+    if (now - s_told < 1000) return;
+    s_told = now;
+    std::lock_guard<std::mutex> l(g_lock);
+    std::erase_if(g_others, [&](auto& it) {
+        Other& o = it.second;
+        const bool told = o.told && now - o.told < creatures::kChasingFreshMs;
+        if (now - o.seen > 3000 && !told) return true;
+        if (o.tell && now - o.seen < 1000 && session::PartnerConnected()) {
+            creatures::Swarm s;
+            s.id = it.first, s.area = game::CurrentArea();
+            std::copy_n(o.pos, 3, s.pos);
+            net::WorldEvent e = creatures::ToEvent(s);
+            e.flag = creatures::kChasing;
+            session::QueueEvent(e, 2);
+        }
+        if (told && !o.judged && o.seen && (o.reached || (o.could && now - std::max(o.could, o.since) > 8000))) {
+            o.judged = true;
+            selfcheck::Auto("swarm-roused", o.reached, "a swarm chases in player %d's game, and the same one here (%.0f %.0f %.0f) %s%s", o.player + 1, o.pos[0], o.pos[1], o.pos[2],
+                            o.reached ? "does too" : "is calm after 8 s", o.rests ? ", it rests after a chase" : "");
+        }
+        return !o.chases && !told;
+    });
+}
+}  // namespace
+
+void Chasing(int player, const net::WorldEvent& e) {
+    creatures::Swarm s;
+    std::memcpy(&s.id, e.guid.data(), 8), std::memcpy(&s.area, e.guid.data() + 14, 2);
+    if (!s.id || !session::Active() || s.area != game::CurrentArea()) return;
+    const Time now = GetTickCount64();
+    std::lock_guard<std::mutex> l(g_lock);
+    if (g_others.size() >= 64 && !g_others.contains(s.id)) return;
+    Other& o = g_others[s.id];
+    if (!o.told || now - o.told >= creatures::kChasingFreshMs) {
+        o.since = now, o.reached = o.judged = false;
+        static int s_logs = 0;
+        if (s_logs++ < 200) LOG("[swarm] number %llX chases in player %d's game", static_cast<unsigned long long>(s.id), player + 1);
+    }
+    o.told = now, o.player = player;
+}
+
+bool CanBeTarget(int slot, Time now, double pos[3]) {
     static const void* s_partners[bodies::kSlots] = {};  // the body a player had here: it can stand a moment longer than they stay
     void* body = game::BodyInSlot(slot);
     game::WorldTransform t{};
@@ -121,6 +210,7 @@ bool Target(int slot, Time now, double pos[3]) {
     return true;
 }
 
+namespace {
 struct Watch {
     creatures::Chase chase;
     int slot = 0;  // given now
@@ -213,16 +303,17 @@ void Tick(void* local_entity, Time now) {
     game::WorldTransform you{};
     if (local_entity && s.known && !s.loading && !s.cutscene && !game::PrivateRoom(s) && game::GetWorldTransform(local_entity, &you))
         for (int slot = 1; slot < bodies::kSlots; ++slot)
-            if (Target(slot, now, targets[count].pos)) targets[count++].slot = slot;
+            if (CanBeTarget(slot, now, targets[count].pos)) targets[count++].slot = slot;
     std::map<void*, Led> led;
     {
         std::lock_guard<std::mutex> l(g_lock);
         std::copy_n(targets, bodies::kMaxBodies, g_targets), g_count = count, g_ms = now;
         std::copy_n(you.pos, 3, g_you);
-        if (s.loading) g_led.clear();
+        if (s.loading) g_led.clear(), g_others.clear();
         led = g_led;
     }
     if (s.loading) g_watch.clear();
+    else Tell(now);
     static Time s_looked = 0;
     if (led.empty() || !local_entity || now - s_looked < 250) return;
     s_looked = now;

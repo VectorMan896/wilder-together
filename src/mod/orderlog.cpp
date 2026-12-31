@@ -19,6 +19,7 @@
 #include "mod/facts.hpp"
 #include "mod/feed.hpp"
 #include "mod/game.hpp"
+#include "mod/history.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
 #include "mod/orders.hpp"
@@ -611,6 +612,7 @@ bool AddGraded(std::uint64_t handle) {
 }
 
 void NoteScene(int player, const net::OrderNotice& n) {
+    history::Note(player, "delivered", history::Order(n.handle));
     Joining j{n.handle, GetTickCount64(), {}, player, n.state, MetresFrom(player)};
     std::memcpy(j.network.data(), n.uuid, 16);
     const bool near_by = JoinsScene(j.metres);
@@ -775,8 +777,154 @@ void CheckTogether(std::uint64_t now) {
     g_together_ms = 0;
 }
 
+// The steps of the story's own mission. The game puts them on and off with a list of {step's resource, mission instance} (0x13BE130): a mission
+// instance +0x18 has its steps, +0x18 / +0x20 all of them and +0x28 / +0x30 those that run; a step +0x10 its resource, there +0x10 its GUID and
+// +0x28 its number.
+struct StepEntry {
+    const char* res = nullptr;
+    const char* inst = nullptr;
+    std::uint32_t unused = 0;
+    std::uint8_t on = 0, done = 1, pad[2] = {};
+};
+static_assert(sizeof(StepEntry) == 0x18);
+struct StepList {
+    StepEntry* p = nullptr;
+    std::int32_t n = 0, room = 0;
+};
+using StepsFn = void(__fastcall*)(void* queue, StepList* list, std::uint32_t later);
+StepsFn g_put_steps = nullptr;
+std::mutex g_step_mu;
+std::uint64_t g_took = 0, g_took_ms = 0;  // the story order this player took at a terminal last. Under g_step_mu
+struct TheirStep {  // the step another player's story was put on, until yours is too
+    int player = -1;
+    net::OrderNotice n;
+    std::uint64_t since = 0;
+};
+TheirStep g_their_step;          // game thread
+TheirStep g_own_step;            // the step your own order put your story on, to end what the others end. Under g_step_mu
+std::atomic<std::int64_t> g_step_run{0};  // the step begun here for another player, until its room comes
+
+std::int64_t StepNumber(const char* res) { return Rd<std::int32_t>(res, 0x28); }
+
+void __fastcall StepsDetour(void* queue, StepList* list, std::uint32_t later) {
+    std::vector<StepEntry> begun;
+    if (!later && list)
+        for (std::int32_t i = 0, n = Rd<std::int32_t>(list, 8); i < n && i < 64; ++i)
+            if (StepEntry e; game::ReadMemory(Rd<const char*>(list, 0) + i * sizeof(e), &e, sizeof(e)) && e.on && e.res && e.inst) begun.push_back(e);
+    g_put_steps(queue, list, later);
+    for (const StepEntry& e : begun) {
+        const std::int64_t step = StepNumber(e.res);
+        if (const std::int64_t ran = g_step_run.load(); ran && step >= 10000000 && MainStep(step) == ran) {
+            g_step_run.store(0);
+            selfcheck::Auto("room-both", true, "the part %lld of the step begun here for another player began: the room after the delivery", static_cast<long long>(step));
+        }
+        net::OrderNotice n;
+        n.handle = Rd<std::uint64_t>(e.inst, 0x28);
+        if (((n.handle >> 32) & 0x3F) != 8 || step < 10000 || step > 65535) continue;
+        std::lock_guard<std::mutex> l(g_step_mu);
+        if (!g_took || GetTickCount64() - g_took_ms > 120000) continue;
+        if (!StepOfOrder(step, g_took)) {
+            LOG("[orders] the story's step %lld began within 2 min of your order %016llX: not known to belong to it, not shared",
+                static_cast<long long>(step), static_cast<unsigned long long>(g_took));
+            continue;
+        }
+        n.what = net::kOrderStep, n.state = static_cast<std::uint16_t>(step);
+        game::ReadMemory(e.res + 0x10, n.uuid, 16);
+        session::QueueOrderNotice(n);
+        g_own_step = {session::MyPlayer(), n, GetTickCount64()};
+        LOG("[orders] your order %016llX put the story on step %lld: the others are told", static_cast<unsigned long long>(g_took), static_cast<long long>(step));
+        g_took = 0;
+    }
+}
+
+bool PutSteps(StepList* list) {
+    __try {
+        g_put_steps(nullptr, list, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::vector<const char*> StepsIn(const char* set, std::size_t at) {
+    std::vector<const char*> out;
+    const auto n = Rd<std::int32_t>(set, at);
+    const char* list = Rd<const char*>(set, at + 8);
+    for (std::int32_t i = 0; list && i < n && i < 4096; ++i)
+        if (const char* res = Rd<const char*>(Rd<const char*>(list, std::size_t(i) * 8), 0x10)) out.push_back(res);
+    return out;
+}
+
+// The delivery's private room is still to come here: the story is on an order's step and no part of it runs (the room is its first part).
+// Another order would end that step.
+bool RoomToCome() {
+    bool to_come = false;
+    ForEachInst([&](const Inst& in) {
+        if (((in.handle >> 32) & 0x3F) != 8) return false;
+        const auto running = StepsIn(Rd<const char*>(in.p, 0x18), 0x28);
+        for (const char* res : running)
+            if (const std::int64_t step = StepNumber(res); step >= 10000 && step <= 65535 && StepOfOrder(step, 0x10100000000ull | (step % 1000)))
+                to_come |= std::none_of(running.begin(), running.end(), [&](const char* o) { return StepNumber(o) != step && MainStep(StepNumber(o)) == step; });
+        return false;
+    });
+    return to_come;
+}
+
+// Yours goes on the step too, once you are free: the game ends and begins them as it does for the player who took the order. The taker's
+// game leaves older steps running (10020 at 10050); ended for the others only, the room after the order had another scene in each game
+// (2026-12-30 21:48:36). So they end in the taker's game too.
+void FollowStep(std::uint64_t now, std::uint64_t free_ms) {
+    TheirStep& t = g_their_step;
+    if (std::lock_guard<std::mutex> l(g_step_mu); t.player < 0 && g_own_step.player >= 0) {
+        if (session::PartnerConnected()) t = g_own_step;
+        g_own_step = {};
+    }
+    if (t.player < 0 || !g_put_steps) return;
+    const auto drop = [&](const char* why) {
+        LOG("[orders] the story's step %u of player %d: %s", t.n.state, t.player + 1, why);
+        t = {};
+    };
+    if (now - t.since > 600000) return drop("not begun here in 10 min, given up");
+    for (const HostStory& h : g_host_next)  // the order first, as in the taker's game (2026-12-30 21:02:08: the step came to a game without it)
+        if (StepOfOrder(t.n.state, h.handle)) return void(t.since = now);
+    if (free_ms < 3000 || sceneplay::Playing() || InBossFight(game::ReadGameState().lo)) return;
+    Inst in;
+    if (!FindByHandle(t.n.handle, &in)) return drop("its mission is not in this game");
+    const char* set = Rd<const char*>(in.p, 0x18);
+    const auto running = StepsIn(set, 0x28);
+    std::vector<StepEntry> entries;
+    bool runs = false;
+    for (const char* res : running) {
+        const std::int64_t step = StepNumber(res);
+        runs |= step == t.n.state;
+        if (IsPast(step, t.n.state)) return drop("this game is further on");
+        if (EndsBefore(step, t.n.state)) entries.push_back({res, in.p});
+    }
+    std::sort(entries.begin(), entries.end(), [](const StepEntry& a, const StepEntry& b) { return StepNumber(a.res) > StepNumber(b.res); });  // parts first
+    const std::size_t ends = entries.size();
+    if (runs && !ends) return drop("runs here already");
+    if (!runs) for (const char* res : StepsIn(set, 0x18)) {
+        std::uint8_t id[16] = {};
+        if (StepNumber(res) == t.n.state && game::ReadMemory(res + 0x10, id, 16) && !std::memcmp(id, t.n.uuid, 16)) entries.push_back({res, in.p, 0, 1});
+    }
+    if (!runs && entries.size() != ends + 1) return drop("not found in this game");
+    StepList list{entries.data(), static_cast<std::int32_t>(entries.size()), static_cast<std::int32_t>(entries.size())};
+    const bool called = PutSteps(&list);
+    bool on = false;
+    for (const char* res : StepsIn(set, 0x28)) on |= StepNumber(res) == t.n.state;
+    selfcheck::Auto("story-step", called && on, "player %d's order put the story on step %u: %s here too, %zu earlier one(s) ended", t.player + 1, t.n.state,
+                    called ? on ? "it runs" : "it does NOT run" : "the game faulted, it does NOT run", ends);
+    if (on && !runs) g_step_run.store(t.n.state);
+    t = {};
+}
+
 void NoteSharedFinish(int player, const net::OrderNotice& n) {
     if (n.what == net::kOrderScene) return NoteScene(player, n);
+    if (n.what == net::kOrderStep) {
+        LOG("[orders] player %d's story is on step %u: yours goes there too", player + 1, n.state);
+        g_their_step = {player, n, GetTickCount64()};
+        return;
+    }
     if (n.what == net::kOrderReady) {
         std::lock_guard<std::mutex> l(g_scene_mu);
         if (g_hand_in.handle == n.handle) {
@@ -944,7 +1092,7 @@ void FollowHostStory(std::uint64_t now, std::uint64_t free_ms, std::uint64_t qui
         if (!FindByHandle(h.handle, &in) || in.state != 0xA) return true;  // started or finished here on its own
         const std::uint64_t done = g_story_done_ms.load();
         if (g_joining.handle || sceneplay::Playing() || !g_asked.empty()) return false;
-        if (!MayStartNext(in_progress != 0, free_ms, quiet_ms, done && now - done < 600000, h.terminal)) {
+        if (!MayStartNext(in_progress != 0, free_ms, quiet_ms, done && now - done < 600000, h.terminal && !RoomToCome())) {
             if (!h.told) {
                 h.told = true;
                 LOG("[orders] %s order %016llX waits here: %s", session::MyPlayer() == 0 ? "a guest's" : "the host's",
@@ -1090,6 +1238,7 @@ bool NoteCutscene(const std::array<std::uint8_t, 16>& network, int node, const v
     n.what = net::kOrderScene, n.state = static_cast<std::uint16_t>(node);
     std::memcpy(n.uuid, network.data(), 16);
     session::QueueOrderNotice(n);
+    history::Note(session::MyPlayer(), "delivered", history::Order(n.handle));
     LOG("[scene] the cutscene of the hand-in %016llX: the others are told; %zu network(s) wait for its end, %zu area(s) connected, %zu facts since %s",
         static_cast<unsigned long long>(n.handle), steps.callers.size(), steps.areas.size(), steps.facts.size(),
         opened ? "the terminal was opened" : "10 s ago");
@@ -1124,6 +1273,8 @@ void Install() {
     const game::Addresses& a = game::Get();
     if constexpr (kDevTools)
         if (a.section_run) hooks::Create("section_run", reinterpret_cast<SectionFn>(a.section_run), &SectionDetour, &g_section);
+    if (!a.mission_steps || !hooks::Create("mission_steps", reinterpret_cast<StepsFn>(a.mission_steps), &StepsDetour, &g_put_steps))
+        LOG("[orders] the story's steps are not shared: no hook");
     if (a.complete_mission) hooks::Create("complete_mission", reinterpret_cast<CompleteFn>(a.complete_mission), &CompleteDetour, &g_complete);
     if (!a.order_event || !hooks::Create("order_event", reinterpret_cast<EventFn>(a.order_event), &EventDetour, &g_event))
         LOG("[orders] a story order's finish is not shared: no hook");
@@ -1135,6 +1286,13 @@ void Install() {
 
 void NoteStarted(std::uint64_t handle, const char* how, bool share, bool terminal) {
     const std::uint64_t now = GetTickCount64();
+    if (!std::strcmp(how, "accepted at a terminal")) {
+        history::Note(session::MyPlayer(), "accepted", history::Order(handle));
+        if (StoryMain(handle)) {
+            std::lock_guard<std::mutex> l(g_step_mu);
+            g_took = handle, g_took_ms = now;
+        }
+    }
     if (share || std::strstr(how, "for the host")) {  // taken here (a refused guest start is not)
         std::lock_guard<std::mutex> l(g_taken_mu);
         if (std::find(g_taken.begin(), g_taken.end(), handle) == g_taken.end() && g_taken.size() < 256)
@@ -1202,7 +1360,9 @@ void Tick(std::uint64_t now, bool ready, bool world) {
         restore=true;
         s_world = world_now;
         ForgetHostStory("another world");
-        g_asked.clear(), g_connects.clear(), g_joining = {};
+        g_asked.clear(), g_connects.clear(), g_joining = {}, g_their_step = {};
+        g_step_run.store(0);
+        history::Note(session::MyPlayer(), "loaded a world", std::to_string(world_now));
         g_first_done_ms = 0, g_started_by_mod = 0;
         {
             std::lock_guard<std::mutex> l(g_taken_mu);
@@ -1292,11 +1452,12 @@ void Tick(std::uint64_t now, bool ready, bool world) {
         const bool terminal = n.what == 1 && (n.state & kTerminalStart);
         if (terminal) n.state &= 0x7fff;
         Inst in;
+        if (terminal && po.player > 0) history::Note(po.player, "accepted", history::Order(n.handle));
         const bool stable = !(n.handle & 0x10000000);
         const bool by_handle = stable && FindByHandle(n.handle, &in);
         const bool found = by_handle || FindByUuid(n.uuid, &in);
         const bool confirmed = terminal && by_handle && !std::memcmp(n.uuid, in.uuid, 16) &&
-            (in.handle == 0x1010000001Eull || in.handle == 0x10100000028ull);
+            StartsSoon(in.handle);
         LOG("[orders] player %d %s %s %016llX (state there %s), uuid %s: in this game %s", po.player + 1,
             n.what == 1 ? "started" : "completed", TypeName(static_cast<unsigned>(n.handle >> 32) & 0x3F),
             static_cast<unsigned long long>(n.handle), StateName(n.state), Hex(n.uuid, 16).c_str(),
@@ -1328,6 +1489,7 @@ void Tick(std::uint64_t now, bool ready, bool world) {
     }
     partner.clear();
     CheckTutorial(now - s_free);
+    FollowStep(now, now - s_free);
     if (!session::PartnerConnected() || session::MyPlayer() < 0) ForgetHostStory("no partner is connected");
     else if (now - s_story >= 1000) s_story = now, FollowHostStory(now, now - s_free, now - s_scene);
 }

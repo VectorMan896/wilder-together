@@ -16,6 +16,7 @@
 #include "imgui.h"
 #include "mod/edition.hpp"
 #include "mod/feed.hpp"
+#include "mod/files.hpp"
 #include "mod/hooks.hpp"
 #include "mod/ingame.hpp"
 #include "mod/log.hpp"
@@ -42,7 +43,7 @@ std::atomic<bool> keep{false};  // KeepScene, for the scene updates on any threa
 std::atomic<Ms> skipped_ms{0};  // when a skip was last released or chosen here
 std::atomic<bool> withdraw{false}, visible{false}, show{true};
 
-// How the party panel looks (the co-op menu's sliders; the owner, 2026-12-21). Kept in ds2coop-party.txt beside the game:
+// How the party panel looks (the co-op menu's sliders; the owner, 2026-12-21). Kept in ds2coop-party.txt (files.hpp):
 // "show size x y opacity tags" (tags: nametag::Mode). x, y: 0..1 across the screen, the panel's own edge goes with it (1, 0: the top right corner).
 struct Look {
     float size = 1, x = 1, y = 0, opacity = 1;
@@ -50,11 +51,7 @@ struct Look {
 std::mutex look_lock;
 Look look;  // under look_lock
 
-std::wstring LookFile() {
-    wchar_t exe[MAX_PATH] = {};
-    const std::wstring path(exe, GetModuleFileNameW(nullptr, exe, MAX_PATH));
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-party.txt";
-}
+std::wstring LookFile() { return files::Path(L"ds2coop-party.txt"); }
 
 void ReadLook() {
     std::ifstream f(LookFile());
@@ -118,6 +115,14 @@ std::string SequenceName(char* sequence) {
     return text;
 }
 
+// The cutscene started last, to be played again if the game drops it at once (NetworkUpdateDetour).
+struct Begun {
+    char* network = nullptr;
+    SceneKey key{};
+    int node = -1;
+    std::vector<net::SceneCaller> callers;
+} g_begun;
+
 // Which network and node a cutscene comes from: what playing a terminal's scene for the others would need (#99). A node
 // (resource +0x30, count +0x28) names its sequence at +0x20; the sequence's +0xC2 is 1 for a cutscene.
 // True for one this player has already watched with the others: skipped.
@@ -132,6 +137,7 @@ bool NoteCutscene(char* network, char* sequence) {
     for (int i = 0; nodes && i < count && i < 1024 && index < 0; ++i)
         if (Read<char*>(Read<char*>(nodes, i * 8), 0x20) == resource) index = i;
     const auto key = Read<SceneKey>(from, 0x10);
+    g_begun = {network, key, index, sceneplay::Callers(network)};
     const bool own = orderlog::NoteCutscene(key, index, network);
     const bool again = sceneplay::TakeWatched(key, index, own || !session::PartnerConnected());
     static std::atomic<int> logged{0};
@@ -216,14 +222,17 @@ void __fastcall NetworkUpdateDetour(char* network) {
     if (after && after != before) started = network, started_ms = GetTickCount64();
     else if (started == network && !after && !Read<void*>(network, 0x128) && session::PartnerConnected()) {
         started = nullptr;
-        if (const auto ms = GetTickCount64() - started_ms; ms < 1000)
+        if (const auto ms = GetTickCount64() - started_ms; ms < 1000) {
             LOG("[scene] a scene ended %llu ms after its start: network flags +360 %u, next nodes %d, skip request %u, last skip %llu ms ago, keep %d",
                 static_cast<unsigned long long>(ms), Read<std::uint8_t>(network, 0x360), Read<int>(network, 0x70),
                 Read<std::uint8_t>(game::Get().skip_request, 0), static_cast<unsigned long long>(GetTickCount64() - skipped_ms.load()), keep.load() ? 1 : 0);
+            if (g_begun.network == network && !Read<std::uint8_t>(game::Get().skip_request, 0)) sceneplay::Lost(g_begun.key, g_begun.node, g_begun.callers);
+        }
     }
     if (after && after != before && NoteCutscene(network, after - 0x20)) {
         // The mark the game sets itself (0x48A9E5): the scene's skip point ends it on its first frame, and its network goes on.
         if (char* scene = Outermost(after - 0x20)) scene[0x59B] = 1;
+        started = nullptr;
         LOG("[scene] %s was already watched with the others: skipped here", SequenceName(after - 0x20).c_str());
         return;
     }
@@ -232,6 +241,7 @@ void __fastcall NetworkUpdateDetour(char* network) {
     if (!scene || !scene[0x59B]) return;
     static std::atomic<int> logged{0};
     if (!keep.load(std::memory_order_relaxed)) {
+        started = nullptr;
         if (session::PartnerConnected() && logged.fetch_add(1) < 300)
             LOG("[scene] %s is marked skipped and stays so: a skip %llu ms ago, or a load", SequenceName(scene).c_str(),
                 static_cast<unsigned long long>(GetTickCount64() - skipped_ms.load()));

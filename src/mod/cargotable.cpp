@@ -11,6 +11,7 @@
 
 #include "mod/cargo.hpp"
 #include "mod/floor.hpp"
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/log.hpp"
 #include "mod/orderlog.hpp"
@@ -240,13 +241,8 @@ bool g_failed = false;
 
 // Next to the run's log, with its time; the oldest go, as many as logs stay.
 void OpenTable(const Row& columns) {
-    HMODULE self = nullptr;
-    wchar_t path[MAX_PATH] = L"";
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<const wchar_t*>(&OpenTable), &self);
-    GetModuleFileNameW(self, path, MAX_PATH);
-    std::wstring dir = path, name = log::CurrentName();
-    dir = dir.substr(0, dir.find_last_of(L'\\')) + L"\\ds2coop-logs\\";
+    const std::wstring dir = files::Path(L"ds2coop-logs\\");
+    std::wstring name = log::CurrentName();
     if (const auto run = name.find(L"-run-"); run != name.npos) name.replace(run, 5, L"-cargo-");
     if (const auto dot = name.rfind(L".log"); dot != name.npos) name.replace(dot, 4, L".csv");
     std::vector<std::wstring> old;  // the names sort by date

@@ -8,6 +8,7 @@ namespace ds2coop::fxprobe {
 
 // Start-up thread, before hooks::EnableAll.
 void Install();
+bool AddHooked();  // component_add is hooked: looksonly.cpp leaves parts out there
 
 // Game thread: an entity just built near you (castload's look). Only its address is kept.
 void NoteEntity(void* entity);

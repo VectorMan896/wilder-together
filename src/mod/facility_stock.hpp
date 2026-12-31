@@ -43,12 +43,14 @@ inline Amounts Added(const Amounts& now, const Amounts& give, const Amounts& mos
     return out;
 }
 
-// What of `offered` really went in, when a menu that also took `take` led from `before` to `after`: the game cuts at the station's limit.
-inline Amounts Gained(const Amounts& before, const Amounts& after, const Amounts& take, const Amounts& offered) {
-    Amounts out{};
-    for (unsigned i = 0; i < 6; ++i)
-        if (after[i] + take[i] > before[i]) out[i] = std::min(offered[i], after[i] + take[i] - before[i]);
-    return out;
+// What a menu that led from `before` to `after` really took and gave, by the picks that say they took `take`. The rest of the change is what went in,
+// cut at the station's limit already: a recycled vehicle's materials were in the record, and no pick said so (2026-12-31 11:15:44).
+inline void Really(const Amounts& before, const Amounts& after, Amounts& take, Amounts& give) {
+    for (unsigned i = 0; i < 6; ++i) {
+        const std::uint64_t had = before[i], has = after[i] + take[i];
+        give[i] = has > had ? has - had : 0;
+        if (has < had) take[i] += had - has;
+    }
 }
 
 // One order on the host's record, all or nothing (docs/re/stations-sync.md). `now` is the record's six amounts, `undo` those of the copies

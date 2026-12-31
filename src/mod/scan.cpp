@@ -76,26 +76,21 @@ std::vector<Range> CodeRanges(const void* module_base) {
 
 namespace ds2coop::scan {
 
-Located Locate(const std::vector<Range>& code, const Target& t) {
-    Located r;
+namespace {
+// The pattern of a target, or nothing and why in *error.
+std::optional<Pattern> PatternOf(const Target& t, std::string* error) {
     if (!t.pattern || !*t.pattern) {
-        r.error = "no pattern yet";
-        return r;
+        *error = "no pattern yet";
+        return std::nullopt;
     }
-    const auto p = Parse(t.pattern);
-    if (!p) {
-        r.error = "bad pattern";
-        return r;
-    }
-    const std::uint8_t* hit = nullptr;
-    std::size_t hits = 0;
-    for (const Range& range : code) {
-        for (std::size_t at : FindAll(range.begin, range.size, *p, 2)) {
-            if (!hit) hit = range.begin + at;
-            ++hits;
-        }
-        if (hits > 1) break;
-    }
+    auto p = Parse(t.pattern);
+    if (!p) *error = "bad pattern";
+    return p;
+}
+
+// What a target is, from its first match and how many there are (2: more than one).
+Located FromHits(const Target& t, const std::uint8_t* hit, std::size_t hits) {
+    Located r;
     if (hits == 0) {
         r.error = "pattern not found (another game version?)";
         return r;
@@ -113,6 +108,82 @@ Located Locate(const std::vector<Range>& code, const Target& t) {
         r.address = reinterpret_cast<std::uintptr_t>(at + 4 + t.after) + static_cast<std::intptr_t>(rel);
     }
     return r;
+}
+
+std::uint16_t PairAt(const std::uint8_t* at) {
+    std::uint16_t pair;
+    std::memcpy(&pair, at, sizeof(pair));
+    return pair;
+}
+}  // namespace
+
+Located Locate(const std::vector<Range>& code, const Target& t) {
+    Located r;
+    const auto p = PatternOf(t, &r.error);
+    if (!p) return r;
+    const std::uint8_t* hit = nullptr;
+    std::size_t hits = 0;
+    for (const Range& range : code) {
+        for (std::size_t at : FindAll(range.begin, range.size, *p, 2)) {
+            if (!hit) hit = range.begin + at;
+            ++hits;
+        }
+        if (hits > 1) break;
+    }
+    return FromHits(t, hit, hits);
+}
+
+std::vector<Located> LocateAll(const std::vector<Range>& code, const std::vector<Target>& targets) {
+    std::vector<Located> out(targets.size());
+    // How often each pair of bytes is in the code: a pattern is only compared where its rarest pair is.
+    std::vector<std::uint32_t> count(0x10000);
+    for (const Range& range : code)
+        for (std::size_t i = 0; i + 1 < range.size; ++i) ++count[PairAt(range.begin + i)];
+
+    struct Wanted {
+        std::size_t target;
+        Pattern pattern;
+        std::size_t pair_at = 0;  // where in the pattern its rarest pair is
+        const std::uint8_t* hit = nullptr;
+        std::size_t hits = 0;
+    };
+    std::vector<Wanted> wanted;
+    std::vector<std::vector<std::size_t>> by_pair(0x10000);  // pair: the wanted ones to compare there
+    std::vector<std::uint8_t> used(0x10000);
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        auto p = PatternOf(targets[i], &out[i].error);
+        if (!p) continue;
+        std::optional<std::size_t> best;
+        for (std::size_t k = 0; k + 1 < p->bytes.size(); ++k)
+            if (!p->any[k] && !p->any[k + 1] && (!best || count[PairAt(&p->bytes[k])] < count[PairAt(&p->bytes[*best])])) best = k;
+        if (!best) {  // no two fixed bytes side by side
+            out[i] = Locate(code, targets[i]);
+            continue;
+        }
+        const std::uint16_t pair = PairAt(&p->bytes[*best]);
+        by_pair[pair].push_back(wanted.size());
+        used[pair] = 1;
+        wanted.push_back(Wanted{i, std::move(*p), *best});
+    }
+
+    for (const Range& range : code)
+        for (std::size_t i = 0; i + 1 < range.size; ++i) {
+            const std::uint16_t pair = PairAt(range.begin + i);
+            if (!used[pair]) continue;
+            for (const std::size_t w : by_pair[pair]) {
+                Wanted& want = wanted[w];
+                const std::size_t n = want.pattern.bytes.size();
+                if (want.hits > 1 || i < want.pair_at || range.size - (i - want.pair_at) < n) continue;
+                const std::uint8_t* const at = range.begin + (i - want.pair_at);
+                std::size_t k = 0;
+                while (k < n && (want.pattern.any[k] || at[k] == want.pattern.bytes[k])) ++k;
+                if (k < n) continue;
+                if (!want.hit) want.hit = at;
+                ++want.hits;
+            }
+        }
+    for (const Wanted& w : wanted) out[w.target] = FromHits(targets[w.target], w.hit, w.hits);
+    return out;
 }
 
 }  // namespace ds2coop::scan

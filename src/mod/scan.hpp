@@ -47,5 +47,7 @@ struct Located {
     std::string error;           // why not
 };
 Located Locate(const std::vector<Range>& code, const Target& t);
+// The same answers for many targets, in one pass over the code (one pass for each took 21 s and more at every start).
+std::vector<Located> LocateAll(const std::vector<Range>& code, const std::vector<Target>& targets);
 
 }  // namespace ds2coop::scan

@@ -9,8 +9,9 @@ Everybody needs the same game version and the same build of this mod.
 Turn off DLSS Frame Generation (upscaling is fine).
 
 Install
-  Copy version.dll next to DS2.exe. The first start makes ds2coop.ini there.
-  Remove: delete version.dll, ds2coop.ini and the ds2coop-logs folder.
+  Copy version.dll next to DS2.exe. The first start makes the folder ds2coop there: settings, logs and
+  everything else of the mod are in it.
+  Remove: delete version.dll and the ds2coop folder. The folder also holds what other players built in your world.
 
 Play
   1. Load into the world and press Delete: the co-op menu.
@@ -23,7 +24,7 @@ Play
 Good to know
   - Without a join_code, anyone who can reach the host's port can join: host only for people you trust.
   - Your saves, host or guest, are copied first: Documents\DEATH STRANDING 2 - ON THE BEACH\ds2coop-backups (the newest 5, the last of each of 7 days, and the first).
-  - Each run writes a log into ds2coop-logs. The mod sends it nowhere; the launcher's "Send logs" does, when you press it.
+  - Each run writes a log into ds2coop\ds2coop-logs. The mod sends it nowhere; the launcher's "Send logs" does, when you press it.
   - ds2coop-linktest.exe checks the connection between two PCs without the game.
 
 A fan project, not made or supported by the game's makers.

@@ -71,7 +71,8 @@ bool DecodeEnemies(std::span<const std::uint8_t> in, Enemies* out, std::uint64_t
         d.event = Get32(in, at);
         const std::uint8_t family = in[at + 4];
         d.type = in[at + 5], d.flags = in[at + 6];
-        if (family > 2 || d.type > 4 || (d.flags & ~7) || in[at + 7] > kKnockoutMs / kEnemyAgeUnitMs) return false;
+        if (family > 2 || d.type > kLetGo || (d.flags & ~7) || in[at + 7] > kKnockoutMs / kEnemyAgeUnitMs) return false;
+        if (d.type > 4 && (family != 1 || !(d.flags & EnemyDefeat::kHasUuid))) return false;
         const auto age = in[at + 7] * kEnemyAgeUnitMs;
         if (age > now) return false;
         d.since_ms = now - age;

@@ -41,6 +41,9 @@ T Rd(const void* p, std::size_t off) {
 constexpr std::size_t kEnd = 0x20, kOldest = 0x28, kLock = 0x50, kRequests = 0x68, kPicks = 0x74;
 // A pick: +0x18 state (1 done, 2 undone, 3 final), +0x20 its six amounts. The two that change a station's record (0x70 bytes):
 constexpr std::uint32_t kSupply = 0x427C6EDB, kConsume = 0x30A76004;  // what vtable +0 answers
+// Several picks as one, DSGameMenuCommandSet: a recycled vehicle's materials are in one (made at 0x1763602; missed until 2026-12-31 11:30:14).
+constexpr std::uint32_t kSet = 0x622559FE;
+constexpr std::size_t kSetCount = 0x20, kSetParts = 0x28;
 constexpr std::size_t kSupplyRecord = 0x50, kConsumeRecord = 0x80;    // the record, and right after it the whole copy Undo writes back
 constexpr std::size_t kTimes = 0x30, kId = 0x60, kLevel = 0x66, kType = 0x68, kRecord = 0x70;
 
@@ -138,23 +141,30 @@ char* Manager() {
     return global ? Rd<char*>(global, 0) : nullptr;
 }
 
+void AddPick(char* c, int depth, std::vector<Pick>& out) {
+    if (!c || Rd<int>(c, 0x18) != 1) return;
+    const auto id = reinterpret_cast<std::uint32_t (*)(void*)>(Rd<void*>(Rd<void*>(c, 0), 0));
+    const std::uint32_t kind = id ? id(c) : 0;
+    if (kind == kSet && depth < 4) {
+        char* const* parts = Rd<char* const*>(c, kSetParts);
+        for (int i = 0, n = std::clamp(Rd<int>(c, kSetCount), 0, 64); parts && i < n; ++i) AddPick(Rd<char*>(parts, i * 8), depth + 1, out);
+        return;
+    }
+    if (kind != kSupply && kind != kConsume) return;
+    Pick p;
+    p.supply = kind == kSupply;
+    const std::size_t at = p.supply ? kSupplyRecord : kConsumeRecord;
+    p.record = Rd<char*>(c, at), p.copy = c + at + 8, p.amounts = Rd<Amounts>(c, 0x20);
+    const auto type = Rd<std::uint32_t>(p.record, kType);
+    p.id = Rd<std::uint32_t>(p.record, kId), p.boxed = stock::Box(type);
+    if (p.record && (!type || p.boxed)) out.push_back(p);
+}
+
 // Under the manager's lock.
 std::vector<Pick> Picks(char* mgr) {
     std::vector<Pick> out;
     int n = 0;
-    for (char* c = Rd<char*>(mgr, kOldest); c && c != mgr + kEnd && n < 256; c = Rd<char*>(c, 8), ++n) {
-        if (Rd<int>(c, 0x18) != 1) continue;
-        const auto id = reinterpret_cast<std::uint32_t (*)(void*)>(Rd<void*>(Rd<void*>(c, 0), 0));
-        const std::uint32_t kind = id ? id(c) : 0;
-        if (kind != kSupply && kind != kConsume) continue;
-        Pick p;
-        p.supply = kind == kSupply;
-        const std::size_t at = p.supply ? kSupplyRecord : kConsumeRecord;
-        p.record = Rd<char*>(c, at), p.copy = c + at + 8, p.amounts = Rd<Amounts>(c, 0x20);
-        const auto type = Rd<std::uint32_t>(p.record, kType);
-        p.id = Rd<std::uint32_t>(p.record, kId), p.boxed = stock::Box(type);
-        if (p.record && (!type || p.boxed)) out.push_back(p);
-    }
+    for (char* c = Rd<char*>(mgr, kOldest); c && c != mgr + kEnd && n < 256; c = Rd<char*>(c, 8), ++n) AddPick(c, 0, out);
     return out;
 }
 
@@ -260,6 +270,10 @@ bool MakeOrder(char* mgr) {
     }
     if (take == Amounts{} && give == Amounts{}) return true;
     g_here = station, g_unknown = false;
+    // Better than a pick's own copy, for a later pick may have taken an earlier one in: what the host told before this menu.
+    if (!boxed)
+        if (const char* r = Record(station))
+            if (const auto told = g_told.find(station); told != g_told.end() && told->second.stamp == StampOf(r)) before = told->second.told, after = Rd<Amounts>(r, 0);
     if (boxed) {
         const auto boxes = Boxes();
         if (!boxes) return false;
@@ -274,7 +288,16 @@ bool MakeOrder(char* mgr) {
             return true;
         }
     }
-    if (before && after) give = stock::Gained(*before, *after, take, give);
+    if (before && after) {
+        const Amounts said_take = take, said_give = give;
+        stock::Really(*before, *after, take, give);
+        if (take != said_take || give != said_give) {
+            std::string all;
+            int n = 0;
+            for (char* c = Rd<char*>(mgr, kOldest); c && c != mgr + kEnd && n < 12; c = Rd<char*>(c, 8), ++n) all += std::string(" ") + game::ClassName(c) + ":" + std::to_string(Rd<int>(c, 0x18));
+            LOG("[stock] the picks say take %s, give %s; the record went %s -> %s. The picks:%s", Text(said_take).c_str(), Text(said_give).c_str(), Text(*before).c_str(), Text(*after).c_str(), all.c_str());
+        }
+    }
     if (take == Amounts{} && give == Amounts{}) return g_passed = true;  // full here: the game took it for nothing, as it does alone
     static std::uint32_t s_serial = 0;  // grows over restarts of the game too
     s_serial = std::max(s_serial + 1, static_cast<std::uint32_t>(std::time(nullptr)));
@@ -297,6 +320,7 @@ void CompareOrder(char* mgr) {
             if (!b || !told) return;
             before = told.mapped().told, after = Total(b->box);
         }
+        if (!p.boxed && told && told.mapped().stamp == StampOf(p.record)) before = told.mapped().told;
         bool same = true;
         for (int i = 0; i < 6; ++i) same &= after[i] - before[i] == std::uint64_t(g_answer.after[i]) - g_answer.before[i];
         LOG("[stock] station %X: order %u, here %s -> %s, at the host %s -> %s", g_order.station, g_order.serial, Text(before).c_str(), Text(after).c_str(),

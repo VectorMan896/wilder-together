@@ -38,6 +38,8 @@ void RequestPlay(const Key& key);  // one that runs already is stopped and start
 // Joins a cutscene another player's game plays: node `node` of the scene `key`, which is stopped first when it runs here.
 // `steps`: what it goes on to there; the networks that wait for it are put at the same nodes here.
 void RequestJoin(const Key& key, int node, const net::SceneSteps& steps);
+// Game thread: the game dropped this cutscene as it started (party.cpp). It is played again, once, with `callers` (as Callers) waiting for it.
+void Lost(const Key& key, int node, std::vector<net::SceneCaller> callers);
 // The networks that wait for the end of the one that is running, `instance`: its caller first, then that one's own...
 std::vector<net::SceneCaller> Callers(const void* instance);
 // The scene start hook (any thread): the node the game should start `instance` at, else `node` as it came.

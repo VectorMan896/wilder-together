@@ -105,6 +105,48 @@ private:
     unsigned long long asked_ = 0, none_since_ = 0, busy_since_ = 0;
 };
 
+// A network that ran before a join (idle, waiting to be asked for) and may be left stopped by it: when it is to be started again.
+class Rerun {
+public:
+    static constexpr unsigned long long kIdleMs = 3000, kGiveUpMs = 300000;
+    enum class Next { wait, start, done };
+    // free: no scene, room or load here. Done: a minute after the join it ran all the time, or it was given up.
+    Next Step(unsigned long long now, bool running, bool free) {
+        if (!since_) since_ = now;
+        if (!free) return idle_ = 0, now - since_ >= kGiveUpMs ? Next::done : Next::wait;
+        if (running) return idle_ = 0, now - since_ >= 60000 ? Next::done : Next::wait;
+        if (!idle_) idle_ = now;
+        return now - idle_ >= kIdleMs ? Next::start : Next::wait;
+    }
+
+private:
+    unsigned long long since_ = 0, idle_ = 0;
+};
+
+// A cutscene the game dropped within a second of its start, with no skip: it is played once more, as soon as you are free again.
+class Retry {
+public:
+    static constexpr unsigned long long kSoonMs = 1000, kLateMs = 10000, kAgainMs = 60000;
+    enum class Next { none, wait, play };
+    // Whether it is to be played again: not when the same one was a minute ago.
+    bool Lost(bool same, unsigned long long now) {
+        if (same && lost_ && now - lost_ < kAgainMs) return false;
+        lost_ = now;
+        return waits_ = true;
+    }
+    Next Step(unsigned long long now, bool free) {
+        if (!waits_) return Next::none;
+        if (now - lost_ > kLateMs) return waits_ = false, Next::none;
+        if (now - lost_ < kSoonMs || !free) return Next::wait;
+        return waits_ = false, Next::play;
+    }
+    bool Waits() const { return waits_; }
+
+private:
+    bool waits_ = false;
+    unsigned long long lost_ = 0;
+};
+
 // The cutscenes joined to their end, each a network's key and a node: its next start here is passed over, once (the host's own
 // hand-in at that terminal, after the rest, played it again, 2026-12-26 23:37:09).
 template <class Key>

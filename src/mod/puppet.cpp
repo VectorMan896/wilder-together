@@ -22,6 +22,7 @@
 #include "mod/dirt.hpp"
 #include "mod/cargo.hpp"
 #include "mod/creatures.hpp"
+#include "mod/grabhunters.hpp"
 #include "mod/floor.hpp"
 #include "mod/footprints.hpp"
 #include "mod/feed.hpp"
@@ -2684,7 +2685,7 @@ bool FollowsYou(int slot) { return bodies::ValidSlot(slot) && g_bodies[slot].bod
 
 bool IsWornPart(const void* p) {
     if (!p) return false;
-    if (creatures::IsOurs(p)) return true;
+    if (creatures::IsOurs(p) || grabhunters::IsOurs(p)) return true;
     for (int s = 1; s <= kMaxBodies; ++s)
         for (const Body::Worn& w : g_bodies[s].worn)
             if (w.part == p) return true;

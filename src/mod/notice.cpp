@@ -9,6 +9,7 @@
 #include <fstream>
 #include <mutex>
 
+#include "mod/files.hpp"
 #include "mod/game.hpp"
 #include "mod/hooks.hpp"
 #include "mod/log.hpp"
@@ -57,11 +58,7 @@ std::string TextAt(const char* field) {
     return game::ReadMemory(text, out.data(), out.size()) ? out : std::string{};
 }
 
-std::wstring SeenPath() {
-    wchar_t exe[MAX_PATH] = {};
-    const std::wstring path(exe, GetModuleFileNameW(nullptr, exe, MAX_PATH));
-    return path.substr(0, path.find_last_of(L"\\/") + 1) + L"ds2coop-news-seen.txt";
-}
+std::wstring SeenPath() { return files::Path(L"ds2coop-news-seen.txt"); }
 
 void QueueNews() {
     std::ifstream f(SeenPath(), std::ios::binary);

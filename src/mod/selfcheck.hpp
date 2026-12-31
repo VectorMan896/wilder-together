@@ -2,7 +2,7 @@
 // Two ways a feature says whether it works (the owner, 2026-12-29): by itself where the code can tell, else by asking the player.
 //   Auto: "[check] ID: PASS, what was seen" or "[check] ID: FAIL, ...": once per result, again only when the result changes.
 //   Ask:  one question on the screen, right after the thing happened, answered with a key: "[eyes] ID: YES, the question".
-//         The answers are kept in ds2coop-eyes.txt beside the game (AskAgain); a deleted line is asked again.
+//         The answers are kept in ds2coop-eyes.txt (files.hpp) (AskAgain); a deleted line is asked again.
 // ID is the entry in docs/tests.json, whose patterns name these lines ("[check] deer-gone: PASS", "[eyes] deer-gone: YES").
 // Ask only what no value in either game can tell (does it look or sound right). The players' edition asks nothing.
 #include <cstddef>

@@ -122,7 +122,7 @@ using KeysFn = void(__fastcall*)(void* player, void* before);
 KeysFn g_keys = nullptr;
 void __fastcall KeysDetour(void* player, void* before) {
     static std::atomic<unsigned long long> s_r_down{0}, s_push{0};  // R went down with the line up; "Use Vehicle" is held for you
-    static std::atomic<bool> s_r_was{false}, s_pushing{false};
+    static std::atomic<bool> s_r_was{false}, s_pushing{false}, s_keyboard{false};
     const Ride up = g_offer == Ride::none ? Ride::none : g_up.load();
     auto& held = At<std::uint32_t>(player, kHeld + kUse / 32 * 4);
     constexpr std::uint32_t kBit = 1u << (kUse % 32);
@@ -132,15 +132,17 @@ void __fastcall KeysDetour(void* player, void* before) {
     if (const bool refused = seat == Seat::drives && (held & kBit); refused != s_refused.exchange(refused) && refused) LOG("[prompt] getting out refused: the truck drives");
     if (up == Ride::driven || g_offer == Ride::taken || seat == Seat::drives) held &= ~kBit;
     const unsigned long long now = GetTickCount64();
-    // A tap only: held, R repairs the vehicle.
-    const bool key = HeldR();
+    // A tap only: held, it repairs the vehicle. The game sets the action's bit for the keyboard and the controller alike (0xF67B10 and
+    // 0xF67ED0 fill +0x67E0 together), so this is the button that the line shows. R itself too: in the seat the action may not be on it.
+    const bool r = HeldR(), key = r || (!ingame::Visible() && (At<std::uint32_t>(player, kHeld + kRepair / 32 * 4) >> (kRepair % 32) & 1));
     if (key != s_r_was.exchange(key)) {
         if (key) {
+            s_keyboard = r;
             s_r_down = up != Ride::none || seat == Seat::stands ? now : 0;
         } else if (const auto since = s_r_down.exchange(0); since && now - since < kTapMs && (up != Ride::none || seat == Seat::stands)) {
             s_push = now;
             if (seat == Seat::none) g_ride_ms = now;
-            LOG("[prompt] R tapped: %s", seat == Seat::none ? "ride along" : "get out");
+            LOG("[prompt] %s tapped: %s", s_keyboard ? "R" : "the line's button", seat == Seat::none ? "ride along" : "get out");
         }
     }
     const bool push = now - s_push < kPushMs, let_go = s_pushing.exchange(push) && !push;

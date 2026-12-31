@@ -11,8 +11,10 @@
 #include "net/truckguns.hpp"
 #include "net/hookline.hpp"
 #include "net/hits.hpp"
+#include "net/voicelines.hpp"
 #include "net/decoys.hpp"
 #include "net/watchers.hpp"
+#include "net/grabs.hpp"
 #include "net/mules.hpp"
 #include "net/party.hpp"
 #include "net/rescue.hpp"
@@ -51,7 +53,7 @@
 
 namespace ds2coop::session {
 
-// Starts the network thread. `mod_dir` is the folder of the mod DLL. No join code by default (the players simply
+// Starts the network thread. `mod_dir` is the ds2coop folder (files.hpp). No join code by default (the players simply
 // connect); a fixed join_code in ds2coop.ini is used as it is. A guest that loses or cannot reach the host keeps
 // trying again (host_address, or the LAN search) until Stop. False if role is off or a session is running. Start and Stop may be called from any thread (not the game thread: Stop waits for the network
 // thread).
@@ -169,6 +171,8 @@ bool TakeHostPicks(std::vector<net::Pick>* out);
 // Guest: the host's newest since the last call.
 void PublishBoss(const net::Boss& b);
 bool TakeHostBoss(net::Boss* out);
+// Host: the guests' own, sent the same way, since the last call (boss-sync.md, section 10).
+std::vector<net::Boss> TakeGuestBosses();
 // Guest: the host's hour from its newest roster; false on the host, before a roster, or when the host's is not known.
 bool HostHour(float* hour);
 // Player `player`'s name (yours: player_name from the ini, else the game's online name, see SetAutoName; the others':
@@ -242,6 +246,9 @@ bool TakeHooks(int player, net::Hooks* out);
 // Game thread: the Watchers near you and those that died (net/watchers.hpp), sent once per call; player `player`'s newest since the last call.
 void PublishWatchers(net::Watchers watchers);
 bool TakeWatchers(int player, net::Watchers* out);
+// The same for the tar puddle and the hunters of a caught player (net/grabs.hpp).
+void PublishGrabs(net::Grabs grabs);
+bool TakeGrabs(int player, net::Grabs* out);
 
 // Game thread: what the local player carries now (seq is set by the session). Sent when it changes, at most every
 // net::kCargoMinMs, and again every net::kCargoRepeatMs.
@@ -354,6 +361,13 @@ struct PartnerHit {
 };
 void QueueHit(const net::Hit& h);
 void TakePartnerHits(std::vector<PartnerHit>* out);
+// A line of your voice that began (net/voicelines.hpp; id set by the session), and theirs.
+struct PartnerLine {
+    int player = -1;
+    net::Line line;
+};
+void QueueLine(const net::Line& l);
+void TakePartnerLines(std::vector<PartnerLine>* out);
 struct PartnerShot {
     int player = -1;
     net::Shot shot;

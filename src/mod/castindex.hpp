@@ -90,7 +90,17 @@ constexpr ScanBody kScanBodies[] = {
     {"072FAB1377864DA2B67F2EAAD399EE85", "Bridges guard (ST2)", "80B0F90BEA174370BF49664798F3906D", ""},
     {"9BA92D4A0E2D4E3EA93F91AC72020E21", "Bandit (ST2)", "06AD5F23BCE1478CAFD51DD899D6C05F", ""},
     {"17DA31CD37FC486F906D72308DA65DC6", "Ghost mech (ST2)", "E3F43DFA89B749329115896B13BA3EBB", ""},
+    // The people at the terminals, each in the file of the station (docs/re/station-people.md): the first four of 44, to be looked at.
+    {"EBE3AA240A124CD7806D5AD3591FE207", "Bianca North (station)", "34A22E490A5849E6A1649C22D9F79BAF", ""},
+    {"A05EDD00062749CE9DE7302E3AF9F605", "La Madre (station)", "E42B552F5933475AA1B2162E8D955B03", ""},
+    {"5337D267F2C8435F88483BBCD3ADF70D", "Old Oz (station)", "FFE8E34C5131438C8107F34324F05A14", ""},
+    {"E4EB2671AD6844E1A505457B27041624", "Samson Hook (station)", "D038D466AA9A435094F6AFC7B64848FA", ""},
 };
+// The test (docs/tests.json) of a person from a station, null for everybody else.
+constexpr const char* StationTest(std::string_view key) {
+    return key == "EBE3AA240A124CD7806D5AD3591FE207" ? "station-bianca" : key == "A05EDD00062749CE9DE7302E3AF9F605" ? "station-madre" :
+           key == "5337D267F2C8435F88483BBCD3ADF70D" ? "station-oz" : key == "E4EB2671AD6844E1A505457B27041624" ? "station-samson" : nullptr;
+}
 
 // The game files that hold a character's resource, by the streaming graph (tools/re/cast_scan.py, docs/re/
 // playable-characters.md 2026-12-20): asked for in this order until one is taken. Empty: only its cutscene brings it.

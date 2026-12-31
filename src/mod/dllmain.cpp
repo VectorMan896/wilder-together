@@ -21,6 +21,7 @@
 #include "mod/crashlog.hpp"
 #include "mod/enemies.hpp"
 #include "mod/feed.hpp"
+#include "mod/files.hpp"
 #include "mod/pickups.hpp"
 #include "mod/frame.hpp"
 #include "mod/gfxlog.hpp"
@@ -41,6 +42,7 @@
 #include "mod/offline.hpp"
 #include "mod/featureprobe.hpp"
 #include "mod/fxprobe.hpp"
+#include "mod/looksonly.hpp"
 #include "mod/quakeprobe.hpp"
 #include "mod/nativehaz.hpp"
 #include "mod/slidemotion.hpp"
@@ -80,6 +82,7 @@
 #include "mod/faces.hpp"
 #include "mod/orders.hpp"
 #include "mod/overlay.hpp"
+#include "mod/pad.hpp"
 #include "mod/session.hpp"
 #include "mod/trace.hpp"
 #include "mod/travel.hpp"
@@ -90,15 +93,6 @@
 #include DS2COOP_PROXY_INC
 
 namespace {
-
-HMODULE g_self = nullptr;
-
-std::wstring ModDir() {
-    wchar_t path[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(g_self, path, static_cast<DWORD>(std::size(path)));
-    std::wstring s(path, n);
-    return s.substr(0, s.find_last_of(L"\\/"));
-}
 
 std::string Narrow(const std::wstring& w) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -152,7 +146,7 @@ bool InGame() {
 
 DWORD WINAPI Init(LPVOID) {
     if (!InGame()) return 0;  // stay a plain proxy
-    const std::wstring dir = ModDir();
+    const std::wstring dir = ds2coop::files::Folder();
     // Copies of DS2 running on this PC (tests): the Nth takes ds2coop.<N>.ini (made from the first's: a guest of the
     // first at 127.0.0.1 that never saves) and its own run logs; the handle stays open while this game runs.
     int copy = 1;
@@ -164,6 +158,14 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (copy > 4) return 0;  // four copies already: stay a plain proxy
     if (copy > 1) ds2coop::g_ini_name = L"ds2coop." + std::to_wstring(copy) + L".ini";
+    std::vector<std::string> moved;
+    if (!ds2coop::files::MoveIn(ds2coop::files::GameFolder(), dir, &moved)) {
+        MessageBoxW(nullptr, L"Wilder Together keeps its files in the ds2coop folder now, but could not move all of them there, so it stays off. "
+                             L"Nothing was lost.\n\nThe game runs as normal, without co-op. Close programs that have the mod's files open, "
+                             L"then start the game again.",
+                    L"Wilder Together", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+        return 0;
+    }
     const std::wstring ini = dir + L"\\" + ds2coop::g_ini_name;
     std::string text;
     bool had_ini = GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -182,6 +184,7 @@ DWORD WINAPI Init(LPVOID) {
             ds2coop::g_ini_name.c_str(), made_copy_ini ? " (made from ds2coop.ini: guest of 127.0.0.1)" : "");
     LOG("[mod] ds2coop %s+%s.%s (proxy %s)", DS2COOP_VERSION, DS2COOP_GIT, DS2COOP_SOURCE_HASH, DS2COOP_PROXY_NAME);
     LogGameExe();
+    for (const std::string& line : moved) LOG("[files] %s", line.c_str());
     if (ds2coop::game::GameBuild() == ds2coop::game::Build::unknown) {
         LOG("[mod] this game version is not known: the mod stays off");
         MessageBoxW(nullptr, L"Wilder Together does not know this version of Death Stranding 2, so it stays off.\n\n"
@@ -214,9 +217,9 @@ DWORD WINAPI Init(LPVOID) {
     LOG("[config] role=%s port=%u", cfg.role == ds2coop::CoopRole::host ? "host" : cfg.role == ds2coop::CoopRole::guest ? "guest" : "off",
         cfg.port);
 
-    ds2coop::crashlog::Install(ModDir() + L"\\ds2coop-logs");
+    ds2coop::crashlog::Install(dir + L"\\ds2coop-logs");
     const bool hooks_ready = ds2coop::hooks::Init();
-    if (hooks_ready) ds2coop::notice::Install(cfg.block_online, cfg.welcome);  // before the 18 s scan: the first error comes during it
+    if (hooks_ready) ds2coop::notice::Install(cfg.block_online, cfg.welcome);  // before the address search: the first error can come during it
     if (hooks_ready) ds2coop::gfxlog::WatchSwapchains();
     ds2coop::game::Resolve();
     if (hooks_ready) {
@@ -267,6 +270,7 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::quakeprobe::Install();                 // log earthquake starts (#14, log only)
         ds2coop::scenelog::Install();                   // log room scenes and stain brushes (#27, #16, log only)
         ds2coop::fxprobe::Install();                    // log the effects that start in cutscenes (#33, log only)
+        if constexpr (ds2coop::kDevTools) ds2coop::looksonly::Install();  // pictures of the hunters that hold a caught player
         ds2coop::handprobe::Install();                  // log what puts a tool in your hand (#24, log only)
         ds2coop::gunbox::Install();                     // the case a gun is drawn out of, on the copies (#8)
         ds2coop::shots::EnableAudio(cfg.partner_shot_audio);
@@ -281,6 +285,7 @@ DWORD WINAPI Init(LPVOID) {
         ds2coop::travel::Install();     // fast travel: its log, and "travel together?" (public #22)
         ds2coop::music::SetTogether(cfg.listen_together);
         ds2coop::abilities::Install(cfg.power_key);  // the worn character's power on a key
+        if constexpr (ds2coop::kDevTools) ds2coop::pad::Install();  // and on a controller
         ds2coop::likes::Install(cfg.like_key);  // the likes board and the key that gives one
         ds2coop::voice::Install();      // Sam says nothing while you wear another character
         ds2coop::faces::Install();      // a worn character's face moves with Sam's
@@ -303,7 +308,6 @@ DWORD WINAPI Init(LPVOID) {
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        g_self = inst;
         DisableThreadLibraryCalls(inst);
         if (HANDLE t = CreateThread(nullptr, 0, Init, nullptr, 0, nullptr)) CloseHandle(t);
     }

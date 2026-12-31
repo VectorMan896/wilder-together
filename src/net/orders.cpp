@@ -17,7 +17,7 @@ std::vector<std::uint8_t> EncodeOrder(const OrderNotice& n) {
 }
 
 bool DecodeOrder(std::span<const std::uint8_t> in, OrderNotice* out) {
-    if (in.size() != kOrderSize || in[0] != kMsgOrders || in[1] < 1 || in[1] > kOrderScene) return false;
+    if (in.size() != kOrderSize || in[0] != kMsgOrders || in[1] < 1 || in[1] > kOrderStep) return false;
     out->what = in[1];
     std::memcpy(&out->state, &in[2], 2);
     std::memcpy(&out->event, &in[4], 4);

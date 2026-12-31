@@ -1,4 +1,5 @@
 #include "mod/abilities.hpp"
+#include "mod/binds.hpp"
 #include "mod/teleport.hpp"
 #include "mod/powers.hpp"
 #include "mod/perks.hpp"
@@ -481,7 +482,7 @@ void PowerKey(const overlay::View& v) {
         s_wait = false;
         g_pick_until = 0;
         if (KeyName(vk).empty()) s_note = "That key cannot be used: pick a letter, a digit, F1 to F24, Home, End, Insert, PageUp or PageDown.";
-        else if (vk == OverlayKeyCode(v.toggle) || vk == likes::Key()) s_note = KeyName(vk) + " is already used by this mod.";
+        else if (vk == OverlayKeyCode(v.toggle) || vk == likes::Key() || vk == VK_F1) s_note = KeyName(vk) + " is already used by this mod.";
         else overlay::Request(overlay::Action::power_key, false, {}, {}, false, vk);
     }
     if (over) s_wait = false;
@@ -491,7 +492,7 @@ void PowerKey(const overlay::View& v) {
     ImGui::SameLine();
     if (ImGui::Button(s_wait ? "Press a key (Esc: cancel)###power_key" : "Change###power_key")) s_wait = !s_wait, s_note.clear();
     g_pick_until = s_wait ? now + 500 : 0;
-    ImGui::TextDisabled("%s", s_note.empty() ? "Pick one the game does not use: the game still gets the key too." : s_note.c_str());
+    ImGui::TextDisabled("%s", s_note.empty() ? "Pick one the game does not use: the game still gets the key too. F1 in the game lists all controls." : s_note.c_str());
 }
 
 // The Settings tab (the owner, 2026-12-23): the character you wear (remembered; its abilities will be listed here later),
@@ -768,7 +769,7 @@ void DebugTab(const overlay::View& v, float wrap) {
     ImGui::TextDisabled("Your saves are backed up first, and no save file is written between 2 and the title screen.");
     ImGui::PopTextWrapPos();
     ImGui::SeparatorText("Boss (test for one shared boss, play alone)");
-    if (ImGui::Button("The boss obeys for 25 s")) enemies::RequestBossProbe();
+    if (ImGui::Button("The boss does the last minute again")) enemies::RequestBossProbe();
     MusicTest(wrap);
     truckseats::Options();
     ImGui::SeparatorText("Passenger's place on the truck (test, play alone)");
@@ -791,7 +792,7 @@ void DebugTab(const overlay::View& v, float wrap) {
         ImGui::InputTextWithHint("##spotname", "name (optional)", s_name, sizeof(s_name));
         ImGui::SameLine();
         if (ImGui::Button("Save this spot")) teleport::RequestSaveSpot(s_name), s_name[0] = 0;
-        // Saved spots survive loading another save (ds2coop-spots.txt next to the game): one row each, newest first.
+        // Saved spots survive loading another save (ds2coop-spots.txt): one row each, newest first.
         static std::vector<std::string> spots;
         static int s_frames = 0;
         static int s_confirm = -1;  // the row whose Delete was pressed once
@@ -1079,7 +1080,7 @@ void Frame(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
     nametag::Draw();
     truckseats::Draw();
     party::Draw();
-    if (!menu) perks::Draw(), abilities::Draw(), selfcheck::Draw();
+    if (!menu) perks::Draw(), abilities::Draw(), binds::Draw(), selfcheck::Draw();
     if (menu) Menu(w, h);
     ImGui::Render();
 
@@ -1206,7 +1207,7 @@ void OnPresent(void* chain, UINT flags) {
         return;
     }
     if (!g_ready.exchange(true)) LOG("[ingame] the game's swapchain %p presents: the menu can open", chain);
-    if (!g_visible.load(std::memory_order_relaxed) && !party::Visible() && !rescue::Visible() && !nametag::Visible() && !perks::Visible() && !abilities::Visible() && !truckseats::Visible() && !selfcheck::Visible()) return;
+    if (!g_visible.load(std::memory_order_relaxed) && !party::Visible() && !rescue::Visible() && !nametag::Visible() && !perks::Visible() && !abilities::Visible() && !binds::Visible() && !truckseats::Visible() && !selfcheck::Visible()) return;
     AcquireSRWLockExclusive(&g_gpu_lock);
     const bool ok = SafeFrame(static_cast<IDXGISwapChain*>(chain), queue);
     if (!ok) {
@@ -1241,7 +1242,7 @@ bool OnMessage(HWND w, UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
     if (msg == WM_KEYDOWN && wp == VK_BACK && !(lp & (1ll << 30)) && !Visible() &&
         party::Visible() && GetForegroundWindow() == w) party::Withdraw();
     if (msg == WM_KEYDOWN && !(lp & (1ll << 30)) && !Visible() && GetForegroundWindow() == w && selfcheck::OnKey(static_cast<int>(wp))) return false;
-    if (msg == WM_KEYDOWN && !(lp & (1ll << 30)) && !Visible() && GetForegroundWindow() == w) likes::OnKey(static_cast<int>(wp)), abilities::OnKey(static_cast<int>(wp));
+    if (msg == WM_KEYDOWN && !(lp & (1ll << 30)) && !Visible() && GetForegroundWindow() == w) likes::OnKey(static_cast<int>(wp)), abilities::OnKey(static_cast<int>(wp)), binds::OnKey(static_cast<int>(wp));
     // Observe F3 without consuming it. Ignore keyboard auto-repeat and inactive windows.
     if (msg == WM_KEYDOWN && wp == VK_F3 && !(lp & (1ll << 30)) && w == GetForegroundWindow())
         inspector::Mark();

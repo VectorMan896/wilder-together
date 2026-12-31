@@ -1,7 +1,7 @@
 # Run at every build (target ds2coop_build_id): writes OUT (build_id.hpp) with the commit and a hash of every source
 # file, so two builds of different code never show the same build id, committed or not. The file is rewritten only
 # when its text changes, so an unchanged tree recompiles nothing.
-execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY ${SRC_DIR}
+execute_process(COMMAND git rev-parse --short=7 HEAD WORKING_DIRECTORY ${SRC_DIR}
                 OUTPUT_VARIABLE git OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT git)
   set(git "nogit")

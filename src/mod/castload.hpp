@@ -1,7 +1,7 @@
 #pragma once
 // Characters seen in cutscenes, made again outside them (#58, docs/re/playable-characters.md). The skeleton watch
 // notes each person it follows in a cutscene (Note): its resource key (entity +0x68 StreamingRef: node -> entry, key
-// at +0x10), kept in ds2coop-cast.txt next to DS2.exe; and it holds the model loaded past the cutscene by copying the
+// at +0x10), kept in ds2coop-cast.txt (files.hpp); and it holds the model loaded past the cutscene by copying the
 // entity's own StreamingRef into one of ours (the game's Assign, request, priority 7, as the suit does). From the F12
 // menu, Load makes a held one 3 m in front of you (EntityResource -> CreateEntity). Logs `[cast]`.
 
@@ -61,6 +61,8 @@ void* VehicleResource(void* local_entity, const std::array<std::uint8_t, 16>& ke
 // The same for a part a partner wears (hat, glasses, clothes) that this game has not loaded: from the file of the player's
 // wearable parts (kPartsFile). key: the resource's +0x10 bytes.
 void* PartResource(void* local_entity, const std::array<std::uint8_t, 16>& key, bool* failed);
+// The same for an entity with a file of its own, under its own key.
+void* EntityFile(void* local_entity, const std::array<std::uint8_t, 16>& key, bool* failed);
 // The same for the first object of a class (its RTTI name, a literal) in a file of the game.
 void* ObjectInFile(void* local_entity, const std::array<std::uint8_t, 16>& file, const char* cls, bool* failed);
 // Game thread, each frame (your entity, or null).

@@ -110,6 +110,7 @@ target_link_libraries(ds2coop_net PUBLIC ws2_32 bcrypt cabinet)
 # Mod pieces that do not need the game, shared with the tests.
 add_library(ds2coop_core STATIC
   src/mod/config.cpp
+  src/mod/files.cpp
   src/mod/log.cpp
   src/mod/scan.cpp)
 target_include_directories(ds2coop_core PUBLIC src)
@@ -178,6 +179,8 @@ add_library(ds2coop_mod SHARED
   src/mod/teleport.cpp
   src/mod/powers.cpp
   src/mod/abilities.cpp
+  src/mod/pad.cpp
+  src/mod/binds.cpp
   src/mod/powerfx.cpp
   src/mod/hazards.cpp
   src/mod/nativehaz.cpp
@@ -190,6 +193,7 @@ add_library(ds2coop_mod SHARED
   src/mod/bodyparts.cpp
   src/mod/handinprobe.cpp
   src/mod/sharedcargo.cpp
+  src/mod/history.cpp
   src/mod/suits.cpp
   src/mod/scanprobe.cpp
   src/mod/scanglow.cpp
@@ -198,12 +202,15 @@ add_library(ds2coop_mod SHARED
   src/mod/decoys.cpp
   src/mod/creatures.cpp
   src/mod/swarmtargets.cpp
+  src/mod/bossaim.cpp
   src/mod/hookline.cpp
   src/mod/petcat.cpp
   src/mod/truckguns.cpp
   src/mod/footprints.cpp
   src/mod/partnerhits.cpp
   src/mod/watchers.cpp
+  src/mod/grabhunters.cpp
+  src/mod/looksonly.cpp
   src/mod/specials.cpp
   src/mod/posts.cpp
   src/mod/worldlog.cpp
